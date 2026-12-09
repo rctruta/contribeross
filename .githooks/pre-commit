@@ -1,0 +1,17 @@
+#!/bin/bash
+set -e
+
+# --- pre-commit framework --------------------------------------------------
+# Runs SHA-pinned checks from .pre-commit-config.yaml (ruff S, gitleaks,
+# ai-sec-gate). A missing runner is an unmet precondition (exit 3), not a pass.
+CONFIG="$(git rev-parse --show-toplevel)/.pre-commit-config.yaml"
+if [ -f "$CONFIG" ]; then
+  if command -v pre-commit >/dev/null 2>&1; then
+    pre-commit run --hook-stage pre-commit || exit 1
+  else
+    echo "  -> .pre-commit-config.yaml is present but pre-commit is not installed." >&2
+    echo "     Run: uv tool install pre-commit" >&2
+    echo "     Not running a declared check is not a pass." >&2
+    exit 3
+  fi
+fi
