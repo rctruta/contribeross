@@ -4,29 +4,138 @@
 [![Security Posture](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/sec-posture.json&cacheSeconds=300)](https://github.com/rctruta/contribeross/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](LICENSE)
 [![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
+[![Powered by Relate](https://img.shields.io/badge/Graph-Relate_by_Neo4j-018bff.svg)](https://github.com/relatedb/relate)
 
-Embedded graph preflight for open-source contributors, powered by Relate by Neo4j
+**Embedded graph preflight for open-source contributors and AI coding agents — powered by [Relate by Neo4j](https://github.com/relatedb/relate).**
 
-An agent-safe workspace: humans and AI coding agents share this repository under guardrails enforced by git hooks, SHA-pinned pre-commit tools, and least-privilege CI (`AGENTS.md`).
+Contributing to real open-source repositories fails in predictable ways when humans or coding agents treat a repo as flat files plus ad-hoc keyword search: you accidentally duplicate an already-open PR, submit a fix on dead code whose CI workflow was deleted years ago, miss a Sphinx/CI blast radius, or trust GitHub's `authorAssociation: "CONTRIBUTOR"` when a reviewer is actually an official Committer/PMC member with private org membership.
 
-<!-- Evergreen dynamic release badges — uncomment once releases are published (no hardcoded versions):
-[![Release](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/release.json&cacheSeconds=300)](https://github.com/rctruta/contribeross/releases/latest)
-[![Pinned SHA](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/sha.json&cacheSeconds=300)](https://raw.githubusercontent.com/rctruta/contribeross/badges/latest.json)
-[![PyPI](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/pypi.json&cacheSeconds=300)](https://pypi.org/project/contribeross/)
--->
+`contribeross` models a repository's **issues, PRs, reviews, governance docs (`GOVERNANCE.md`, `CODEOWNERS`), GitHub Actions workflows, Python/Rust imports, and git co-change history** inside a **single portable Relate `.rl` graph file** — zero database server, zero Docker, zero external API keys required for querying.
 
-## Guardrails
-- **Commit time:** `.githooks/pre-commit` runs SHA-pinned `ruff` (`E9/F/B/S`), `gitleaks`, and `ai-sec-gate`.
-- **Push time:** `.githooks/pre-push` refuses dirty working trees (including untracked files) and red test suites.
-- **CI & evolution:** PR jobs run with `contents: read` and `persist-credentials: false`; weekly CI, CodeQL, and Dependabot checks catch CVE and action-pin drift; `.github/CODEOWNERS` guards security/CI surfaces.
+---
 
-## Getting Started
-- **Fresh clone? Hooks do NOT clone.** Activate them once per clone:
+## 30-Second Offline Quickstart (Zero API Keys, Zero Server)
+
+Two real, prebuilt Relate `.rl` snapshots are included in [`examples/`](examples/) (`apache/datafusion` and `datafusion-contrib/datafusion-variant`):
+
+```bash
+git clone https://github.com/rctruta/contribeross.git
+cd contribeross
+uv sync
+
+# 1. Active Collision Radar -> catches real open PR #27560 touching .github/workflows/extended.yml
+uv run contribeross preflight examples/apache-datafusion-demo.rl \
+  --file .github/workflows/extended.yml \
+  --viz /tmp/collision.html
+
+# 2. Dead-Code Detector -> flags dev/release/download-python-wheels.py referencing deleted workflow "Python Release Build"
+uv run contribeross preflight examples/apache-datafusion-demo.rl \
+  --file dev/release/download-python-wheels.py
+
+# 3. Governance & Blast Radius -> surfaces Sphinx conf.py callers + hidden Apache Committer @kumarUjjawal
+uv run contribeross preflight examples/apache-datafusion-demo.rl \
+  --file docs/rustdoc_trim.py
+
+# 4. Issue Lineage -> maps datafusion-variant #175 to open PR #226 (1 hop), #227 (3 hops), reviewers & co-changed files
+uv run contribeross preflight examples/datafusion-variant.rl --issue 175
+```
+
+Open `/tmp/collision.html` in any browser for the **zero-CDN, interactive force-directed graph** of the preflight neighborhood.
+
+---
+
+## Why This Requires a Graph (Graph Schema in Relate)
+
+```mermaid
+flowchart LR
+    Person["Person\n(login, github_association)"]
+    Repo["Repo\n(full_name)"]
+    Issue["Issue\n(number, state, fulltext + 256d vector)"]
+    PR["PullRequest\n(number, state, fulltext + 256d vector)"]
+    File["File\n(path, category, missing_workflow_ref)"]
+    Workflow["Workflow\n(name, path, triggers)"]
+
+    Person -- "GOVERNS (PMC / Committer)" --> Repo
+    Person -- "OWNS_PATH (CODEOWNERS)" --> File
+    Person -- "AUTHORED / REVIEWED" --> PR
+    Person -- "AUTHORED" --> Issue
+    PR -- "TOUCHES" --> File
+    PR -- "CLOSES / MENTIONS" --> Issue
+    Issue -- "MENTIONS_FILE" --> File
+    Workflow -- "CALLS_FILE" --> File
+    File -- "REFERENCES / CO_CHANGED_WITH" --> File
+```
+
+### Four Relate Cypher Preflight Engines
+
+| Engine | Relate Features Used | Real-World Failure Prevented |
+| --- | --- | --- |
+| **1. Collision & Duplicate Radar** | Direct `TOUCHES`, 2-hop `REFERENCES \| CO_CHANGED_WITH` overlap, `FULLTEXT INDEX` + `VECTOR INDEX` (`SEARCH` + RRF) | Stops you before opening a duplicate PR when an open PR already touches the target file or coupled sibling (`apache/datafusion#27560`). |
+| **2. Governance-Aware Reviewer Map** | `OWNS_PATH` + `REVIEWED -> TOUCHES` joined with `GOVERNS` from `GOVERNANCE.md` | Surfaces true subsystem maintainers and flags `HIDDEN GOVERNANCE ROLE` when GitHub hides org membership (`@kumarUjjawal`, `@alamb`). |
+| **3. Blast Radius & Dead-Code Check** | Inbound `CALLS_FILE`, `REFERENCES` (Python AST / Sphinx extensions / Rust `mod`), `CO_CHANGED_WITH`, dangling workflow-name check | Flags unreachable dead scripts (`dev/release/download-python-wheels.py` → missing `"Python Release Build"`) and warns on high-blast-radius hooks (`docs/rustdoc_trim.py` ← `docs/source/conf.py`). |
+| **4. Cross-Issue Lineage & Interactive Viz** | Cypher 25 `SHORTEST 1` quantified path patterns + 2-hop subgraph extraction | Explains in exact hop counts how an issue connects to open PRs, files, workflows, and committers — exported to a standalone HTML graph. |
+
+---
+
+## Ingest Any GitHub Repository
+
+```bash
+# Remote-only ingest (uses GITHUB_TOKEN or `gh auth token`, or unauthenticated public API)
+uv run contribeross ingest owner/repo --out repo.rl
+
+# Full ingest with local git checkout (adds Python AST, Rust mod, workflow CALLS_FILE, and git CO_CHANGED_WITH edges)
+uv run contribeross ingest apache/datafusion \
+  --local-repo /path/to/datafusion \
+  --focus .github/,docs/,dev/,ci/ \
+  --max-prs 30 --max-issues 30 \
+  --out datafusion.rl
+```
+
+---
+
+## Agent Integration (Two MCP Surfaces Over the Same `.rl` File)
+
+Because `contribeross` persists a standard **Relate `.rl` database**, AI coding agents (Claude Code, Cursor, Antigravity, etc.) can query it in two ways:
+
+1. **Domain Preflight MCP (`contribeross-mcp`)** — 7 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `graph_stats`, `run_cypher`):
+   ```bash
+   uv run contribeross mcp --db examples/apache-datafusion-demo.rl
+   ```
+2. **Native Relate CLI / MCP / Bolt Server** — open the exact same `.rl` file directly with the official `relate` binary:
+   ```bash
+   relate query -d examples/apache-datafusion-demo.rl
+   relate serve --database examples/apache-datafusion-demo.rl --mcp 7475 --bolt 7687
+   ```
+
+---
+
+## Direct Read-Only Cypher & Stats
+
+```bash
+uv run contribeross stats examples/apache-datafusion-demo.rl
+
+uv run contribeross query examples/apache-datafusion-demo.rl \
+  "MATCH (u:Person)-[g:GOVERNS]->(:Repo) WHERE g.role = 'Committer' RETURN u.login, g.role LIMIT 10"
+```
+
+---
+
+## Development & Guardrails
+
+- **Fresh clone? Activate hooks once:**
   ```bash
   git config core.hooksPath .githooks
   ```
-- Python: `uv sync && uv run pytest`
-- Copy `.env.example` to `.env` for local secrets (never commit `.env`).
+- **Run tests & checks:**
+  ```bash
+  uv sync && uv run pytest
+  ```
+- **Security posture:** Commit-time SHA-pinned `ruff` (`E9/F/B/S`), `gitleaks`, and `ai-sec-gate`; PR CI enforces least-privilege permissions, CodeQL, Dependabot, and `ai-sec-gate --prove --with-deps-audit --min-level 4`.
 
 ## License
-Add a `LICENSE` file (Apache License 2.0 is the default for code; written documentation may be dual-licensed under CC BY 4.0).
+
+Code is licensed under the [Apache License 2.0](LICENSE). Documentation is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+---
+
+<sub>Workspace bootstrapped and hardened with <a href="https://github.com/rctruta/ai-agent-utils"><code>ai-agent-utils</code></a> (<a href="https://pypi.org/project/ai-agent-utils/">PyPI</a>).</sub>

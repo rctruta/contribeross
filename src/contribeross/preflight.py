@@ -1,0 +1,829 @@
+"""Four Relate Cypher preflight engines for OSS contribution analysis."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+import re
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from contribeross.embeddings import EMBEDDING_DIM, embed_text
+from contribeross.graph import ContriberossGraph, normalize_repo_path
+
+_FT_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_BOT_LOGINS = frozenset(
+    {
+        "copilot-pull-request-reviewer",
+        "dependabot",
+        "github-actions",
+        "codecov",
+        "coderabbitai",
+        "mergify",
+    }
+)
+
+
+def _is_bot_login(login: str) -> bool:
+    low = login.lower()
+    return low.endswith("[bot]") or low.endswith("-bot") or low in _BOT_LOGINS
+
+
+def _sanitize_fulltext_query(text: str, max_terms: int = 12) -> str:
+    """Convert free text or file paths into safe alphanumeric full-text terms."""
+    seen: list[str] = []
+    for tok in _FT_TOKEN_RE.findall(text):
+        low = tok.lower()
+        if len(low) >= 2 and low not in seen:
+            seen.append(low)
+        if len(seen) >= max_terms:
+            break
+    return " ".join(seen)
+
+
+class CollisionHit(BaseModel):
+    kind: str  # "open_pr_file_overlap" | "recent_pr_file_overlap" | "neighbor_pr_overlap" | "hybrid_pr" | "hybrid_issue"
+    key: str
+    number: int
+    title: str
+    state: str
+    url: str = ""
+    author: str = ""
+    evidence: list[str] = Field(default_factory=list)
+    score: float = 0.0
+
+
+class ReviewerCandidate(BaseModel):
+    login: str
+    name: str = ""
+    github_association: str = ""
+    governance_role: str = ""
+    governance_source: str = ""
+    hidden_governance_role: bool = False
+    is_codeowner: bool = False
+    codeowner_patterns: list[str] = Field(default_factory=list)
+    prs_reviewed: int = 0
+    review_states: list[str] = Field(default_factory=list)
+    reviewed_files: list[str] = Field(default_factory=list)
+    score: float = 0.0
+
+
+class FileBlastRadius(BaseModel):
+    path: str
+    category: str = ""
+    workflows_calling: list[dict[str, Any]] = Field(default_factory=list)
+    inbound_references: list[dict[str, Any]] = Field(default_factory=list)
+    outbound_references: list[dict[str, Any]] = Field(default_factory=list)
+    co_changed_files: list[dict[str, Any]] = Field(default_factory=list)
+    missing_workflow_ref: str = ""
+    probable_dead_code: bool = False
+    dead_code_reason: str = ""
+
+
+class LineagePath(BaseModel):
+    source: str
+    target: str
+    hops: int
+    summary: str
+
+
+class SubgraphPayload(BaseModel):
+    nodes: list[dict[str, Any]] = Field(default_factory=list)
+    edges: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PreflightReport(BaseModel):
+    repo: str = ""
+    verdict: str  # "STOP — ACTIVE COLLISION" | "STOP — PROBABLE DEAD CODE" | "CAUTION — HIGH BLAST RADIUS" | "CLEAR — READY TO BRANCH"
+    reasons: list[str] = Field(default_factory=list)
+    target_issue: dict[str, Any] | None = None
+    target_files: list[str] = Field(default_factory=list)
+    query_text: str = ""
+    collisions: list[CollisionHit] = Field(default_factory=list)
+    reviewers: list[ReviewerCandidate] = Field(default_factory=list)
+    blast_radius: list[FileBlastRadius] = Field(default_factory=list)
+    lineage_paths: list[LineagePath] = Field(default_factory=list)
+    subgraph: SubgraphPayload = Field(default_factory=SubgraphPayload)
+
+
+def _resolve_repo_name(graph: ContriberossGraph) -> str:
+    rows = graph.execute("MATCH (r:Repo) RETURN r.full_name AS name LIMIT 1")
+    return str(rows[0]["name"]) if rows else ""
+
+
+def _resolve_issue_context(
+    graph: ContriberossGraph, issue_number: int
+) -> tuple[dict[str, Any] | None, list[str], str]:
+    rows = graph.execute(
+        """
+        MATCH (i:Issue {number: $num})
+        OPTIONAL MATCH (i)-[:MENTIONS_FILE]->(f:File)
+        OPTIONAL MATCH (p:PullRequest)-[:CLOSES|MENTIONS]->(i)
+        OPTIONAL MATCH (p)-[:TOUCHES]->(pf:File)
+        RETURN i.key AS key, i.repo AS repo, i.number AS number, i.title AS title,
+               i.state AS state, i.url AS url, i.labels AS labels,
+               collect(DISTINCT f.path) AS mentioned_files,
+               collect(DISTINCT pf.path) AS linked_pr_files
+        LIMIT 1
+        """,
+        {"num": int(issue_number)},
+    )
+    if not rows:
+        return None, [], ""
+    row = rows[0]
+    files = sorted({p for p in (row["mentioned_files"] + row["linked_pr_files"]) if p})
+    issue_meta = {
+        "key": row["key"],
+        "repo": row["repo"],
+        "number": row["number"],
+        "title": row["title"],
+        "state": row["state"],
+        "url": row["url"],
+        "labels": row["labels"] or [],
+    }
+    return issue_meta, files, str(row["title"] or "")
+
+
+def check_collisions(
+    graph: ContriberossGraph,
+    target_files: list[str] | None = None,
+    query_text: str = "",
+    exclude_pr: int | None = None,
+    exclude_issue: int | None = None,
+) -> list[CollisionHit]:
+    """Detect colliding PRs (direct + 2-hop file overlap) and hybrid full-text/vector matches."""
+    files = [normalize_repo_path(f) for f in (target_files or []) if f.strip()]
+    hits: list[CollisionHit] = []
+    seen_pr_keys: set[str] = set()
+
+    # 1. Direct file overlap via TOUCHES edges
+    if files:
+        rows = graph.execute(
+            """
+            MATCH (p:PullRequest)-[:TOUCHES]->(f:File)
+            WHERE f.path IN $files
+            OPTIONAL MATCH (u:Person)-[:AUTHORED]->(p)
+            RETURN p.key AS key, p.number AS number, p.title AS title, p.state AS state,
+                   p.url AS url, coalesce(u.login, '') AS author,
+                   collect(DISTINCT f.path) AS overlap
+            ORDER BY CASE WHEN p.state = 'open' THEN 0 ELSE 1 END, p.number DESC
+            LIMIT 20
+            """,
+            {"files": files},
+        )
+        for row in rows:
+            if exclude_pr is not None and int(row["number"]) == exclude_pr:
+                continue
+            key = str(row["key"])
+            seen_pr_keys.add(key)
+            is_open = str(row["state"]).lower() == "open"
+            hits.append(
+                CollisionHit(
+                    kind="open_pr_file_overlap" if is_open else "recent_pr_file_overlap",
+                    key=key,
+                    number=int(row["number"]),
+                    title=str(row["title"]),
+                    state=str(row["state"]),
+                    url=str(row["url"] or ""),
+                    author=str(row["author"] or ""),
+                    evidence=[f"Directly touches: {', '.join(sorted(row['overlap']))}"],
+                    score=1.0 if is_open else 0.7,
+                )
+            )
+
+        # 2. 2-hop neighborhood overlap: open PR touches a referenced or co-changed file
+        nb_rows = graph.execute(
+            """
+            MATCH (f:File)-[:REFERENCES|CO_CHANGED_WITH]-(nb:File)<-[:TOUCHES]-(p:PullRequest)
+            WHERE f.path IN $files AND NOT nb.path IN $files AND p.state = 'open'
+            OPTIONAL MATCH (u:Person)-[:AUTHORED]->(p)
+            RETURN p.key AS key, p.number AS number, p.title AS title, p.state AS state,
+                   p.url AS url, coalesce(u.login, '') AS author,
+                   collect(DISTINCT nb.path) AS nb_files,
+                   collect(DISTINCT f.path) AS via_files
+            LIMIT 15
+            """,
+            {"files": files},
+        )
+        for row in nb_rows:
+            if exclude_pr is not None and int(row["number"]) == exclude_pr:
+                continue
+            key = str(row["key"])
+            if key in seen_pr_keys:
+                continue
+            seen_pr_keys.add(key)
+            hits.append(
+                CollisionHit(
+                    kind="neighbor_pr_overlap",
+                    key=key,
+                    number=int(row["number"]),
+                    title=str(row["title"]),
+                    state=str(row["state"]),
+                    url=str(row["url"] or ""),
+                    author=str(row["author"] or ""),
+                    evidence=[
+                        f"Touches coupled neighbor file(s) {', '.join(sorted(row['nb_files'])[:3])} "
+                        f"linked to {', '.join(sorted(row['via_files'])[:2])}"
+                    ],
+                    score=0.8,
+                )
+            )
+
+    # 3. Hybrid Relate FULLTEXT + VECTOR index search with Reciprocal Rank Fusion (RRF)
+    combined_query = " ".join([query_text, *files]).strip()
+    ft_terms = _sanitize_fulltext_query(combined_query)
+    if ft_terms:
+        q_vec = embed_text(combined_query, EMBEDDING_DIM)
+        _append_hybrid_hits(
+            graph=graph,
+            label="PullRequest",
+            ft_index="pr_ft",
+            vec_index="pr_vec",
+            ft_terms=ft_terms,
+            q_vec=q_vec,
+            seen_keys=seen_pr_keys,
+            exclude_num=exclude_pr,
+            hit_kind="hybrid_pr",
+            out_hits=hits,
+        )
+        _append_hybrid_hits(
+            graph=graph,
+            label="Issue",
+            ft_index="issue_ft",
+            vec_index="issue_vec",
+            ft_terms=ft_terms,
+            q_vec=q_vec,
+            seen_keys=set(),
+            exclude_num=exclude_issue,
+            hit_kind="hybrid_issue",
+            out_hits=hits,
+        )
+
+    hits.sort(key=lambda h: (0 if h.kind == "open_pr_file_overlap" else 1, -h.score, -h.number))
+    return hits
+
+
+def _append_hybrid_hits(
+    *,
+    graph: ContriberossGraph,
+    label: str,
+    ft_index: str,
+    vec_index: str,
+    ft_terms: str,
+    q_vec: list[float],
+    seen_keys: set[str],
+    exclude_num: int | None,
+    hit_kind: str,
+    out_hits: list[CollisionHit],
+) -> None:
+    ft_rows = graph.execute(
+        f"""
+        MATCH (n:{label})
+        SEARCH n IN (FULLTEXT INDEX {ft_index} FOR $q LIMIT 10)
+        SCORE AS ft_score
+        OPTIONAL MATCH (u:Person)-[:AUTHORED]->(n)
+        RETURN n.key AS key, n.number AS number, n.title AS title, n.state AS state,
+               n.url AS url, coalesce(u.login, '') AS author, ft_score
+        """,
+        {"q": ft_terms},
+    )
+    vec_rows = graph.execute(
+        f"""
+        MATCH (n:{label})
+        SEARCH n IN (VECTOR INDEX {vec_index} FOR vector($v, $dim, FLOAT32) LIMIT 10)
+        SCORE AS vec_score
+        OPTIONAL MATCH (u:Person)-[:AUTHORED]->(n)
+        RETURN n.key AS key, n.number AS number, n.title AS title, n.state AS state,
+               n.url AS url, coalesce(u.login, '') AS author, vec_score
+        """,
+        {"v": q_vec, "dim": EMBEDDING_DIM},
+    )
+
+    by_key: dict[str, dict[str, Any]] = {}
+    rrf: defaultdict[str, float] = defaultdict(float)
+    sources: defaultdict[str, list[str]] = defaultdict(list)
+
+    for rank, row in enumerate(ft_rows, start=1):
+        ft_score = float(row["ft_score"])
+        if ft_score < 0.75:
+            continue
+        key = str(row["key"])
+        by_key[key] = row
+        rrf[key] += 1.0 / (60.0 + rank)
+        sources[key].append(f"fulltext={ft_score:.2f}")
+
+    # Relate normalizes vector cosine similarity to (1 + cos) / 2 in [0.0, 1.0] (0.50 = orthogonal).
+    for rank, row in enumerate(vec_rows, start=1):
+        sim = float(row["vec_score"])
+        if sim < 0.62:
+            continue
+        key = str(row["key"])
+        if key not in by_key and sim < 0.68:
+            continue
+        by_key.setdefault(key, row)
+        rrf[key] += 1.0 / (60.0 + rank)
+        sources[key].append(f"vector_sim={sim:.2f}")
+
+    ranked = sorted(rrf.items(), key=lambda kv: kv[1], reverse=True)[:3]
+    for key, rrf_score in ranked:
+        if key in seen_keys:
+            continue
+        row = by_key[key]
+        if exclude_num is not None and int(row["number"]) == exclude_num:
+            continue
+        mode = "hybrid (fulltext + vector)" if len(sources[key]) == 2 else sources[key][0].split("=")[0]
+        out_hits.append(
+            CollisionHit(
+                kind=hit_kind,
+                key=key,
+                number=int(row["number"]),
+                title=str(row["title"]),
+                state=str(row["state"]),
+                url=str(row["url"] or ""),
+                author=str(row["author"] or ""),
+                evidence=[f"Matched via Relate {mode}: {', '.join(sources[key])}"],
+                score=round(min(0.65, rrf_score * 20.0), 3),
+            )
+        )
+
+
+def find_reviewers(
+    graph: ContriberossGraph,
+    target_files: list[str] | None = None,
+) -> list[ReviewerCandidate]:
+    """Identify true subsystem reviewers by combining CODEOWNERS, PR review history, and GOVERNANCE.md."""
+    files = [normalize_repo_path(f) for f in (target_files or []) if f.strip()]
+    candidates: dict[str, ReviewerCandidate] = {}
+
+    if files:
+        # 1. Explicit CODEOWNERS edges
+        owner_rows = graph.execute(
+            """
+            MATCH (u:Person)-[o:OWNS_PATH]->(f:File)
+            WHERE f.path IN $files
+            OPTIONAL MATCH (u)-[g:GOVERNS]->(:Repo)
+            RETURN u.login AS login, coalesce(u.name, '') AS name,
+                   coalesce(u.github_association, '') AS assoc,
+                   coalesce(g.role, '') AS gov_role,
+                   coalesce(g.source_file, '') AS gov_src,
+                   collect(DISTINCT o.pattern) AS patterns
+            """,
+            {"files": files},
+        )
+        for row in owner_rows:
+            login = str(row["login"])
+            gov_role = str(row["gov_role"] or "")
+            assoc = str(row["assoc"] or "")
+            candidates[login] = ReviewerCandidate(
+                login=login,
+                name=str(row["name"] or ""),
+                github_association=assoc,
+                governance_role=gov_role,
+                governance_source=str(row["gov_src"] or ""),
+                hidden_governance_role=bool(gov_role and assoc.upper() in ("", "NONE", "CONTRIBUTOR")),
+                is_codeowner=True,
+                codeowner_patterns=sorted(row["patterns"] or []),
+                score=5.0 + (2.0 if gov_role else 0.0),
+            )
+
+        # 2. Direct PR reviewers on target files (and 1-hop neighbors)
+        rev_rows = graph.execute(
+            """
+            MATCH (u:Person)-[r:REVIEWED]->(p:PullRequest)-[:TOUCHES]->(f:File)
+            WHERE f.path IN $files
+            OPTIONAL MATCH (u)-[g:GOVERNS]->(:Repo)
+            RETURN u.login AS login, coalesce(u.name, '') AS name,
+                   coalesce(u.github_association, '') AS assoc,
+                   coalesce(g.role, '') AS gov_role,
+                   coalesce(g.source_file, '') AS gov_src,
+                   count(DISTINCT p) AS prs_reviewed,
+                   collect(DISTINCT r.state) AS states,
+                   collect(DISTINCT f.path) AS rev_files
+            ORDER BY prs_reviewed DESC
+            LIMIT 15
+            """,
+            {"files": files},
+        )
+        for row in rev_rows:
+            login = str(row["login"])
+            if _is_bot_login(login):
+                continue
+            gov_role = str(row["gov_role"] or "")
+            assoc = str(row["assoc"] or "")
+            prs_rev = int(row["prs_reviewed"])
+            states = sorted(s for s in (row["states"] or []) if s)
+            rev_files = sorted(f for f in (row["rev_files"] or []) if f)
+            approval_bonus = 2.0 if "APPROVED" in states else 0.0
+            gov_bonus = 3.0 if gov_role else 0.0
+            pts = prs_rev * 2.0 + approval_bonus + gov_bonus
+
+            existing = candidates.get(login)
+            if existing:
+                existing.prs_reviewed = prs_rev
+                existing.review_states = states
+                existing.reviewed_files = rev_files
+                existing.score += pts
+            else:
+                candidates[login] = ReviewerCandidate(
+                    login=login,
+                    name=str(row["name"] or ""),
+                    github_association=assoc,
+                    governance_role=gov_role,
+                    governance_source=str(row["gov_src"] or ""),
+                    hidden_governance_role=bool(gov_role and assoc.upper() in ("", "NONE", "CONTRIBUTOR")),
+                    prs_reviewed=prs_rev,
+                    review_states=states,
+                    reviewed_files=rev_files,
+                    score=pts,
+                )
+
+    # 3. Fallback: repo-wide active reviewers with governance authority when file history is sparse
+    if not candidates:
+        fallback_rows = graph.execute(
+            """
+            MATCH (u:Person)-[r:REVIEWED]->(p:PullRequest)
+            OPTIONAL MATCH (u)-[g:GOVERNS]->(:Repo)
+            RETURN u.login AS login, coalesce(u.name, '') AS name,
+                   coalesce(u.github_association, '') AS assoc,
+                   coalesce(g.role, '') AS gov_role,
+                   coalesce(g.source_file, '') AS gov_src,
+                   count(DISTINCT p) AS prs_reviewed,
+                   collect(DISTINCT r.state) AS states
+            ORDER BY prs_reviewed DESC
+            LIMIT 8
+            """
+        )
+        for row in fallback_rows:
+            login = str(row["login"])
+            if _is_bot_login(login):
+                continue
+            gov_role = str(row["gov_role"] or "")
+            assoc = str(row["assoc"] or "")
+            prs_rev = int(row["prs_reviewed"])
+            candidates[login] = ReviewerCandidate(
+                login=login,
+                name=str(row["name"] or ""),
+                github_association=assoc,
+                governance_role=gov_role,
+                governance_source=str(row["gov_src"] or ""),
+                hidden_governance_role=bool(gov_role and assoc.upper() in ("", "NONE", "CONTRIBUTOR")),
+                prs_reviewed=prs_rev,
+                review_states=sorted(s for s in (row["states"] or []) if s),
+                score=prs_rev * 1.5 + (3.0 if gov_role else 0.0),
+            )
+
+    return sorted(candidates.values(), key=lambda c: (-c.score, c.login))[:10]
+
+
+def check_blast_radius(
+    graph: ContriberossGraph,
+    target_files: list[str] | None = None,
+) -> list[FileBlastRadius]:
+    """Compute inbound workflows, code references, git co-changes, and dead-code signals."""
+    files = [normalize_repo_path(f) for f in (target_files or []) if f.strip()]
+    results: list[FileBlastRadius] = []
+
+    for path in files:
+        meta_rows = graph.execute(
+            """
+            MATCH (f:File {path: $path})
+            RETURN coalesce(f.category, '') AS category,
+                   coalesce(f.missing_workflow_ref, '') AS missing_wf
+            LIMIT 1
+            """,
+            {"path": path},
+        )
+        category = str(meta_rows[0]["category"]) if meta_rows else ""
+        missing_wf = str(meta_rows[0]["missing_wf"]) if meta_rows else ""
+
+        wf_rows = graph.execute(
+            """
+            MATCH (w:Workflow)-[:CALLS_FILE]->(f:File {path: $path})
+            RETURN w.name AS name, w.path AS path, coalesce(w.triggers, []) AS triggers
+            """,
+            {"path": path},
+        )
+        in_rows = graph.execute(
+            """
+            MATCH (caller:File)-[r:REFERENCES]->(f:File {path: $path})
+            RETURN caller.path AS path, coalesce(caller.category, '') AS category,
+                   coalesce(r.kind, 'reference') AS kind
+            LIMIT 25
+            """,
+            {"path": path},
+        )
+        out_rows = graph.execute(
+            """
+            MATCH (f:File {path: $path})-[r:REFERENCES]->(dep:File)
+            RETURN dep.path AS path, coalesce(dep.category, '') AS category,
+                   coalesce(r.kind, 'reference') AS kind
+            LIMIT 25
+            """,
+            {"path": path},
+        )
+        co_rows = graph.execute(
+            """
+            MATCH (f:File {path: $path})-[c:CO_CHANGED_WITH]-(sib:File)
+            RETURN sib.path AS path, c.count AS count
+            ORDER BY c.count DESC
+            LIMIT 10
+            """,
+            {"path": path},
+        )
+
+        probable_dead = False
+        dead_reason = ""
+        if missing_wf:
+            probable_dead = True
+            dead_reason = (
+                f"References GitHub Actions workflow '{missing_wf}', which does not exist in "
+                ".github/workflows/."
+            )
+        elif (
+            category == "script"
+            and not wf_rows
+            and not in_rows
+            and meta_rows
+        ):
+            probable_dead = True
+            dead_reason = (
+                "Script under dev/scripts/tools/ci has 0 inbound workflow callers and 0 code/manifest references."
+            )
+
+        results.append(
+            FileBlastRadius(
+                path=path,
+                category=category,
+                workflows_calling=wf_rows,
+                inbound_references=in_rows,
+                outbound_references=out_rows,
+                co_changed_files=co_rows,
+                missing_workflow_ref=missing_wf,
+                probable_dead_code=probable_dead,
+                dead_code_reason=dead_reason,
+            )
+        )
+    return results
+
+
+def trace_lineage(
+    graph: ContriberossGraph,
+    issue_number: int | None = None,
+    target_files: list[str] | None = None,
+    collisions: list[CollisionHit] | None = None,
+    reviewers: list[ReviewerCandidate] | None = None,
+) -> tuple[list[LineagePath], SubgraphPayload]:
+    """Trace Relate SHORTEST 1 paths and build a visualization-ready neighborhood subgraph."""
+    files = [normalize_repo_path(f) for f in (target_files or []) if f.strip()]
+    paths: list[LineagePath] = []
+    nodes_map: dict[str, dict[str, Any]] = {}
+    edges_seen: set[tuple[str, str, str]] = set()
+    edges: list[dict[str, Any]] = []
+
+    def add_node(node_id: str, label: str, title: str, **props: Any) -> None:
+        if node_id not in nodes_map:
+            nodes_map[node_id] = {"id": node_id, "label": label, "title": title, **props}
+
+    def add_edge(src: str, dst: str, rel: str, **props: Any) -> None:
+        key = (src, dst, rel)
+        if key not in edges_seen:
+            edges_seen.add(key)
+            edges.append({"source": src, "target": dst, "type": rel, **props})
+
+    # 1. Shortest-path lineage from target issue to touched files / colliding PRs / reviewers
+    if issue_number is not None:
+        issue_rows = graph.execute(
+            "MATCH (i:Issue {number: $n}) RETURN i.key AS key, i.title AS title, i.state AS state, i.url AS url LIMIT 1",
+            {"n": int(issue_number)},
+        )
+        if issue_rows:
+            i_row = issue_rows[0]
+            i_id = f"Issue:{i_row['key']}"
+            add_node(
+                i_id,
+                "Issue",
+                f"#{issue_number}: {i_row['title']}",
+                state=i_row["state"],
+                url=i_row["url"],
+                focus=True,
+            )
+            for hit in (collisions or [])[:5]:
+                if hit.kind in ("open_pr_file_overlap", "recent_pr_file_overlap", "neighbor_pr_overlap", "hybrid_pr"):
+                    sp = graph.execute(
+                        """
+                        MATCH p = SHORTEST 1 (:Issue {number: $inum})-[]-{1,4}(:PullRequest {key: $pkey})
+                        RETURN length(p) AS hops
+                        """,
+                        {"inum": int(issue_number), "pkey": hit.key},
+                    )
+                    if sp:
+                        hops = int(sp[0]["hops"])
+                        paths.append(
+                            LineagePath(
+                                source=f"Issue #{issue_number}",
+                                target=f"PR #{hit.number} ({hit.state})",
+                                hops=hops,
+                                summary=f"Connected in {hops} graph hop(s) via shared files/references.",
+                            )
+                        )
+
+    # 2. Shortest-path lineage between target files and governance committers / workflows
+    for fp in files[:5]:
+        f_id = f"File:{fp}"
+        add_node(f_id, "File", fp, focus=True)
+        # Workflows calling this file
+        for wf in graph.execute(
+            "MATCH (w:Workflow)-[:CALLS_FILE]->(f:File {path: $p}) RETURN w.name AS name, w.path AS path",
+            {"p": fp},
+        ):
+            w_id = f"Workflow:{wf['path']}"
+            add_node(w_id, "Workflow", str(wf["name"]), path=wf["path"])
+            add_edge(w_id, f_id, "CALLS_FILE")
+        # Inbound & outbound file references
+        for ref in graph.execute(
+            "MATCH (a:File)-[r:REFERENCES]->(f:File {path: $p}) RETURN a.path AS path, r.kind AS kind LIMIT 12",
+            {"p": fp},
+        ):
+            r_id = f"File:{ref['path']}"
+            add_node(r_id, "File", str(ref["path"]))
+            add_edge(r_id, f_id, "REFERENCES", kind=ref["kind"])
+        for dep in graph.execute(
+            "MATCH (f:File {path: $p})-[r:REFERENCES]->(b:File) RETURN b.path AS path, r.kind AS kind LIMIT 12",
+            {"p": fp},
+        ):
+            d_id = f"File:{dep['path']}"
+            add_node(d_id, "File", str(dep["path"]))
+            add_edge(f_id, d_id, "REFERENCES", kind=dep["kind"])
+        for co in graph.execute(
+            "MATCH (f:File {path: $p})-[c:CO_CHANGED_WITH]-(b:File) RETURN b.path AS path, c.count AS count ORDER BY c.count DESC LIMIT 6",
+            {"p": fp},
+        ):
+            c_id = f"File:{co['path']}"
+            add_node(c_id, "File", str(co["path"]))
+            add_edge(f_id, c_id, "CO_CHANGED_WITH", count=co["count"])
+
+        # Shortest path from file to top reviewer
+        for rev in (reviewers or [])[:3]:
+            sp = graph.execute(
+                """
+                MATCH p = SHORTEST 1 (:Person {login: $login})-[]-{1,4}(:File {path: $fp})
+                RETURN length(p) AS hops
+                """,
+                {"login": rev.login, "fp": fp},
+            )
+            if sp:
+                hops = int(sp[0]["hops"])
+                role_tag = f" [{rev.governance_role}]" if rev.governance_role else ""
+                paths.append(
+                    LineagePath(
+                        source=f"@{rev.login}{role_tag}",
+                        target=fp,
+                        hops=hops,
+                        summary=f"Shortest ownership/review path is {hops} hop(s).",
+                    )
+                )
+
+    # 3. Add colliding PRs & Issues into the subgraph
+    for hit in (collisions or [])[:12]:
+        if hit.kind.endswith("issue"):
+            n_id = f"Issue:{hit.key}"
+            add_node(n_id, "Issue", f"#{hit.number}: {hit.title}", state=hit.state, url=hit.url)
+        else:
+            n_id = f"PR:{hit.key}"
+            add_node(
+                n_id,
+                "PullRequest",
+                f"PR #{hit.number}: {hit.title}",
+                state=hit.state,
+                url=hit.url,
+                collision=hit.kind == "open_pr_file_overlap",
+            )
+            for row in graph.execute(
+                "MATCH (p:PullRequest {key: $k})-[:TOUCHES]->(f:File) RETURN f.path AS path LIMIT 10",
+                {"k": hit.key},
+            ):
+                if row["path"] in files or f"File:{row['path']}" in nodes_map:
+                    add_node(f"File:{row['path']}", "File", str(row["path"]))
+                    add_edge(n_id, f"File:{row['path']}", "TOUCHES")
+            for row in graph.execute(
+                "MATCH (p:PullRequest {key: $k})-[r:CLOSES|MENTIONS]->(i:Issue) RETURN i.key AS ik, i.number AS n, i.title AS t, type(r) AS rt",
+                {"k": hit.key},
+            ):
+                i_id = f"Issue:{row['ik']}"
+                add_node(i_id, "Issue", f"#{row['n']}: {row['t']}")
+                add_edge(n_id, i_id, str(row["rt"]))
+
+    # 4. Add top reviewers & governance edges into the subgraph
+    repo_name = _resolve_repo_name(graph)
+    if repo_name and reviewers:
+        add_node(f"Repo:{repo_name}", "Repo", repo_name)
+    for rev in (reviewers or [])[:8]:
+        u_id = f"Person:{rev.login}"
+        add_node(
+            u_id,
+            "Person",
+            f"@{rev.login}",
+            governance_role=rev.governance_role,
+            github_association=rev.github_association,
+            hidden_governance=rev.hidden_governance_role,
+        )
+        if rev.governance_role and repo_name:
+            add_edge(u_id, f"Repo:{repo_name}", "GOVERNS", role=rev.governance_role)
+        for fp in rev.reviewed_files:
+            if f"File:{fp}" in nodes_map:
+                add_edge(u_id, f"File:{fp}", "REVIEWED_AREA")
+        if rev.is_codeowner:
+            for fp in files:
+                if f"File:{fp}" in nodes_map:
+                    add_edge(u_id, f"File:{fp}", "OWNS_PATH")
+
+    return paths, SubgraphPayload(nodes=list(nodes_map.values()), edges=edges)
+
+
+def run_preflight(
+    graph: ContriberossGraph,
+    *,
+    issue_number: int | None = None,
+    target_files: list[str] | None = None,
+    query_text: str = "",
+    exclude_pr: int | None = None,
+) -> PreflightReport:
+    """Execute all 4 Relate preflight engines and synthesize a clear GO/STOP verdict."""
+    repo = _resolve_repo_name(graph)
+    files = [normalize_repo_path(f) for f in (target_files or []) if f.strip()]
+    effective_query = query_text.strip()
+    issue_meta: dict[str, Any] | None = None
+
+    if issue_number is not None:
+        issue_meta, issue_files, issue_title = _resolve_issue_context(graph, issue_number)
+        for fp in issue_files:
+            if fp not in files:
+                files.append(fp)
+        if not effective_query and issue_title:
+            effective_query = issue_title
+
+    collisions = check_collisions(
+        graph,
+        target_files=files,
+        query_text=effective_query,
+        exclude_pr=exclude_pr,
+        exclude_issue=issue_number,
+    )
+    reviewers = find_reviewers(graph, target_files=files)
+    blast = check_blast_radius(graph, target_files=files)
+    lineage_paths, subgraph = trace_lineage(
+        graph,
+        issue_number=issue_number,
+        target_files=files,
+        collisions=collisions,
+        reviewers=reviewers,
+    )
+
+    reasons: list[str] = []
+    open_direct = [c for c in collisions if c.kind == "open_pr_file_overlap"]
+    dead_files = [b for b in blast if b.probable_dead_code]
+    high_blast = [
+        b
+        for b in blast
+        if len(b.workflows_calling) > 0 or len(b.inbound_references) >= 2 or len(b.co_changed_files) >= 3
+    ]
+
+    if open_direct:
+        verdict = "STOP — ACTIVE COLLISION"
+        pr_nums = ", ".join(f"#{c.number}" for c in open_direct[:3])
+        reasons.append(f"Open PR(s) already touch target file(s): {pr_nums}.")
+    elif dead_files:
+        verdict = "STOP — PROBABLE DEAD CODE"
+        for df in dead_files:
+            reasons.append(f"{df.path}: {df.dead_code_reason}")
+    elif high_blast:
+        verdict = "CAUTION — HIGH BLAST RADIUS"
+        for hb in high_blast:
+            reasons.append(
+                f"{hb.path} is called by {len(hb.workflows_calling)} workflow(s), "
+                f"{len(hb.inbound_references)} file(s), and co-changes with {len(hb.co_changed_files)} sibling(s)."
+            )
+    else:
+        verdict = "CLEAR — READY TO BRANCH"
+        reasons.append("No open colliding PRs or dead-code traps found on target files.")
+
+    hidden_gov = [r for r in reviewers if r.hidden_governance_role]
+    if hidden_gov:
+        names = ", ".join(f"@{r.login} ({r.governance_role})" for r in hidden_gov[:3])
+        reasons.append(
+            f"Governance alert: {names} hold repo authority in governance docs even though GitHub association is '{hidden_gov[0].github_association or 'hidden'}'."
+        )
+
+    return PreflightReport(
+        repo=repo,
+        verdict=verdict,
+        reasons=reasons,
+        target_issue=issue_meta,
+        target_files=files,
+        query_text=effective_query,
+        collisions=collisions,
+        reviewers=reviewers,
+        blast_radius=blast,
+        lineage_paths=lineage_paths,
+        subgraph=subgraph,
+    )

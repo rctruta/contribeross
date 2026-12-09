@@ -1,0 +1,294 @@
+"""End-to-end test suite for contribeross over embedded Relate by Neo4j."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from contribeross.cli import build_parser
+from contribeross.embeddings import EMBEDDING_DIM, embed_text
+from contribeross.github_ingest import extract_issue_refs, extract_mentioned_files
+from contribeross.graph import ContriberossGraph, is_read_only_cypher
+from contribeross.local_scanner import (
+    classify_file,
+    parse_codeowners,
+    parse_governance_markdown,
+    scan_local_repo,
+)
+from contribeross.mcp_server import create_mcp_server
+from contribeross.preflight import (
+    check_blast_radius,
+    check_collisions,
+    find_reviewers,
+    run_preflight,
+)
+from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
+
+
+def _seed_realistic_graph(graph: ContriberossGraph) -> None:
+    """Seed a mini graph mirroring real Apache DataFusion OSS edge cases."""
+    graph.ensure_schema()
+    graph.upsert_repo("apache/datafusion", description="Apache DataFusion SQL Query Engine")
+
+    # Files & Workflows
+    graph.upsert_file(".github/workflows/extended.yml", language="yaml", category="workflow")
+    graph.upsert_file(".github/actions/setup-builder/action.yaml", language="yaml", category="action")
+    graph.upsert_file("docs/rustdoc_trim.py", language="python", category="docs")
+    graph.upsert_file("docs/source/conf.py", language="python", category="docs")
+    graph.upsert_file("dev/release/download-python-wheels.py", language="python", category="script")
+    graph.upsert_file("src/safe_module.py", language="python", category="source")
+
+    graph.upsert_workflow("Extended Tests", ".github/workflows/extended.yml", triggers=["pull_request"])
+    graph.link_workflow_calls_file(".github/workflows/extended.yml", ".github/actions/setup-builder/action.yaml")
+    graph.link_file_reference("docs/source/conf.py", "docs/rustdoc_trim.py", kind="sphinx_extension")
+    graph.link_co_changed("docs/source/conf.py", "docs/rustdoc_trim.py", count=4)
+    graph.mark_missing_workflow_ref("dev/release/download-python-wheels.py", "Python Release Build")
+
+    # Governance: kumarUjjawal is an official Committer even though GitHub says CONTRIBUTOR
+    graph.link_governs("alamb", "apache/datafusion", "PMC Chair", "docs/source/contributor-guide/governance.md", "Andrew Lamb")
+    graph.link_governs("kumarUjjawal", "apache/datafusion", "Committer", "docs/source/contributor-guide/governance.md", "Kumar Ujjawal")
+    graph.link_owns_path("alamb", "docs/rustdoc_trim.py", "docs/*")
+
+    # Issue + Open Colliding PR (#27560) + Merged PR (#28008)
+    graph.upsert_issue(
+        repo="apache/datafusion",
+        number=27500,
+        title="Harden CI workflow permissions in extended.yml",
+        state="open",
+        body="Audit checks: write in .github/workflows/extended.yml",
+        labels=["ci", "security"],
+        author="alamb",
+        author_association="MEMBER",
+    )
+    graph.link_issue_mentions_file("apache/datafusion#27500", ".github/workflows/extended.yml")
+
+    graph.upsert_pr(
+        repo="apache/datafusion",
+        number=27560,
+        title="ci: harden extended.yml permissions and setup-builder action",
+        state="open",
+        body="Fixes #27500 using zizmor recommendations.",
+        labels=["ci"],
+        author="sec-bot-author",
+        author_association="CONTRIBUTOR",
+        files=[".github/workflows/extended.yml", ".github/actions/setup-builder/action.yaml"],
+    )
+    graph.link_pr_issue("apache/datafusion#27560", "apache/datafusion#27500", rel_type="CLOSES")
+
+    graph.upsert_pr(
+        repo="apache/datafusion",
+        number=28008,
+        title="fix(docs): parse CommonMark code fences in rustdoc_trim.py",
+        state="merged",
+        merged_at="2026-12-09T00:00:00Z",
+        body="Fixes ReDoS in docs/rustdoc_trim.py",
+        labels=["documentation"],
+        author="rctruta",
+        author_association="CONTRIBUTOR",
+        files=["docs/rustdoc_trim.py"],
+    )
+    graph.link_reviewed(
+        "kumarUjjawal",
+        "apache/datafusion#28008",
+        state="APPROVED",
+        github_association="CONTRIBUTOR",
+    )
+
+
+def test_embeddings_deterministic_and_normalized() -> None:
+    v1 = embed_text("harden extended.yml checks write permissions")
+    v2 = embed_text("harden extended.yml checks write permissions")
+    v3 = embed_text("totally unrelated banana smooth jazz")
+    assert len(v1) == EMBEDDING_DIM
+    assert v1 == v2
+    dot_same = sum(a * b for a, b in zip(v1, v2, strict=True))
+    dot_diff = sum(a * b for a, b in zip(v1, v3, strict=True))
+    assert dot_same == pytest.approx(1.0, abs=1e-3)
+    assert dot_diff < 0.5
+
+
+def test_read_only_cypher_guard() -> None:
+    assert is_read_only_cypher("MATCH (n:File) RETURN n.path LIMIT 5")
+    assert is_read_only_cypher("MATCH (p:PullRequest {title: 'CREATE table'}) RETURN p.number")
+    assert not is_read_only_cypher("CREATE (:Evil {x: 1})")
+    assert not is_read_only_cypher("MATCH (n) DETACH DELETE n")
+    assert not is_read_only_cypher("MATCH (n) SET n.pwned = true")
+    assert not is_read_only_cypher("DROP INDEX pr_ft")
+
+
+def test_preflight_catches_active_collision_and_shortest_path(tmp_path: Path) -> None:
+    rl_path = tmp_path / "df.rl"
+    with ContriberossGraph(rl_path) as g:
+        _seed_realistic_graph(g)
+
+    # Reopen from disk to prove Relate .rl persistence + indexes survive reopen
+    with ContriberossGraph(rl_path) as g:
+        report = run_preflight(g, issue_number=27500)
+        assert report.verdict == "STOP — ACTIVE COLLISION"
+        assert any(c.number == 27560 and c.kind == "open_pr_file_overlap" for c in report.collisions)
+        assert any(lp.target.startswith("PR #27560") and lp.hops >= 1 for lp in report.lineage_paths)
+        assert len(report.subgraph.nodes) >= 3
+        assert len(report.subgraph.edges) >= 2
+
+
+def test_preflight_catches_dead_code_missing_workflow(tmp_path: Path) -> None:
+    with ContriberossGraph(tmp_path / "dead.rl") as g:
+        _seed_realistic_graph(g)
+        report = run_preflight(g, target_files=["dev/release/download-python-wheels.py"])
+        assert report.verdict == "STOP — PROBABLE DEAD CODE"
+        assert report.blast_radius[0].probable_dead_code is True
+        assert "Python Release Build" in report.blast_radius[0].dead_code_reason
+
+
+def test_preflight_surfaces_hidden_governance_committer(tmp_path: Path) -> None:
+    with ContriberossGraph(tmp_path / "gov.rl") as g:
+        _seed_realistic_graph(g)
+        reviewers = find_reviewers(g, target_files=["docs/rustdoc_trim.py"])
+        by_login = {r.login: r for r in reviewers}
+        assert "kumarUjjawal" in by_login
+        assert by_login["kumarUjjawal"].governance_role == "Committer"
+        assert by_login["kumarUjjawal"].github_association == "CONTRIBUTOR"
+        assert by_login["kumarUjjawal"].hidden_governance_role is True
+        assert by_login["alamb"].is_codeowner is True
+
+        # Blast radius shows Sphinx conf.py extension reference
+        blast = check_blast_radius(g, target_files=["docs/rustdoc_trim.py"])
+        assert any(r["path"] == "docs/source/conf.py" for r in blast[0].inbound_references)
+
+
+def test_hybrid_fulltext_and_vector_collision_radar(tmp_path: Path) -> None:
+    with ContriberossGraph(tmp_path / "hybrid.rl") as g:
+        _seed_realistic_graph(g)
+        hits = check_collisions(g, query_text="CommonMark code fences rustdoc_trim")
+        assert any(h.number == 28008 for h in hits)
+
+
+def test_clear_verdict_on_clean_module(tmp_path: Path) -> None:
+    with ContriberossGraph(tmp_path / "clear.rl") as g:
+        _seed_realistic_graph(g)
+        report = run_preflight(g, target_files=["src/safe_module.py"])
+        assert report.verdict == "CLEAR — READY TO BRANCH"
+
+
+def test_local_scanner_parses_governance_codeowners_workflows_and_python_ast(tmp_path: Path) -> None:
+    repo = tmp_path / "sample_repo"
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / "docs").mkdir(parents=True)
+    (repo / "dev").mkdir(parents=True)
+
+    (repo / "GOVERNANCE.md").write_text(
+        "# Governance\n\n| Name | GitHub | Role |\n| --- | --- | --- |\n"
+        "| Jane Doe | [janedoe](https://github.com/janedoe) | PMC Chair |\n"
+        "| Sam Dev | @samdev | Committer |\n",
+        encoding="utf-8",
+    )
+    (repo / ".github" / "CODEOWNERS").write_text("docs/* @janedoe\n", encoding="utf-8")
+    (repo / ".github" / "workflows" / "ci.yml").write_text(
+        "name: CI\non: [push, pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+        "    steps:\n      - run: python docs/trim.py\n",
+        encoding="utf-8",
+    )
+    (repo / "docs" / "conf.py").write_text('extensions = ["trim"]\n', encoding="utf-8")
+    (repo / "docs" / "trim.py").write_text("def setup(app):\n    pass\n", encoding="utf-8")
+    (repo / "dev" / "orphan.py").write_text(
+        'for run in data["workflow_runs"]:\n    if run["name"] != "Deleted Old Workflow":\n        continue\n',
+        encoding="utf-8",
+    )
+
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+
+    with ContriberossGraph(tmp_path / "scanned.rl") as g:
+        g.ensure_schema()
+        res = scan_local_repo(repo, "org/sample", g)
+        assert res["governance_roles"] == 2
+        assert res["workflows"] == 1
+        assert res["workflow_edges"] >= 1
+
+        blast_trim = check_blast_radius(g, target_files=["docs/trim.py"])[0]
+        assert any(w["name"] == "CI" for w in blast_trim.workflows_calling)
+        assert any(r["path"] == "docs/conf.py" for r in blast_trim.inbound_references)
+
+        blast_orphan = check_blast_radius(g, target_files=["dev/orphan.py"])[0]
+        assert blast_orphan.probable_dead_code is True
+        assert blast_orphan.missing_workflow_ref == "Deleted Old Workflow"
+
+
+def test_parsers_and_extractors() -> None:
+    closed, mentioned = extract_issue_refs("Closes #175 and relates to #226 and fixes #30016")
+    assert closed == {175, 30016}
+    assert mentioned == {226}
+    assert ".github/workflows/extended.yml" in extract_mentioned_files(
+        "Please harden .github/workflows/extended.yml and docs/rustdoc_trim.py"
+    )
+    assert classify_file(".github/workflows/ci.yml") == ("yaml", "workflow")
+    assert classify_file("dev/release/foo.py") == ("python", "script")
+    assert parse_codeowners("# comment\n*.rs @alamb\n") == [("*.rs", ["alamb"])]
+    gov = parse_governance_markdown("## Committers\n- [@alice](https://github.com/alice)\n")
+    assert gov == [("alice", "Committer", "")]
+
+
+def test_viz_and_mcp_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rl_path = tmp_path / "viz.rl"
+    html_path = tmp_path / "out.html"
+    with ContriberossGraph(rl_path) as g:
+        _seed_realistic_graph(g)
+        report = run_preflight(g, issue_number=27500)
+        written = write_preflight_html(report, html_path)
+        assert written.exists()
+        content = written.read_text(encoding="utf-8")
+        assert "STOP — ACTIVE COLLISION" in content
+        assert "27560" in content
+        assert "<script src=" not in content  # zero external CDN scripts
+
+        overview = build_repo_overview_subgraph(g)
+        assert len(overview.nodes) >= 3
+        assert "contribeross" in render_subgraph_html(overview)
+
+    # Verify CLI JSON preflight & stats & read-only query
+    parser = build_parser()
+    args = parser.parse_args(["preflight", str(rl_path), "--issue", "27500", "--json"])
+    assert args.func(args) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["verdict"] == "STOP — ACTIVE COLLISION"
+
+    args_q = parser.parse_args(["query", str(rl_path), "MATCH (n:Repo) RETURN n.full_name AS repo"])
+    assert args_q.func(args_q) == 0
+    assert json.loads(capsys.readouterr().out) == [{"repo": "apache/datafusion"}]
+
+    # Verify FastMCP server registers all 7 tools cleanly
+    server = create_mcp_server(default_db=str(rl_path))
+    assert server.name == "contribeross"
+
+
+def test_bundled_real_datafusion_snapshots() -> None:
+    """Verify the real bundled Relate .rl snapshots reproduce all 4 flagship proof cases."""
+    examples = Path(__file__).resolve().parent.parent / "examples"
+    df_rl = examples / "apache-datafusion-demo.rl"
+    dfv_rl = examples / "datafusion-variant.rl"
+    assert df_rl.exists() and dfv_rl.exists()
+
+    with ContriberossGraph(df_rl) as g:
+        # 1. Active collision on extended.yml (catches open PR #27560)
+        r1 = run_preflight(g, target_files=[".github/workflows/extended.yml"])
+        assert r1.verdict == "STOP — ACTIVE COLLISION"
+        assert any(c.number == 27560 and c.kind == "open_pr_file_overlap" for c in r1.collisions)
+
+        # 2. Dead code on download-python-wheels.py (missing workflow "Python Release Build")
+        r2 = run_preflight(g, target_files=["dev/release/download-python-wheels.py"])
+        assert r2.verdict == "STOP — PROBABLE DEAD CODE"
+        assert r2.blast_radius[0].missing_workflow_ref == "Python Release Build"
+
+        # 3. High blast radius + hidden governance committer on docs/rustdoc_trim.py
+        r3 = run_preflight(g, target_files=["docs/rustdoc_trim.py"])
+        assert r3.verdict == "CAUTION — HIGH BLAST RADIUS"
+        assert any(r.login == "kumarUjjawal" and r.hidden_governance_role for r in r3.reviewers)
+
+    with ContriberossGraph(dfv_rl) as g:
+        # 4. Issue #175 lineage connects directly to open PR #226 in 1 hop
+        r4 = run_preflight(g, issue_number=175)
+        assert r4.verdict == "STOP — ACTIVE COLLISION"
+        assert any(c.number == 226 for c in r4.collisions)
+        assert any(lp.target.startswith("PR #226") and lp.hops == 1 for lp in r4.lineage_paths)

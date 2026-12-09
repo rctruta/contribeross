@@ -1,14 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
 [project]
 name = "contribeross"
 version = "0.1.0"
 description = "Embedded graph preflight for open-source contributors, powered by Relate by Neo4j"
+readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "relate-db>=1.6.0",
+    "fastmcp>=2.0.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.0.0",
+    "pyyaml>=6.0.0",
+    "rich>=13.0.0",
+]
+
+[project.scripts]
+contribeross = "contribeross.cli:main"
+contribeross-mcp = "contribeross.mcp_server:main"
 
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
 ]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/contribeross"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

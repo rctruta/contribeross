@@ -1,0 +1,515 @@
+"""Embedded Relate by Neo4j graph store for contribeross."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from typing import Any
+
+import relate
+
+from contribeross.embeddings import EMBEDDING_DIM, embed_text
+
+_WRITE_CLAUSE_RE = re.compile(
+    r"\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|ALTER|FOREACH|LOAD\s+CSV|INSERT)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_repo_path(path: str) -> str:
+    """Normalize a repository-relative path without stripping leading dotfiles like `.github/`."""
+    cleaned = path.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def is_read_only_cypher(query: str) -> bool:
+    """Return True if a Cypher query contains no mutation or DDL clauses."""
+    # Strip single- and double-quoted string literals before checking keywords
+    stripped = re.sub(r"'[^']*'|\"[^\"]*\"", "''", query)
+    # Strip line comments
+    stripped = re.sub(r"//[^\n]*", "", stripped)
+    return _WRITE_CLAUSE_RE.search(stripped) is None
+
+
+class ContriberossGraph:
+    """Thin, typed wrapper over an embedded Relate `.rl` (or `:memory:`) graph."""
+
+    def __init__(self, path: str | Path = ":memory:") -> None:
+        self.path = str(path)
+        self._db = relate.connect(self.path)
+
+    def __enter__(self) -> ContriberossGraph:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._db.close()
+
+    def execute(self, cypher: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """Execute parameterized Cypher and return rows as plain dicts."""
+        cursor = self._db.execute(cypher, params or {})
+        return [dict(row) for row in cursor]
+
+    def execute_read_only(
+        self, cypher: str, params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Execute a verified read-only Cypher query."""
+        if not is_read_only_cypher(cypher):
+            raise ValueError("Only read-only Cypher queries are permitted on this endpoint.")
+        return self.execute(cypher, params)
+
+    def ensure_schema(self) -> None:
+        """Create lookup, full-text, and vector indexes idempotently."""
+        ddl_statements = [
+            "CREATE INDEX repo_name IF NOT EXISTS FOR (r:Repo) ON (r.full_name)",
+            "CREATE INDEX person_login IF NOT EXISTS FOR (p:Person) ON (p.login)",
+            "CREATE INDEX issue_key IF NOT EXISTS FOR (i:Issue) ON (i.key)",
+            "CREATE INDEX pr_key IF NOT EXISTS FOR (p:PullRequest) ON (p.key)",
+            "CREATE INDEX file_path IF NOT EXISTS FOR (f:File) ON (f.path)",
+            "CREATE INDEX workflow_name IF NOT EXISTS FOR (w:Workflow) ON (w.name)",
+            "CREATE FULLTEXT INDEX issue_ft IF NOT EXISTS FOR (i:Issue) ON EACH [i.search_text]",
+            "CREATE FULLTEXT INDEX pr_ft IF NOT EXISTS FOR (p:PullRequest) ON EACH [p.search_text]",
+            "CREATE FULLTEXT INDEX file_ft IF NOT EXISTS FOR (f:File) ON EACH [f.search_text]",
+            "CREATE VECTOR INDEX issue_vec IF NOT EXISTS FOR (i:Issue) ON i.embedding WITH [i.state]",
+            "CREATE VECTOR INDEX pr_vec IF NOT EXISTS FOR (p:PullRequest) ON p.embedding WITH [p.state]",
+        ]
+        for stmt in ddl_statements:
+            self._db.execute(stmt)
+
+    # --- Node upserts ---
+
+    def upsert_repo(
+        self,
+        full_name: str,
+        description: str = "",
+        default_branch: str = "main",
+        url: str = "",
+    ) -> None:
+        self._db.execute(
+            """
+            MERGE (r:Repo {full_name: $full_name})
+            SET r.description = $description,
+                r.default_branch = $default_branch,
+                r.url = $url
+            """,
+            {
+                "full_name": full_name,
+                "description": description,
+                "default_branch": default_branch,
+                "url": url or f"https://github.com/{full_name}",
+            },
+        )
+
+    def upsert_person(
+        self,
+        login: str,
+        name: str = "",
+        github_association: str = "",
+    ) -> None:
+        norm_login = login.strip().lstrip("@")
+        if not norm_login:
+            return
+        self._db.execute(
+            """
+            MERGE (p:Person {login: $login})
+            SET p.name = CASE WHEN $name <> '' THEN $name ELSE coalesce(p.name, '') END,
+                p.github_association = CASE
+                    WHEN $assoc <> '' THEN $assoc
+                    ELSE coalesce(p.github_association, '')
+                END
+            """,
+            {"login": norm_login, "name": name.strip(), "assoc": github_association.strip()},
+        )
+
+    def upsert_file(
+        self,
+        path: str,
+        language: str = "",
+        category: str = "",
+        exists_in_head: bool = True,
+    ) -> None:
+        clean_path = normalize_repo_path(path)
+        if not clean_path:
+            return
+        search_text = clean_path.replace("/", " ").replace("_", " ").replace("-", " ")
+        self._db.execute(
+            """
+            MERGE (f:File {path: $path})
+            SET f.language = CASE WHEN $lang <> '' THEN $lang ELSE coalesce(f.language, '') END,
+                f.category = CASE WHEN $cat <> '' THEN $cat ELSE coalesce(f.category, '') END,
+                f.exists_in_head = $exists_in_head,
+                f.search_text = $search_text
+            """,
+            {
+                "path": clean_path,
+                "lang": language,
+                "cat": category,
+                "exists_in_head": exists_in_head,
+                "search_text": search_text,
+            },
+        )
+
+    def upsert_workflow(self, name: str, path: str, triggers: list[str] | None = None) -> None:
+        clean_path = normalize_repo_path(path)
+        self._db.execute(
+            """
+            MERGE (w:Workflow {path: $path})
+            SET w.name = $name,
+                w.triggers = $triggers
+            """,
+            {"path": clean_path, "name": name.strip() or clean_path, "triggers": triggers or []},
+        )
+
+    def upsert_issue(
+        self,
+        repo: str,
+        number: int,
+        title: str,
+        state: str,
+        body: str = "",
+        labels: list[str] | None = None,
+        url: str = "",
+        created_at: str = "",
+        updated_at: str = "",
+        author: str = "",
+        author_association: str = "",
+    ) -> None:
+        key = f"{repo}#{number}"
+        label_list = labels or []
+        snippet = body[:1500]
+        search_text = f"{title} {' '.join(label_list)} {snippet}".strip()
+        emb = embed_text(search_text, EMBEDDING_DIM)
+        self._db.execute(
+            """
+            MERGE (i:Issue {key: $key})
+            SET i.repo = $repo,
+                i.number = $number,
+                i.title = $title,
+                i.state = $state,
+                i.labels = $labels,
+                i.url = $url,
+                i.created_at = $created_at,
+                i.updated_at = $updated_at,
+                i.search_text = $search_text,
+                i.embedding = vector($emb, $dim, FLOAT32)
+            """,
+            {
+                "key": key,
+                "repo": repo,
+                "number": int(number),
+                "title": title,
+                "state": state.lower(),
+                "labels": label_list,
+                "url": url or f"https://github.com/{repo}/issues/{number}",
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "search_text": search_text,
+                "emb": emb,
+                "dim": EMBEDDING_DIM,
+            },
+        )
+        if author:
+            self.upsert_person(author, github_association=author_association)
+            self._db.execute(
+                """
+                MATCH (p:Person {login: $login}), (i:Issue {key: $key})
+                MERGE (p)-[:AUTHORED]->(i)
+                """,
+                {"login": author.strip().lstrip("@"), "key": key},
+            )
+
+    def upsert_pr(
+        self,
+        repo: str,
+        number: int,
+        title: str,
+        state: str,
+        body: str = "",
+        labels: list[str] | None = None,
+        url: str = "",
+        created_at: str = "",
+        updated_at: str = "",
+        merged_at: str = "",
+        author: str = "",
+        author_association: str = "",
+        draft: bool = False,
+        files: list[str] | None = None,
+    ) -> None:
+        key = f"{repo}#{number}"
+        label_list = labels or []
+        file_list = [normalize_repo_path(f) for f in (files or []) if f.strip()]
+        norm_state = "merged" if merged_at else state.lower()
+        snippet = body[:1500]
+        file_tokens = " ".join(file_list[:40])
+        search_text = f"{title} {' '.join(label_list)} {file_tokens} {snippet}".strip()
+        emb = embed_text(search_text, EMBEDDING_DIM)
+        self._db.execute(
+            """
+            MERGE (p:PullRequest {key: $key})
+            SET p.repo = $repo,
+                p.number = $number,
+                p.title = $title,
+                p.state = $state,
+                p.draft = $draft,
+                p.labels = $labels,
+                p.url = $url,
+                p.created_at = $created_at,
+                p.updated_at = $updated_at,
+                p.merged_at = $merged_at,
+                p.search_text = $search_text,
+                p.embedding = vector($emb, $dim, FLOAT32)
+            """,
+            {
+                "key": key,
+                "repo": repo,
+                "number": int(number),
+                "title": title,
+                "state": norm_state,
+                "draft": bool(draft),
+                "labels": label_list,
+                "url": url or f"https://github.com/{repo}/pull/{number}",
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "merged_at": merged_at,
+                "search_text": search_text,
+                "emb": emb,
+                "dim": EMBEDDING_DIM,
+            },
+        )
+        if author:
+            self.upsert_person(author, github_association=author_association)
+            self._db.execute(
+                """
+                MATCH (u:Person {login: $login}), (p:PullRequest {key: $key})
+                MERGE (u)-[:AUTHORED]->(p)
+                """,
+                {"login": author.strip().lstrip("@"), "key": key},
+            )
+        for path in file_list:
+            self.link_pr_touches(key, path)
+
+    # --- Relationship helpers ---
+
+    def link_pr_touches(
+        self,
+        pr_key: str,
+        file_path: str,
+        additions: int = 0,
+        deletions: int = 0,
+        status: str = "modified",
+    ) -> None:
+        clean_path = normalize_repo_path(file_path)
+        if not clean_path:
+            return
+        self.upsert_file(clean_path)
+        self._db.execute(
+            """
+            MATCH (p:PullRequest {key: $pr_key}), (f:File {path: $path})
+            MERGE (p)-[r:TOUCHES]->(f)
+            SET r.additions = $additions,
+                r.deletions = $deletions,
+                r.status = $status
+            """,
+            {
+                "pr_key": pr_key,
+                "path": clean_path,
+                "additions": int(additions),
+                "deletions": int(deletions),
+                "status": status,
+            },
+        )
+
+    def link_reviewed(
+        self,
+        login: str,
+        pr_key: str,
+        state: str = "COMMENTED",
+        github_association: str = "",
+        submitted_at: str = "",
+    ) -> None:
+        norm_login = login.strip().lstrip("@")
+        if not norm_login:
+            return
+        self.upsert_person(norm_login, github_association=github_association)
+        self._db.execute(
+            """
+            MATCH (u:Person {login: $login}), (p:PullRequest {key: $pr_key})
+            MERGE (u)-[r:REVIEWED]->(p)
+            SET r.state = $state,
+                r.submitted_at = $submitted_at,
+                r.count = coalesce(r.count, 0) + 1
+            """,
+            {
+                "login": norm_login,
+                "pr_key": pr_key,
+                "state": state.upper(),
+                "submitted_at": submitted_at,
+            },
+        )
+
+    def link_pr_issue(self, pr_key: str, issue_key: str, rel_type: str = "MENTIONS") -> None:
+        if rel_type not in ("MENTIONS", "CLOSES"):
+            raise ValueError(f"Unsupported PR->Issue relationship: {rel_type}")
+        query = (
+            f"MATCH (p:PullRequest {{key: $pr_key}}), (i:Issue {{key: $issue_key}}) "
+            f"MERGE (p)-[:{rel_type}]->(i)"
+        )
+        self._db.execute(query, {"pr_key": pr_key, "issue_key": issue_key})
+
+    def link_issue_mentions_issue(self, src_key: str, dst_key: str) -> None:
+        if src_key == dst_key:
+            return
+        self._db.execute(
+            """
+            MATCH (a:Issue {key: $src}), (b:Issue {key: $dst})
+            MERGE (a)-[:MENTIONS]->(b)
+            """,
+            {"src": src_key, "dst": dst_key},
+        )
+
+    def link_pr_mentions_pr(self, src_key: str, dst_key: str) -> None:
+        if src_key == dst_key:
+            return
+        self._db.execute(
+            """
+            MATCH (a:PullRequest {key: $src}), (b:PullRequest {key: $dst})
+            MERGE (a)-[:MENTIONS]->(b)
+            """,
+            {"src": src_key, "dst": dst_key},
+        )
+
+    def link_issue_mentions_file(self, issue_key: str, file_path: str) -> None:
+        clean_path = normalize_repo_path(file_path)
+        if not clean_path:
+            return
+        self.upsert_file(clean_path)
+        self._db.execute(
+            """
+            MATCH (i:Issue {key: $issue_key}), (f:File {path: $path})
+            MERGE (i)-[:MENTIONS_FILE]->(f)
+            """,
+            {"issue_key": issue_key, "path": clean_path},
+        )
+
+    def link_governs(
+        self,
+        login: str,
+        repo: str,
+        role: str,
+        source_file: str,
+        display_name: str = "",
+    ) -> None:
+        norm_login = login.strip().lstrip("@")
+        if not norm_login:
+            return
+        self.upsert_person(norm_login, name=display_name)
+        self.upsert_repo(repo)
+        self._db.execute(
+            """
+            MATCH (u:Person {login: $login}), (r:Repo {full_name: $repo})
+            MERGE (u)-[g:GOVERNS]->(r)
+            SET g.role = $role,
+                g.source_file = $source_file
+            """,
+            {
+                "login": norm_login,
+                "repo": repo,
+                "role": role,
+                "source_file": source_file,
+            },
+        )
+
+    def link_owns_path(self, login: str, file_path: str, pattern: str) -> None:
+        norm_login = login.strip().lstrip("@")
+        clean_path = normalize_repo_path(file_path)
+        if not norm_login or not clean_path:
+            return
+        self.upsert_person(norm_login)
+        self.upsert_file(clean_path)
+        self._db.execute(
+            """
+            MATCH (u:Person {login: $login}), (f:File {path: $path})
+            MERGE (u)-[o:OWNS_PATH]->(f)
+            SET o.pattern = $pattern
+            """,
+            {"login": norm_login, "path": clean_path, "pattern": pattern},
+        )
+
+    def link_file_reference(self, src_path: str, dst_path: str, kind: str = "import") -> None:
+        src = normalize_repo_path(src_path)
+        dst = normalize_repo_path(dst_path)
+        if not src or not dst or src == dst:
+            return
+        self.upsert_file(src)
+        self.upsert_file(dst)
+        self._db.execute(
+            """
+            MATCH (a:File {path: $src}), (b:File {path: $dst})
+            MERGE (a)-[r:REFERENCES]->(b)
+            SET r.kind = $kind
+            """,
+            {"src": src, "dst": dst, "kind": kind},
+        )
+
+    def link_workflow_calls_file(self, workflow_path: str, file_path: str) -> None:
+        wf = normalize_repo_path(workflow_path)
+        fp = normalize_repo_path(file_path)
+        if not wf or not fp:
+            return
+        self.upsert_file(fp)
+        self._db.execute(
+            """
+            MATCH (w:Workflow {path: $wf}), (f:File {path: $fp})
+            MERGE (w)-[:CALLS_FILE]->(f)
+            """,
+            {"wf": wf, "fp": fp},
+        )
+
+    def link_co_changed(self, path_a: str, path_b: str, count: int) -> None:
+        a = normalize_repo_path(path_a)
+        b = normalize_repo_path(path_b)
+        if not a or not b or a == b:
+            return
+        first, second = sorted((a, b))
+        self.upsert_file(first)
+        self.upsert_file(second)
+        self._db.execute(
+            """
+            MATCH (x:File {path: $a}), (y:File {path: $b})
+            MERGE (x)-[r:CO_CHANGED_WITH]->(y)
+            SET r.count = $count
+            """,
+            {"a": first, "b": second, "count": int(count)},
+        )
+
+    def mark_missing_workflow_ref(self, file_path: str, missing_workflow_name: str) -> None:
+        clean_path = normalize_repo_path(file_path)
+        if not clean_path or not missing_workflow_name:
+            return
+        self.upsert_file(clean_path)
+        self._db.execute(
+            """
+            MATCH (f:File {path: $path})
+            SET f.missing_workflow_ref = $wf_name
+            """,
+            {"path": clean_path, "wf_name": missing_workflow_name},
+        )
+
+    def stats(self) -> dict[str, Any]:
+        """Return node and relationship counts grouped by label/type."""
+        node_rows = self.execute(
+            "MATCH (n) UNWIND labels(n) AS label RETURN label, count(*) AS count ORDER BY count DESC"
+        )
+        edge_rows = self.execute(
+            "MATCH ()-[r]->() RETURN type(r) AS rel_type, count(*) AS count ORDER BY count DESC"
+        )
+        return {
+            "nodes": {row["label"]: row["count"] for row in node_rows},
+            "edges": {row["rel_type"]: row["count"] for row in edge_rows},
+            "total_nodes": sum(row["count"] for row in node_rows),
+            "total_edges": sum(row["count"] for row in edge_rows),
+        }

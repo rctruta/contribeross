@@ -1,0 +1,328 @@
+"""Command-line interface for contribeross."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from contribeross import __version__
+from contribeross.github_ingest import ingest_repository
+from contribeross.graph import ContriberossGraph
+from contribeross.mcp_server import create_mcp_server
+from contribeross.preflight import PreflightReport, run_preflight
+from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
+
+console = Console()
+
+
+def _parse_int_csv(raw: str | None) -> list[int]:
+    if not raw:
+        return []
+    out: list[int] = []
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned:
+            out.append(int(cleaned))
+    return out
+
+
+def _render_report_terminal(report: PreflightReport) -> None:
+    style = "green"
+    if report.verdict.startswith("STOP"):
+        style = "bold red"
+    elif report.verdict.startswith("CAUTION"):
+        style = "bold yellow"
+
+    header_lines = [f"[bold]Repository:[/bold] {report.repo or '(unknown)'}"]
+    if report.target_issue:
+        header_lines.append(
+            f"[bold]Issue:[/bold] #{report.target_issue['number']} ({report.target_issue['state']}) — {report.target_issue['title']}"
+        )
+    if report.target_files:
+        shown = ", ".join(report.target_files[:8])
+        extra = f" (+{len(report.target_files) - 8} more)" if len(report.target_files) > 8 else ""
+        header_lines.append(f"[bold]Target files:[/bold] {shown}{extra}")
+    if report.query_text:
+        header_lines.append(f"[bold]Query:[/bold] {report.query_text}")
+    for reason in report.reasons:
+        header_lines.append(f"• {reason}")
+
+    console.print(Panel("\n".join(header_lines), title=report.verdict, border_style=style))
+
+    # 1. Collisions
+    if report.collisions:
+        t = Table(title="1. Collision & Duplicate Radar (Direct + 2-Hop + Hybrid Fulltext/Vector)")
+        t.add_column("Type", style="cyan")
+        t.add_column("Item", style="bold")
+        t.add_column("State")
+        t.add_column("Title")
+        t.add_column("Evidence")
+        for hit in report.collisions[:10]:
+            st_color = "red" if hit.kind == "open_pr_file_overlap" else "dim"
+            t.add_row(
+                hit.kind,
+                f"#{hit.number}",
+                f"[{st_color}]{hit.state}[/{st_color}]",
+                hit.title[:58],
+                "; ".join(hit.evidence),
+            )
+        console.print(t)
+    else:
+        console.print("[green]1. Collision Radar:[/green] No overlapping PRs or issues detected.")
+
+    # 2. Reviewers
+    if report.reviewers:
+        t = Table(title="2. Governance-Aware Reviewer & Owner Map")
+        t.add_column("Login", style="bold")
+        t.add_column("Governance Role", style="magenta")
+        t.add_column("GitHub Assoc")
+        t.add_column("CODEOWNER")
+        t.add_column("PRs Reviewed", justify="right")
+        t.add_column("Notes")
+        for rev in report.reviewers[:8]:
+            note = "HIDDEN GOVERNANCE ROLE" if rev.hidden_governance_role else ""
+            t.add_row(
+                f"@{rev.login}",
+                rev.governance_role or "-",
+                rev.github_association or "-",
+                "yes" if rev.is_codeowner else "-",
+                str(rev.prs_reviewed),
+                f"[bold yellow]{note}[/bold yellow]" if note else "",
+            )
+        console.print(t)
+
+    # 3. Blast Radius & Dead Code
+    if report.blast_radius:
+        t = Table(title="3. Blast Radius & Dead-Code Reachability")
+        t.add_column("File", style="cyan")
+        t.add_column("Workflows")
+        t.add_column("Inbound Refs", justify="right")
+        t.add_column("Co-Changed", justify="right")
+        t.add_column("Status")
+        ranked_blast = sorted(
+            report.blast_radius,
+            key=lambda b: (
+                0 if b.probable_dead_code else 1,
+                -(len(b.workflows_calling) * 5 + len(b.inbound_references) * 3 + len(b.co_changed_files)),
+                b.path,
+            ),
+        )
+        for item in ranked_blast[:12]:
+            wf_str = ", ".join(w["name"] for w in item.workflows_calling[:3]) or "-"
+            status = (
+                f"[bold red]DEAD CODE: {item.dead_code_reason}[/bold red]"
+                if item.probable_dead_code
+                else "[green]reachable[/green]"
+            )
+            t.add_row(
+                item.path,
+                wf_str,
+                str(len(item.inbound_references)),
+                str(len(item.co_changed_files)),
+                status,
+            )
+        console.print(t)
+
+    # 4. Lineage paths
+    if report.lineage_paths:
+        t = Table(title="4. Relate SHORTEST 1 Graph Lineage")
+        t.add_column("From", style="bold")
+        t.add_column("To", style="cyan")
+        t.add_column("Hops", justify="right")
+        t.add_column("Summary")
+        for lp in report.lineage_paths[:8]:
+            t.add_row(lp.source, lp.target, str(lp.hops), lp.summary)
+        console.print(t)
+
+
+def _cmd_ingest(args: argparse.Namespace) -> int:
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    focus = tuple(p.strip() for p in args.focus.split(",") if p.strip()) if args.focus else None
+    with ContriberossGraph(out_path) as g:
+        summary = ingest_repository(
+            args.repo,
+            g,
+            local_repo=args.local_repo,
+            max_prs=args.max_prs,
+            max_issues=args.max_issues,
+            extra_prs=_parse_int_csv(args.prs),
+            extra_issues=_parse_int_csv(args.issues),
+            focus_prefixes=focus,
+        )
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        stats = summary["graph_stats"]
+        console.print(
+            Panel(
+                f"Ingested [bold]{args.repo}[/bold] into [cyan]{out_path}[/cyan]\n"
+                f"PRs: {summary['prs']} | Issues: {summary['issues']} | Reviews: {summary['reviews']}\n"
+                f"Graph: [bold]{stats['total_nodes']}[/bold] nodes, [bold]{stats['total_edges']}[/bold] edges\n"
+                f"Nodes: {stats['nodes']}\nEdges: {stats['edges']}",
+                title="contribeross ingest complete",
+                border_style="green",
+            )
+        )
+    return 0
+
+
+def _cmd_preflight(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {db_path}")
+        return 1
+    with ContriberossGraph(db_path) as g:
+        report = run_preflight(
+            g,
+            issue_number=args.issue,
+            target_files=args.file or [],
+            query_text=args.query or "",
+            exclude_pr=args.exclude_pr,
+        )
+    if args.viz:
+        written = write_preflight_html(report, args.viz)
+        if not args.json:
+            console.print(f"[cyan]Interactive graph written to:[/cyan] {written}")
+    if args.json:
+        print(report.model_dump_json(indent=2))
+    else:
+        _render_report_terminal(report)
+    return 0
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {db_path}")
+        return 1
+    with ContriberossGraph(db_path) as g:
+        st = g.stats()
+    if args.json:
+        print(json.dumps(st, indent=2))
+    else:
+        console.print(
+            Panel(
+                f"Path: [cyan]{db_path}[/cyan]\n"
+                f"Total nodes: [bold]{st['total_nodes']}[/bold] — {st['nodes']}\n"
+                f"Total edges: [bold]{st['total_edges']}[/bold] — {st['edges']}",
+                title="Relate Graph Stats",
+                border_style="blue",
+            )
+        )
+    return 0
+
+
+def _cmd_query(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {db_path}")
+        return 1
+    with ContriberossGraph(db_path) as g:
+        rows = g.execute_read_only(args.cypher)
+    print(json.dumps(rows, indent=2, default=str))
+    return 0
+
+
+def _cmd_viz(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {db_path}")
+        return 1
+    with ContriberossGraph(db_path) as g:
+        if args.issue is not None or args.file or args.query:
+            report = run_preflight(
+                g,
+                issue_number=args.issue,
+                target_files=args.file or [],
+                query_text=args.query or "",
+            )
+            out = write_preflight_html(report, args.out)
+        else:
+            subgraph = build_repo_overview_subgraph(g)
+            out = Path(args.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(
+                render_subgraph_html(subgraph, title=f"contribeross — {db_path.name}"),
+                encoding="utf-8",
+            )
+    console.print(f"[green]Interactive HTML graph written to:[/green] {out}")
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    server = create_mcp_server(default_db=args.db)
+    server.run()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="contribeross",
+        description="Embedded graph preflight for open-source contributors, powered by Relate by Neo4j.",
+    )
+    parser.add_argument("--version", action="version", version=f"contribeross {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ing = sub.add_parser("ingest", help="Ingest a GitHub repo (+ optional local checkout) into a Relate .rl graph.")
+    p_ing.add_argument("repo", help="GitHub owner/repo (e.g. datafusion-contrib/datafusion-variant)")
+    p_ing.add_argument("--out", "-o", required=True, help="Output Relate .rl file path")
+    p_ing.add_argument("--local-repo", default=None, help="Optional path to a local git checkout for AST/workflow/co-change edges")
+    p_ing.add_argument("--max-prs", type=int, default=40, help="Max recent PRs to ingest (default: 40)")
+    p_ing.add_argument("--max-issues", type=int, default=40, help="Max recent issues to ingest (default: 40)")
+    p_ing.add_argument("--prs", default=None, help="Comma-separated extra PR numbers to include")
+    p_ing.add_argument("--issues", default=None, help="Comma-separated extra issue numbers to include")
+    p_ing.add_argument("--focus", default=None, help="Comma-separated path prefixes when scanning huge local monorepos")
+    p_ing.add_argument("--json", action="store_true", help="Output JSON summary")
+    p_ing.set_defaults(func=_cmd_ingest)
+
+    p_pre = sub.add_parser("preflight", help="Run 4-engine OSS contribution preflight against a Relate .rl graph.")
+    p_pre.add_argument("db", help="Path to a Relate .rl graph file")
+    p_pre.add_argument("--issue", type=int, default=None, help="Issue number to analyze")
+    p_pre.add_argument("--file", "-f", action="append", default=[], help="Target file path(s) to check (repeatable)")
+    p_pre.add_argument("--query", "-q", default="", help="Free-text topic or symbol query for hybrid search")
+    p_pre.add_argument("--exclude-pr", type=int, default=None, help="Exclude a specific PR number from collisions")
+    p_pre.add_argument("--viz", default=None, help="Optional output .html path for interactive graph visualization")
+    p_pre.add_argument("--json", action="store_true", help="Output JSON report")
+    p_pre.set_defaults(func=_cmd_preflight)
+
+    p_st = sub.add_parser("stats", help="Show node and edge counts in a Relate .rl graph.")
+    p_st.add_argument("db", help="Path to a Relate .rl graph file")
+    p_st.add_argument("--json", action="store_true", help="Output JSON")
+    p_st.set_defaults(func=_cmd_stats)
+
+    p_q = sub.add_parser("query", help="Run a read-only Cypher query against a Relate .rl graph.")
+    p_q.add_argument("db", help="Path to a Relate .rl graph file")
+    p_q.add_argument("cypher", help="Read-only Cypher query")
+    p_q.set_defaults(func=_cmd_query)
+
+    p_v = sub.add_parser("viz", help="Export an interactive zero-CDN HTML graph from a Relate .rl file.")
+    p_v.add_argument("db", help="Path to a Relate .rl graph file")
+    p_v.add_argument("--out", "-o", required=True, help="Output .html file path")
+    p_v.add_argument("--issue", type=int, default=None, help="Optional issue focus")
+    p_v.add_argument("--file", "-f", action="append", default=[], help="Optional target file(s)")
+    p_v.add_argument("--query", "-q", default="", help="Optional query focus")
+    p_v.set_defaults(func=_cmd_viz)
+
+    p_m = sub.add_parser("mcp", help="Start the contribeross FastMCP server over stdio.")
+    p_m.add_argument("--db", default=None, help="Default path to a Relate .rl graph file")
+    p_m.set_defaults(func=_cmd_mcp)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    rc = args.func(args)
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
