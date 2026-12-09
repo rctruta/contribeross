@@ -455,6 +455,21 @@ class ContriberossGraph:
             {"src": src, "dst": dst, "kind": kind},
         )
 
+    def link_file_tests(self, test_path: str, target_path: str) -> None:
+        src = normalize_repo_path(test_path)
+        dst = normalize_repo_path(target_path)
+        if not src or not dst or src == dst:
+            return
+        self.upsert_file(src)
+        self.upsert_file(dst)
+        self._db.execute(
+            """
+            MATCH (t:File {path: $src}), (f:File {path: $dst})
+            MERGE (t)-[:TESTS]->(f)
+            """,
+            {"src": src, "dst": dst},
+        )
+
     def link_workflow_calls_file(self, workflow_path: str, file_path: str) -> None:
         wf = normalize_repo_path(workflow_path)
         fp = normalize_repo_path(file_path)

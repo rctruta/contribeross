@@ -49,6 +49,7 @@ _EXT_LANG = {
 _GITHUB_URL_LOGIN_RE = re.compile(r"https?://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38})\b")
 _AT_LOGIN_RE = re.compile(r"(?:^|[\s(|\[,])@([A-Za-z0-9][A-Za-z0-9-]{0,38})\b")
 _RUST_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+_RUST_USE_CRATE_RE = re.compile(r"^\s*use\s+crate::([A-Za-z_][A-Za-z0-9_]*)")
 _WORKFLOW_REF_RE = re.compile(
     r"""\b(?:workflow[_ ]?name|WORKFLOW[_ ]?NAME|workflow)\s{0,4}(?:==|!=|=|:)\s{0,4}["']([^"'\n]{3,80})["']"""
 )
@@ -339,6 +340,8 @@ def _scan_python_imports(
                     or target.startswith(f"{stem}/")
                 ):
                     graph.link_file_reference(rel, target, kind="python_import")
+                    if classify_file(rel)[1] == "test" and classify_file(target)[1] != "test":
+                        graph.link_file_tests(rel, target)
                     edges += 1
 
     return edges
@@ -350,15 +353,39 @@ def _scan_rust_and_script_refs(
     file_set: set[str],
     workflow_names: set[str],
     graph: ContriberossGraph,
-) -> int:
-    """Connect Rust `mod` declarations, script path references, and flag dangling workflow refs."""
+) -> tuple[int, int]:
+    """Connect Rust mod/use declarations, test-to-source TESTS edges, script refs, and dangling workflow refs."""
     edges = 0
+    test_edges = 0
     script_files = [
         f for f in rel_files if f.startswith(("dev/", "scripts/", "tools/", "ci/", "docs/"))
     ]
 
+    # Index non-test stems so `test_<stem>.py` / `<stem>_test.rs` link via TESTS edges
+    source_by_stem: dict[str, list[str]] = {}
+    for rel in rel_files:
+        _, cat = classify_file(rel)
+        if cat != "test" and Path(rel).suffix in (".py", ".rs"):
+            stem = Path(rel).stem
+            if stem not in ("__init__", "mod", "lib", "main"):
+                source_by_stem.setdefault(stem, []).append(rel)
+
     for rel in rel_files:
         p = Path(rel)
+        # Name-based test -> source matching (e.g. docs/test_rustdoc_trim.py -> docs/rustdoc_trim.py)
+        if classify_file(rel)[1] == "test" and p.suffix in (".py", ".rs"):
+            stem = p.stem
+            base_stem = ""
+            if stem.startswith("test_"):
+                base_stem = stem[5:]
+            elif stem.endswith("_test"):
+                base_stem = stem[:-5]
+            if base_stem:
+                for target in source_by_stem.get(base_stem, []):
+                    if Path(target).suffix == p.suffix:
+                        graph.link_file_tests(rel, target)
+                        test_edges += 1
+
         if p.suffix == ".rs":
             text = _read_text_safe(repo_root / rel, max_bytes=128_000)
             for line in text.splitlines():
@@ -373,6 +400,13 @@ def _scan_rust_and_script_refs(
                             graph.link_file_reference(rel, cand, kind="rust_mod")
                             edges += 1
                             break
+                u = _RUST_USE_CRATE_RE.match(line)
+                if u:
+                    mod_name = u.group(1)
+                    for target in source_by_stem.get(mod_name, []):
+                        if target != rel and target.endswith(".rs") and Path(target).parent == p.parent:
+                            graph.link_file_reference(rel, target, kind="rust_use")
+                            edges += 1
         elif rel in script_files or p.name in ("Makefile", "justfile", "pyproject.toml"):
             text = _read_text_safe(repo_root / rel, max_bytes=128_000)
             if not text:
@@ -393,7 +427,7 @@ def _scan_rust_and_script_refs(
                         graph.mark_missing_workflow_ref(rel, wf_ref)
                         break
 
-    return edges
+    return edges, test_edges
 
 
 def _scan_git_co_changes(
@@ -508,8 +542,8 @@ def scan_local_repo(
     py_files = [f for f in rel_files if f.endswith(".py")]
     py_edges = _scan_python_imports(root, py_files, file_set, graph)
 
-    # 5. Rust mods + script refs + dangling workflow refs
-    other_edges = _scan_rust_and_script_refs(root, rel_files, file_set, workflow_names, graph)
+    # 5. Rust mods + test edges + script refs + dangling workflow refs
+    other_edges, test_edges = _scan_rust_and_script_refs(root, rel_files, file_set, workflow_names, graph)
 
     # 6. Git co-change history
     co_change_edges = _scan_git_co_changes(root, file_set, graph, max_commits=max_commits)
@@ -521,5 +555,6 @@ def scan_local_repo(
         "workflows": len(workflow_names),
         "workflow_edges": wf_edges,
         "code_ref_edges": py_edges + other_edges,
+        "test_edges": test_edges,
         "co_change_edges": co_change_edges,
     }
