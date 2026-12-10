@@ -23,6 +23,7 @@ from contribeross.handoff import (
     build_security_handoff,
 )
 from contribeross.mcp_server import create_mcp_server
+from contribeross.portfolio_html import write_portfolio_html
 from contribeross.preflight import (
     PreflightReport,
     contributor_profile,
@@ -30,6 +31,7 @@ from contribeross.preflight import (
     run_preflight,
     triage_open_issues,
 )
+from contribeross.profile import build_portfolio_report, ingest_contributor_profile
 from contribeross.security_overlay import overlay_security_report, triage_security_findings
 from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
 from contribeross.web_ui import create_ui_server
@@ -530,6 +532,97 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_profile(args: argparse.Namespace) -> int:
+    if args.db:
+        db_path = Path(args.db)
+        if not db_path.exists():
+            console.print(f"[red]Database not found:[/red] {escape_markup(str(db_path))}")
+            return 1
+        with ContriberossGraph(db_path, read_only=True) as g:
+            report = build_portfolio_report(g, args.login)
+    else:
+        out_path = Path(args.out) if args.out else Path(f"{args.login.lstrip('@')}-portfolio.rl")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        local_dirs = [p.strip() for p in (args.local_repos or "").split(",") if p.strip()]
+        with ContriberossGraph(out_path, read_only=False) as g:
+            ingest_contributor_profile(
+                args.login,
+                g,
+                max_prs=args.max_prs,
+                max_issues=args.max_issues,
+                include_own_repos=not args.external_only,
+                local_dirs=local_dirs,
+            )
+            report = build_portfolio_report(g, args.login)
+        if not args.json:
+            console.print(f"[green]Portfolio Relate graph written to:[/green] {escape_markup(str(out_path))}")
+
+    if not report.found:
+        console.print(f"[yellow]Contributor @{escape_markup(args.login.lstrip('@'))} not found.[/yellow]")
+        return 1
+
+    if args.html:
+        written = write_portfolio_html(report, args.html)
+        if not args.json:
+            console.print(f"[cyan]Interactive Graph Portfolio HTML written to:[/cyan] {escape_markup(str(written))}")
+
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 0
+
+    t = report.totals
+    console.print(
+        Panel(
+            f"[bold]@{escape_markup(report.login)}[/bold]"
+            + (f" ({escape_markup(report.name)})" if report.name else "")
+            + f"  [dim]({report.elapsed_ms} ms)[/dim]\n"
+            f"Upstream OSS: [bold magenta]{t.get('upstream_merged_prs', 0)} merged PRs[/bold magenta] · "
+            f"[bold green]{t.get('upstream_open_prs', 0)} open PRs[/bold green] · "
+            f"{t.get('upstream_issues', 0)} issues across [bold]{t.get('external_repos', 0)}[/bold] external repo(s)\n"
+            f"Own Flagship Projects: [bold]{t.get('own_repos', 0)}[/bold] | "
+            f"Verified Upstream Reviewers: [bold]{t.get('upstream_reviewers', 0)}[/bold]"
+            + (f" | Activity: {report.earliest_activity} → {report.latest_activity}" if report.earliest_activity else ""),
+            title="Contributor Graph Portfolio (Relate by Neo4j)",
+            border_style="magenta",
+        )
+    )
+    if report.external_repos:
+        te = Table(title="Upstream Open-Source Contributions")
+        te.add_column("Repository", style="bold cyan", overflow="fold")
+        te.add_column("Lang")
+        te.add_column("Merged", justify="right", style="magenta")
+        te.add_column("Open", justify="right", style="green")
+        te.add_column("Issues", justify="right")
+        te.add_column("First Activity")
+        for r in report.external_repos[:12]:
+            te.add_row(
+                escape_markup(r.full_name),
+                escape_markup(r.language or "-"),
+                str(r.merged_prs),
+                str(r.open_prs),
+                str(r.issues_authored),
+                (r.first_activity or "-")[:10],
+            )
+        console.print(te)
+    if report.reviewers:
+        tr = Table(title="Verified Upstream Reviewers & Governance Authority")
+        tr.add_column("Reviewer", style="bold")
+        tr.add_column("Governance Role", style="magenta")
+        tr.add_column("PRs Reviewed", justify="right")
+        tr.add_column("Approvals", justify="right", style="green")
+        tr.add_column("Repos", overflow="fold")
+        for rv in report.reviewers[:10]:
+            tr.add_row(
+                f"@{escape_markup(rv.login)}",
+                escape_markup(rv.governance_role or "-"),
+                str(rv.prs_reviewed),
+                str(rv.approvals),
+                escape_markup(", ".join(rv.repos[:3])),
+            )
+        console.print(tr)
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     server = create_ui_server(args.db, port=args.port)
     url = f"http://127.0.0.1:{server.server_port}"
@@ -652,6 +745,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--severity", default="", help="Optional severity filter with --security")
     p_ho.add_argument("--out", "-o", default=None, help="Write Markdown brief to a file instead of stdout")
     p_ho.set_defaults(func=_cmd_handoff)
+
+    p_prof = sub.add_parser(
+        "profile",
+        help="Build or render a cross-repo Contributor Graph Portfolio (.rl + standalone shareable HTML).",
+    )
+    p_prof.add_argument("login", help="GitHub handle (e.g. rctruta or @rctruta)")
+    p_prof.add_argument("--db", default=None, help="Read from an existing portfolio .rl graph offline (skip GitHub ingest)")
+    p_prof.add_argument("--out", "-o", default=None, help="Output Relate .rl file path when ingesting live")
+    p_prof.add_argument("--html", default=None, help="Export standalone zero-CDN interactive Graph Portfolio HTML")
+    p_prof.add_argument("--max-prs", type=int, default=60, help="Max public PRs to ingest (default: 60)")
+    p_prof.add_argument("--max-issues", type=int, default=30, help="Max public issues to ingest (default: 30)")
+    p_prof.add_argument("--external-only", action="store_true", help="Only include external upstream repos (skip own repos)")
+    p_prof.add_argument(
+        "--local-repos",
+        default="",
+        help="Comma-separated local git checkout paths to record exact first-commit date & commit counts",
+    )
+    p_prof.add_argument("--json", action="store_true", help="Output JSON report")
+    p_prof.set_defaults(func=_cmd_profile)
 
     p_ui = sub.add_parser("ui", help="Launch live loopback-only interactive Relate web explorer.")
     p_ui.add_argument("db", nargs="+", help="Path(s) to Relate .rl file(s) or a directory containing .rl files")
