@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
-import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -387,66 +386,83 @@ async function runPreflightUI(opts) {
   if (opts.file) params.set("file", opts.file);
   if (opts.issue) params.set("issue", String(opts.issue));
   if (opts.query) params.set("query", opts.query);
-  const resp = await fetch("/api/preflight?" + params.toString());
-  const data = await resp.json();
-  renderPreflightReport(data);
+  try {
+    const resp = await fetch("/api/preflight?" + params.toString());
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json();
+    renderPreflightReport(data);
+  } catch (err) {
+    setVerdict("ERROR", 0);
+    document.getElementById("verdict-reasons").textContent = "Preflight request failed: " + err;
+  }
 }
 
 async function loadOverview() {
-  const resp = await fetch("/api/overview");
-  const data = await resp.json();
-  document.getElementById("repo-pill").textContent = data.repo || "Relate Embedded Graph";
-  document.getElementById("stats-pill").textContent =
-    data.stats.total_nodes + " nodes · " + data.stats.total_edges + " edges";
-  setVerdict("OVERVIEW", data.elapsed_ms);
-  loadSubgraph(data.subgraph);
+  try {
+    const resp = await fetch("/api/overview");
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json();
+    document.getElementById("repo-pill").textContent = data.repo || "Relate Embedded Graph";
+    document.getElementById("stats-pill").textContent =
+      data.stats.total_nodes + " nodes · " + data.stats.total_edges + " edges";
+    setVerdict("OVERVIEW", data.elapsed_ms);
+    loadSubgraph(data.subgraph);
 
-  const presetsEl = document.getElementById("presets");
-  presetsEl.textContent = "";
-  (data.presets || []).forEach((p) => {
-    const btn = document.createElement("button");
-    btn.className = "preset-btn";
-    btn.textContent = p.label;
-    btn.addEventListener("click", () => {
-      document.getElementById("file-input").value = p.file || "";
-      document.getElementById("issue-input").value = p.issue ? String(p.issue) : "";
-      document.getElementById("query-input").value = p.query || "";
-      runPreflightUI(p);
+    const presetsEl = document.getElementById("presets");
+    presetsEl.textContent = "";
+    (data.presets || []).forEach((p) => {
+      const btn = document.createElement("button");
+      btn.className = "preset-btn";
+      btn.textContent = p.label;
+      btn.addEventListener("click", () => {
+        document.getElementById("file-input").value = p.file || "";
+        document.getElementById("issue-input").value = p.issue ? String(p.issue) : "";
+        document.getElementById("query-input").value = p.query || "";
+        runPreflightUI(p);
+      });
+      presetsEl.appendChild(btn);
     });
-    presetsEl.appendChild(btn);
-  });
+  } catch (err) {
+    document.getElementById("stats-pill").textContent = "error loading graph";
+    document.getElementById("verdict-reasons").textContent = "Overview failed: " + err;
+  }
 }
 
 async function loadTriage() {
-  const resp = await fetch("/api/triage");
-  const data = await resp.json();
-  const box = document.getElementById("triage-box");
-  box.textContent = "";
-  if (!data.candidates || data.candidates.length === 0) {
-    box.textContent = "No open issues in this .rl snapshot.";
-    return;
-  }
-  data.candidates.forEach((c) => {
-    const d = document.createElement("div");
-    d.className = "item clickable";
-    const cls = c.status.startsWith("SAFE") ? "ok" : (c.status.startsWith("AVOID") ? "danger" : "warn");
-    d.appendChild(makeTag(c.score + "/100", cls));
-    d.appendChild(makeTag("#" + c.number));
-    const title = document.createElement("span");
-    title.textContent = c.title;
-    d.appendChild(title);
-    const meta = document.createElement("div");
-    meta.className = "muted";
-    meta.textContent = c.status + " · " + (c.reasons || []).join(" ");
-    d.appendChild(meta);
-    d.addEventListener("click", () => {
-      document.getElementById("file-input").value = "";
-      document.getElementById("issue-input").value = String(c.number);
-      document.getElementById("query-input").value = "";
-      runPreflightUI({ issue: c.number });
+  try {
+    const resp = await fetch("/api/triage");
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json();
+    const box = document.getElementById("triage-box");
+    box.textContent = "";
+    if (!data.candidates || data.candidates.length === 0) {
+      box.textContent = "No open issues in this .rl snapshot.";
+      return;
+    }
+    data.candidates.forEach((c) => {
+      const d = document.createElement("div");
+      d.className = "item clickable";
+      const cls = c.status.startsWith("SAFE") ? "ok" : (c.status.startsWith("AVOID") ? "danger" : "warn");
+      d.appendChild(makeTag(c.score + "/100", cls));
+      d.appendChild(makeTag("#" + c.number));
+      const title = document.createElement("span");
+      title.textContent = c.title;
+      d.appendChild(title);
+      const meta = document.createElement("div");
+      meta.className = "muted";
+      meta.textContent = c.status + " · " + (c.reasons || []).join(" ");
+      d.appendChild(meta);
+      d.addEventListener("click", () => {
+        document.getElementById("file-input").value = "";
+        document.getElementById("issue-input").value = String(c.number);
+        document.getElementById("query-input").value = "";
+        runPreflightUI({ issue: c.number });
+      });
+      box.appendChild(d);
     });
-    box.appendChild(d);
-  });
+  } catch (err) {
+    document.getElementById("triage-box").textContent = "Triage failed: " + err;
+  }
 }
 
 document.getElementById("run-btn").addEventListener("click", () => {
@@ -592,12 +608,18 @@ def _detect_presets(graph: ContriberossGraph) -> list[dict[str, Any]]:
     """Auto-discover interesting 1-click demo presets from the loaded Relate .rl graph."""
     presets: list[dict[str, Any]] = []
 
-    # 1. File with an open colliding PR
+    # 1. File with an open colliding PR (prefer workflows/code over lockfiles/changelogs)
     coll = graph.execute(
         """
         MATCH (p:PullRequest {state: 'open'})-[:TOUCHES]->(f:File)
-        WITH f.path AS fp, count(DISTINCT p) AS c
-        ORDER BY c DESC, fp ASC
+        WHERE NOT f.path ENDS WITH 'Cargo.lock'
+          AND NOT f.path ENDS WITH 'uv.lock'
+          AND NOT f.path ENDS WITH 'index.md'
+          AND NOT f.path ENDS WITH 'CHANGELOG.md'
+        WITH f.path AS fp,
+             CASE WHEN f.path STARTS WITH '.github/workflows/' THEN 0 ELSE 1 END AS prio,
+             count(DISTINCT p) AS c
+        ORDER BY prio ASC, c DESC, fp ASC
         RETURN fp LIMIT 1
         """
     )
@@ -710,16 +732,46 @@ def dispatch_ui_request(
     return _json_resp({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
 
-def create_ui_server(db_path: str | Path, port: int = 8765) -> tuple[ThreadingHTTPServer, ContriberossGraph]:
-    """Create a loopback-only HTTP server backed by an open Relate .rl graph."""
+class RelateUIHTTPServer(HTTPServer):
+    """Single-threaded HTTPServer that opens Relate lazily on the serving thread.
+
+    Relate connections are thread-affine (DB-API threadsafety = 1), so creating and
+    using the read-only connection on the exact single thread that executes
+    `serve_forever()` prevents cross-thread OperationalError/ProgrammingError
+    crashes while keeping concurrent CLI/MCP readers unlocked via `read_only=True`.
+    """
+
+    def __init__(self, server_address: tuple[str, int], db_path: Path, handler_cls: type[BaseHTTPRequestHandler]) -> None:
+        self.db_path = db_path
+        self._graph: ContriberossGraph | None = None
+        super().__init__(server_address, handler_cls)
+
+    def get_graph(self) -> ContriberossGraph:
+        if self._graph is None:
+            self._graph = ContriberossGraph(self.db_path, read_only=True)
+        return self._graph
+
+    def close_graph(self) -> None:
+        if self._graph is not None:
+            self._graph.close()
+            self._graph = None
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        try:
+            super().serve_forever(poll_interval=poll_interval)
+        finally:
+            self.close_graph()
+
+
+def create_ui_server(db_path: str | Path, port: int = 8765) -> RelateUIHTTPServer:
+    """Create a loopback-only single-threaded HTTP server backed by a read-only Relate .rl graph."""
     resolved = Path(db_path).expanduser().resolve()
     if not resolved.exists():
         raise FileNotFoundError(f"Relate database not found: {resolved}")
 
-    graph = ContriberossGraph(resolved)
-    lock = threading.Lock()
-
     class Handler(BaseHTTPRequestHandler):
+        server: RelateUIHTTPServer  # type: ignore[assignment]
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return  # Keep terminal output quiet
 
@@ -731,20 +783,19 @@ def create_ui_server(db_path: str | Path, port: int = 8765) -> tuple[ThreadingHT
             self.wfile.write(payload)
 
         def do_GET(self) -> None:
-            with lock:
-                status, ctype, payload = dispatch_ui_request(
-                    graph, "GET", self.path, fallback_repo=resolved.stem
-                )
+            graph = self.server.get_graph()
+            status, ctype, payload = dispatch_ui_request(
+                graph, "GET", self.path, fallback_repo=resolved.stem
+            )
             self._write(status, ctype, payload)
 
         def do_POST(self) -> None:
             length = min(int(self.headers.get("Content-Length", "0") or "0"), 16_384)
             raw_body = self.rfile.read(length)
-            with lock:
-                status, ctype, payload = dispatch_ui_request(
-                    graph, "POST", self.path, raw_body, fallback_repo=resolved.stem
-                )
+            graph = self.server.get_graph()
+            status, ctype, payload = dispatch_ui_request(
+                graph, "POST", self.path, raw_body, fallback_repo=resolved.stem
+            )
             self._write(status, ctype, payload)
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    return server, graph
+    return RelateUIHTTPServer(("127.0.0.1", port), resolved, Handler)

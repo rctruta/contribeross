@@ -184,7 +184,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
     if not db_path.exists():
         console.print(f"[red]Database not found:[/red] {db_path}")
         return 1
-    with ContriberossGraph(db_path) as g:
+    with ContriberossGraph(db_path, read_only=True) as g:
         report = run_preflight(
             g,
             issue_number=args.issue,
@@ -208,7 +208,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     if not db_path.exists():
         console.print(f"[red]Database not found:[/red] {db_path}")
         return 1
-    with ContriberossGraph(db_path) as g:
+    with ContriberossGraph(db_path, read_only=True) as g:
         st = g.stats()
     if args.json:
         print(json.dumps(st, indent=2))
@@ -230,7 +230,7 @@ def _cmd_query(args: argparse.Namespace) -> int:
     if not db_path.exists():
         console.print(f"[red]Database not found:[/red] {db_path}")
         return 1
-    with ContriberossGraph(db_path) as g:
+    with ContriberossGraph(db_path, read_only=True) as g:
         rows = g.execute_read_only(args.cypher)
     print(json.dumps(rows, indent=2, default=str))
     return 0
@@ -241,7 +241,7 @@ def _cmd_viz(args: argparse.Namespace) -> int:
     if not db_path.exists():
         console.print(f"[red]Database not found:[/red] {db_path}")
         return 1
-    with ContriberossGraph(db_path) as g:
+    with ContriberossGraph(db_path, read_only=True) as g:
         if args.issue is not None or args.file or args.query:
             report = run_preflight(
                 g,
@@ -267,7 +267,7 @@ def _cmd_triage(args: argparse.Namespace) -> int:
     if not db_path.exists():
         console.print(f"[red]Database not found:[/red] {db_path}")
         return 1
-    with ContriberossGraph(db_path) as g:
+    with ContriberossGraph(db_path, read_only=True) as g:
         report = triage_open_issues(g, limit=args.limit)
     if args.json:
         print(report.model_dump_json(indent=2))
@@ -294,12 +294,12 @@ def _cmd_triage(args: argparse.Namespace) -> int:
 
 
 def _cmd_ui(args: argparse.Namespace) -> int:
-    server, graph = create_ui_server(args.db, port=args.port)
+    server = create_ui_server(args.db, port=args.port)
     url = f"http://127.0.0.1:{server.server_port}"
     console.print(
         Panel(
             f"Serving live Relate Preflight Explorer at [bold cyan]{url}[/bold cyan]\n"
-            f"Database: [dim]{Path(args.db).resolve()}[/dim]\n"
+            f"Database: [dim]{Path(args.db).resolve()}[/dim] (read-only)\n"
             "Press Ctrl+C to stop.",
             title="contribeross ui",
             border_style="blue",
@@ -311,7 +311,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         pass
     finally:
         server.server_close()
-        graph.close()
+        server.close_graph()
     return 0
 
 
