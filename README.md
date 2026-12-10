@@ -9,11 +9,11 @@
 [![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
 [![Powered by Relate](https://img.shields.io/badge/Graph-Relate_by_Neo4j-018bff.svg)](https://github.com/relatedb/relate)
 
-**Embedded OSS context graph for open-source preflight, conflict radar, and verifiable contributor portfolios — powered by [Relate by Neo4j](https://github.com/relatedb/relate).**
+**Embedded OSS preflight & contributor graph — conflict radar, governance mapping, and verifiable portfolios powered by [Relate by Neo4j](https://github.com/relatedb/relate).**
 
 Contributing to real open-source repositories fails in predictable ways when humans or coding agents treat a repo as flat files plus ad-hoc keyword search: you accidentally duplicate an already-open PR, submit a fix on dead code whose CI workflow was deleted years ago, miss a Sphinx/CI blast radius, or trust GitHub's `authorAssociation: "CONTRIBUTOR"` when a reviewer is actually an official Committer/PMC member with private org membership.
 
-`contribeross` connects both halves of the open-source lifecycle inside **portable Relate `.rl` context graphs** — zero database server, zero Docker, zero external API keys required for querying:
+`contribeross` connects both halves of the open-source lifecycle inside **portable Relate `.rl` property graphs** — zero database server, zero Docker, zero external API keys required for querying:
 1. **Before you contribute (Single-Repo Preflight):** Models a repo's issues, PRs, hunk line ranges, comment claims, reviews, governance docs (`GOVERNANCE.md`, `CODEOWNERS`), GitHub Actions workflows, Python/Rust imports, git co-change history, and `ai-sec-gate`/SARIF security findings.
 2. **After you contribute (Cross-Repo Contributor Graph Portfolio):** Models any GitHub contributor's upstream merged/open PRs, governance-verified reviewers, exact GitHub GraphQL population metrics, and canonical verified PyPI/npm/MCP `(:Artifact)` packages — exported as a zero-CDN interactive HTML graph (live example: [`ramonactruta.com/graph/`](https://ramonactruta.com/graph/)).
 

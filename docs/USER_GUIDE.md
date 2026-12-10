@@ -115,7 +115,7 @@ Build a zero-CDN, shareable interactive HTML graph portfolio for any GitHub hand
 uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html
 ```
 
-- All queries and searches run 100% locally inside the captured `.rl` context graph (zero live GitHub calls after ingest).
+- All queries and searches run 100% locally inside the captured `.rl` property graph (zero live GitHub calls after ingest).
 - Filter buttons (`All`, `Upstream OSS`, `Merged PRs + Reviewers`, `Own Projects`, `Packages & MCPs`) and search update both the graph canvas and right-hand narrative panel in lockstep.
 - Clicking or hovering any Reviewer, Issue, or PR highlights **every parallel lineage path back to origin (`@author`)** plus its downstream branch.
 
