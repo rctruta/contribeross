@@ -1,0 +1,69 @@
+name: update-snapshots
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-snapshots
+  cancel-in-progress: true
+
+jobs:
+  update:
+    name: Refresh live Relate .rl snapshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Refresh live Relate snapshots from GitHub
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          uv run contribeross ingest datafusion-contrib/datafusion-variant \
+            --max-prs 40 --max-issues 40 \
+            --out /tmp/datafusion-variant.rl
+          mv /tmp/datafusion-variant.rl examples/datafusion-variant.rl
+
+          uv run contribeross ingest rctruta/contribeross \
+            --local-repo . --max-prs 40 --max-issues 40 \
+            --out /tmp/contribeross-self.rl
+          mv /tmp/contribeross-self.rl examples/contribeross-self.rl
+
+          uv run contribeross profile rctruta \
+            --policy curated \
+            --out /tmp/rctruta-portfolio.rl
+          mv /tmp/rctruta-portfolio.rl examples/rctruta-portfolio.rl
+
+      - name: Verify refreshed snapshots pass full test suite
+        run: uv run pytest -q
+
+      - name: Publish refreshed snapshots to orphan snapshots branch
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          cp examples/*.rl "$STAGE/"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan snapshots
+          git rm -rf --quiet . || true
+          cp "$STAGE"/*.rl .
+          git add -f ./*.rl
+          git commit -m "chore(snapshots): daily Relate .rl snapshot refresh"
+          git push --force origin HEAD:snapshots
