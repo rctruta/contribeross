@@ -1,0 +1,132 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pypi
+  cancel-in-progress: false
+
+jobs:
+  pypi:
+    name: Build and publish contribeross to PyPI
+    runs-on: ubuntu-26.04
+    environment: pypi
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Resolve release tag and sync version manifests
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          RAW_TAG="${INPUT_TAG:-$REF_NAME}"
+          python3 scripts/sync_release_version.py "$RAW_TAG"
+          VER="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          TAG="v${VER}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Check PyPI release state
+        id: check
+        env:
+          PKG_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          HTTP_CODE="$(curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/contribeross/${PKG_VER}/json")"
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "PyPI already has contribeross==${PKG_VER}; skipping upload."
+            echo "should_publish_pypi=false" >> "$GITHUB_OUTPUT"
+          elif [ "$HTTP_CODE" = "404" ]; then
+            echo "PyPI does not have ${PKG_VER} yet; proceeding with upload."
+            echo "should_publish_pypi=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Unexpected HTTP ${HTTP_CODE} from PyPI JSON API." >&2
+            exit 1
+          fi
+
+      - name: Verify pre-publish hygiene
+        if: steps.check.outputs.should_publish_pypi == 'true'
+        run: |
+          test -f README.md
+          test -f LICENSE
+          test -f SECURITY.md
+
+      - name: Build wheel and sdist
+        if: steps.check.outputs.should_publish_pypi == 'true'
+        run: uv build
+
+      - name: Verify wheel hygiene and smoke-test CLI
+        if: steps.check.outputs.should_publish_pypi == 'true'
+        run: |
+          uvx --from ai-sec-gate ai-sec-gate check-wheel dist/*.whl
+          uv venv --python 3.12 /tmp/smoke-venv
+          uv pip install --python /tmp/smoke-venv/bin/python dist/*.whl
+          /tmp/smoke-venv/bin/contribeross --version
+
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        if: steps.check.outputs.should_publish_pypi == 'true'
+        run: uv publish --trusted-publishing always
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$TARGET_SHA" --title "$TAG" --generate-notes
+          fi
+
+      - name: Publish evergreen release badges to badges branch
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          REMOTE_URL="$(git config --get remote.origin.url)"
+          AUTH_HEADER="$(git config --get http.https://github.com/.extraheader || true)"
+          BADGE_TMP="$(mktemp -d)"
+          git -C "$BADGE_TMP" init -q -b badges
+          git -C "$BADGE_TMP" config user.name "github-actions[bot]"
+          git -C "$BADGE_TMP" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          [ -n "$AUTH_HEADER" ] && git -C "$BADGE_TMP" config http.https://github.com/.extraheader "$AUTH_HEADER"
+          if git -C "$BADGE_TMP" fetch -q --depth 1 "$REMOTE_URL" badges 2>/dev/null; then
+            git -C "$BADGE_TMP" checkout -q -B badges FETCH_HEAD
+          fi
+          python3 - "$BADGE_TMP" "$TAG" "$TARGET_SHA" <<'PY'
+          import json, pathlib, sys
+          out = pathlib.Path(sys.argv[1])
+          tag, sha = sys.argv[2], sys.argv[3]
+          badges = {
+              "pypi.json": {"schemaVersion": 1, "label": "PyPI", "message": tag, "color": "blue"},
+              "release.json": {"schemaVersion": 1, "label": "release", "message": tag, "color": "blue"},
+              "sha.json": {"schemaVersion": 1, "label": "pin", "message": sha[:12], "color": "0969DA"},
+              "latest.json": {"tag": tag, "sha": sha},
+          }
+          for name, payload in badges.items():
+              (out / name).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+          PY
+          git -C "$BADGE_TMP" add pypi.json release.json sha.json latest.json
+          if ! git -C "$BADGE_TMP" diff --cached --quiet; then
+            git -C "$BADGE_TMP" commit -q -m "chore: update release badges to ${TAG}"
+            git -C "$BADGE_TMP" push "$REMOTE_URL" badges:refs/heads/badges
+          fi
+          rm -rf "$BADGE_TMP"

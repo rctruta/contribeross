@@ -2,6 +2,9 @@
 
 [![CI](https://github.com/rctruta/contribeross/actions/workflows/ci.yml/badge.svg)](https://github.com/rctruta/contribeross/actions/workflows/ci.yml)
 [![Security Posture](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/sec-posture.json&cacheSeconds=300)](https://github.com/rctruta/contribeross/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/pypi.json&cacheSeconds=300)](https://pypi.org/project/contribeross/)
+[![Release](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/release.json&cacheSeconds=300)](https://github.com/rctruta/contribeross/releases)
+[![Pinned SHA](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/sha.json&cacheSeconds=300)](https://github.com/rctruta/contribeross/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](LICENSE)
 [![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
 [![Powered by Relate](https://img.shields.io/badge/Graph-Relate_by_Neo4j-018bff.svg)](https://github.com/relatedb/relate)
@@ -14,9 +17,26 @@ Contributing to real open-source repositories fails in predictable ways when hum
 
 ---
 
+## Install / Run Anywhere (`uvx`)
+
+```bash
+# Zero-install CLI via uvx (requires Python >= 3.11)
+uvx contribeross ingest datafusion-contrib/datafusion-variant --out dfv.rl
+uvx contribeross ui dfv.rl
+uvx contribeross handoff dfv.rl --contributor @your-handle
+```
+
+Or install as a persistent CLI tool:
+
+```bash
+uv tool install contribeross
+```
+
+---
+
 ## 30-Second Offline Quickstart (Zero API Keys, Zero Server)
 
-Two real, prebuilt Relate `.rl` snapshots are included in [`examples/`](examples/) (`apache/datafusion` and `datafusion-contrib/datafusion-variant`):
+Three real, prebuilt Relate `.rl` snapshots are included in [`examples/`](examples/) (`apache/datafusion`, `datafusion-contrib/datafusion-variant`, and `rctruta/contribeross`):
 
 ```bash
 git clone https://github.com/rctruta/contribeross.git
