@@ -48,9 +48,13 @@ uv run contribeross contributor examples/datafusion-variant.rl @rctruta
 # 7. Repo-Wide Graph Hotspots -> merge-conflict magnets, dead code, hidden committers & coupled files
 uv run contribeross hotspots examples/apache-datafusion-demo.rl
 
-# 8. Live Interactive Web Explorer -> loads ALL .rl snapshots in examples/ with repo switcher, autocomplete, My PRs, Hotspots, Triage & Cypher
+# 8. Security Finding Graph Overlay -> graph-triages real ai-sec-gate findings on apache/datafusion in ~3 ms
+#    (auto-eliminates findings already fixed by open PR #27560 or living in dead code!)
+uv run contribeross security-triage examples/apache-datafusion-demo.rl
+
+# 9. Live Interactive Web Explorer -> loads ALL .rl snapshots in examples/ (apache/datafusion, datafusion-variant, contribeross)
 uv run contribeross ui examples/
-# Open http://127.0.0.1:8765
+# Open http://127.0.0.1:8765 — see docs/USER_GUIDE.md for the 5-minute walkthrough
 ```
 
 Or open `/tmp/collision.html` in any browser for a **zero-CDN, standalone interactive force-directed graph** snapshot.
@@ -76,18 +80,23 @@ flowchart LR
     PR -- "CLOSES / MENTIONS" --> Issue
     Issue -- "MENTIONS_FILE" --> File
     Workflow -- "CALLS_FILE" --> File
+    SecurityFinding["SecurityFinding\n(rule_id, severity, line)"]
+    SecurityFinding -- "FOUND_IN" --> File
     File -- "REFERENCES / TESTS / CO_CHANGED_WITH" --> File
 ```
 
-### Five Relate Cypher Capabilities
+> **Full visual walkthrough & UI manual:** [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)
+
+### Six Relate Cypher Capabilities
 
 | Capability | Relate Features Used | Real-World Failure Prevented |
 | --- | --- | --- |
-| **1. Collision & Duplicate Radar** | Direct `TOUCHES`, 2-hop `REFERENCES \| CO_CHANGED_WITH` overlap, `FULLTEXT INDEX` + `VECTOR INDEX` (`SEARCH` + RRF) | Stops you before opening a duplicate PR when an open PR already touches the target file or coupled sibling (`apache/datafusion#27560`). |
+| **1. Collision & Actionable Conflict Playbook** | Direct `TOUCHES` (+adds/-dels), 2-hop overlap, `FULLTEXT INDEX` + `VECTOR INDEX` (`SEARCH` + RRF) | Stops duplicate PRs (`apache/datafusion#27560`) and classifies every overlap (`HIGH`/`MEDIUM`/`LOW` risk, draft status, GitHub diff links, copyable `gh pr diff` & PR comments). |
 | **2. Governance-Aware Reviewer Map** | `OWNS_PATH` + `REVIEWED -> TOUCHES` joined with `GOVERNS` from `GOVERNANCE.md` | Surfaces true subsystem maintainers and flags `HIDDEN GOVERNANCE ROLE` when GitHub hides org membership (`@kumarUjjawal`, `@alamb`). |
 | **3. Blast Radius, Covering Tests & Dead Code** | Inbound `CALLS_FILE`, `REFERENCES` (Python AST / Sphinx / Rust `mod` & `use`), `TESTS`, `CO_CHANGED_WITH`, missing-workflow check | Flags unreachable dead scripts (`dev/release/download-python-wheels.py` → missing `"Python Release Build"`), warns on high-blast-radius hooks (`docs/rustdoc_trim.py` ← `docs/source/conf.py`), and lists covering tests to run. |
-| **4. Cross-Issue Lineage & Live Web Explorer** | Cypher 25 `SHORTEST 1` quantified path patterns + live loopback Web UI (`contribeross ui`) + standalone HTML (`--viz`) | Explains in exact hop counts how an issue connects to open PRs, files, workflows, tests, and committers — interactive in browser with live read-only Cypher. |
+| **4. Cross-Issue Lineage & SOTA Web Explorer** | Cypher 25 `SHORTEST 1` + Layered-Card / Cooled-Force Web UI (`contribeross ui`) | Zero-overlap semantic columns, hover spotlight, multi-repo switcher, contributor ego-graph (`My PRs`), and live read-only Cypher console. |
 | **5. Safe-to-Pick Open Issue Triage** | Multi-hop open-issue scoring (`triage`) across `CLOSES`/`MENTIONS`/`TOUCHES`/dead-code edges (`~2 ms`) | Ranks unclaimed, actionable open issues above already-claimed issues (`#26648` → PR `#28183`, `#27941` → PR `#28004`) and umbrella epics. |
+| **6. Security Finding Graph Overlay (`ai-sec-gate` / SARIF)** | `(:SecurityFinding)-[:FOUND_IN]->(:File)` joined with open PRs, dead-code flags & workflows (`~3 ms`) | Auto-eliminates **14 of 17** overlaid `apache/datafusion` findings (5 already fixed by open PR `#27560` + 9 in dead/orphan scripts), surfacing only reachable, unclaimed security fixes. |
 
 ---
 
@@ -111,7 +120,7 @@ uv run contribeross ingest apache/datafusion \
 
 Because `contribeross` persists a standard **Relate `.rl` database**, AI coding agents (Claude Code, Cursor, Antigravity, etc.) can query it in two ways:
 
-1. **Domain Preflight MCP (`contribeross-mcp`)** — 10 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `graph_stats`, `run_cypher`):
+1. **Domain Preflight MCP (`contribeross-mcp`)** — 11 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `security_triage`, `graph_stats`, `run_cypher`):
    ```bash
    uv run contribeross mcp --db examples/apache-datafusion-demo.rl
    ```

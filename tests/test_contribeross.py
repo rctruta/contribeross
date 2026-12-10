@@ -28,6 +28,11 @@ from contribeross.preflight import (
     run_preflight,
     triage_open_issues,
 )
+from contribeross.security_overlay import (
+    overlay_security_report,
+    parse_security_report,
+    triage_security_findings,
+)
 from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
 from contribeross.web_ui import create_ui_server, dispatch_ui_request, parse_item_number
 
@@ -467,6 +472,92 @@ def test_real_datafusion_variant_conflict_playbook() -> None:
         assert st == 200
         cf226 = json.loads(raw)
         assert any(c["number"] == 194 and c["risk"] == "LOW" for c in cf226["conflicts"])
+
+
+def test_security_overlay_asg_sarif_and_real_datafusion_triage(tmp_path: Path) -> None:
+    """Verify ai-sec-gate JSON & SARIF parsing, graph triage, and bundled apache/datafusion overlay."""
+    sarif_sample = {
+        "runs": [
+            {
+                "tool": {"driver": {"name": "codeql"}},
+                "results": [
+                    {
+                        "ruleId": "py/path-injection",
+                        "level": "error",
+                        "message": {"text": "Unsanitized path"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": "src/safe_module.py"},
+                                    "region": {"startLine": 12},
+                                }
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    parsed_sarif = parse_security_report(sarif_sample)
+    assert len(parsed_sarif) == 1 and parsed_sarif[0]["rule_id"] == "py/path-injection"
+
+    asg_report = {
+        "adapters": [
+            {
+                "language": "python",
+                "findings": [
+                    {
+                        "rule_id": "CI-PERM-001",
+                        "severity": "HIGH",
+                        "path": ".github/workflows/extended.yml",
+                        "line": 39,
+                        "message": "Overly broad permissions",
+                    },
+                    {
+                        "rule_id": "PY-ARCHIVE-001",
+                        "severity": "HIGH",
+                        "path": "dev/release/download-python-wheels.py",
+                        "line": 72,
+                        "message": "Unsafe extractall",
+                    },
+                    {
+                        "rule_id": "PY-DOS-001",
+                        "severity": "LOW",
+                        "path": "docs/rustdoc_trim.py",
+                        "line": 14,
+                        "message": "Backtracking regex",
+                    },
+                ],
+            }
+        ]
+    }
+    rep_file = tmp_path / "asg.json"
+    rep_file.write_text(json.dumps(asg_report), encoding="utf-8")
+
+    rl_path = tmp_path / "sec.rl"
+    with ContriberossGraph(rl_path) as g:
+        _seed_realistic_graph(g)
+        res = overlay_security_report(g, rep_file)
+        assert res["imported"] == 3
+
+        tri = triage_security_findings(g)
+        by_rule = {f.rule_id: f for f in tri.findings}
+        assert by_rule["CI-PERM-001"].status == "SKIP — OPEN PR"
+        assert by_rule["PY-ARCHIVE-001"].status == "SKIP — DEAD CODE"
+        assert by_rule["PY-DOS-001"].status == "ACTIONABLE"
+
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/security?rule=CI-PERM-001")
+        assert st == 200 and json.loads(raw)["total_findings"] == 1
+
+    # Verify bundled real apache-datafusion-demo.rl & contribeross-self.rl
+    examples = Path(__file__).resolve().parent.parent / "examples"
+    with ContriberossGraph(examples / "apache-datafusion-demo.rl", read_only=True) as g:
+        real_tri = triage_security_findings(g)
+        assert real_tri.total_findings >= 10
+        assert real_tri.skipped_open_pr_count >= 1
+        assert real_tri.skipped_dead_code_count >= 1
+
+    assert (examples / "contribeross-self.rl").exists()
 
 
 def test_mcp_server_tools_live(tmp_path: Path) -> None:

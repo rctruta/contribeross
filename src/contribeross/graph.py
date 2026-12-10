@@ -72,6 +72,8 @@ class ContriberossGraph:
             "CREATE INDEX pr_key IF NOT EXISTS FOR (p:PullRequest) ON (p.key)",
             "CREATE INDEX file_path IF NOT EXISTS FOR (f:File) ON (f.path)",
             "CREATE INDEX workflow_name IF NOT EXISTS FOR (w:Workflow) ON (w.name)",
+            "CREATE INDEX finding_key IF NOT EXISTS FOR (sf:SecurityFinding) ON (sf.key)",
+            "CREATE INDEX finding_rule IF NOT EXISTS FOR (sf:SecurityFinding) ON (sf.rule_id)",
             "CREATE FULLTEXT INDEX issue_ft IF NOT EXISTS FOR (i:Issue) ON EACH [i.search_text]",
             "CREATE FULLTEXT INDEX pr_ft IF NOT EXISTS FOR (p:PullRequest) ON EACH [p.search_text]",
             "CREATE FULLTEXT INDEX file_ft IF NOT EXISTS FOR (f:File) ON EACH [f.search_text]",
@@ -513,6 +515,55 @@ class ContriberossGraph:
             SET f.missing_workflow_ref = $wf_name
             """,
             {"path": clean_path, "wf_name": missing_workflow_name},
+        )
+
+    def upsert_security_finding(
+        self,
+        *,
+        rule_id: str,
+        severity: str,
+        file_path: str,
+        line: int,
+        message: str,
+        remediation: str = "",
+        tool: str = "ai-sec-gate",
+        language: str = "",
+    ) -> None:
+        clean_path = normalize_repo_path(file_path)
+        if not clean_path or not rule_id:
+            return
+        self.upsert_file(clean_path)
+        key = f"{tool}:{rule_id}:{clean_path}:{int(line)}"
+        self._db.execute(
+            """
+            MERGE (sf:SecurityFinding {key: $key})
+            SET sf.rule_id = $rule_id,
+                sf.severity = $severity,
+                sf.path = $path,
+                sf.line = $line,
+                sf.message = $message,
+                sf.remediation = $remediation,
+                sf.tool = $tool,
+                sf.language = $language
+            """,
+            {
+                "key": key,
+                "rule_id": rule_id.strip(),
+                "severity": severity.strip().upper(),
+                "path": clean_path,
+                "line": int(line),
+                "message": message.strip(),
+                "remediation": remediation.strip(),
+                "tool": tool.strip(),
+                "language": language.strip(),
+            },
+        )
+        self._db.execute(
+            """
+            MATCH (sf:SecurityFinding {key: $key}), (f:File {path: $path})
+            MERGE (sf)-[:FOUND_IN]->(f)
+            """,
+            {"key": key, "path": clean_path},
         )
 
     def stats(self) -> dict[str, Any]:

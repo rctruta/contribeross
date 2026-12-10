@@ -20,6 +20,7 @@ from contribeross.preflight import (
     trace_lineage,
     triage_open_issues,
 )
+from contribeross.security_overlay import triage_security_findings
 
 
 def _resolve_db_path(db_path: str | None) -> Path:
@@ -152,6 +153,19 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
         path = _resolve_db_path(db_path or default_db)
         with ContriberossGraph(path, read_only=True) as g:
             return repo_hotspots(g).model_dump()
+
+    @mcp.tool()
+    def security_triage(
+        rule_id: str = "",
+        severity: str = "",
+        db_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Graph-triage overlaid ai-sec-gate/SARIF findings against open PRs, dead code & workflows."""
+        path = _resolve_db_path(db_path or default_db)
+        with ContriberossGraph(path, read_only=True) as g:
+            return triage_security_findings(g, rule_id=rule_id, severity=severity).model_dump(
+                exclude={"subgraph"}
+            )
 
     @mcp.tool()
     def run_cypher(
