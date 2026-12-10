@@ -12,6 +12,12 @@ from contribeross.cli import build_parser
 from contribeross.embeddings import EMBEDDING_DIM, embed_text
 from contribeross.github_ingest import extract_issue_refs, extract_mentioned_files
 from contribeross.graph import ContriberossGraph, is_read_only_cypher
+from contribeross.handoff import (
+    build_contributor_handoff,
+    build_pr_handoff,
+    build_preflight_handoff,
+    build_security_handoff,
+)
 from contribeross.local_scanner import (
     classify_file,
     parse_codeowners,
@@ -558,6 +564,35 @@ def test_security_overlay_asg_sarif_and_real_datafusion_triage(tmp_path: Path) -
         assert real_tri.skipped_dead_code_count >= 1
 
     assert (examples / "contribeross-self.rl").exists()
+
+
+def test_agent_handoff_briefs_and_api(capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify PR, contributor, preflight, and security Markdown handoff briefs + /api/handoff."""
+    examples = Path(__file__).resolve().parent.parent / "examples"
+    dfv_rl = examples / "datafusion-variant.rl"
+    df_rl = examples / "apache-datafusion-demo.rl"
+
+    with ContriberossGraph(dfv_rl, read_only=True) as g:
+        pr_md = build_pr_handoff(g, 227)
+        assert "PR #227" in pr_md and "#211" in pr_md and "gh pr diff 211" in pr_md
+
+        contrib_md = build_contributor_handoff(g, "@rctruta", open_only=True)
+        assert "PR #227" in contrib_md and "PR #226" in contrib_md
+
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/handoff?mode=contributor&login=rctruta")
+        assert st == 200 and "PR #227" in json.loads(raw)["markdown"]
+
+    with ContriberossGraph(df_rl, read_only=True) as g:
+        pre_md = build_preflight_handoff(g, target_files=[".github/workflows/extended.yml"])
+        assert "STOP — ACTIVE COLLISION" in pre_md and "#27560" in pre_md
+
+        sec_md = build_security_handoff(g)
+        assert "ACTIONABLE" in sec_md and "SKIP — OPEN PR" in sec_md
+
+    parser = build_parser()
+    args = parser.parse_args(["handoff", str(dfv_rl), "--contributor", "@rctruta"])
+    assert args.func(args) == 0
+    assert "PR #227" in capsys.readouterr().out
 
 
 def test_mcp_server_tools_live(tmp_path: Path) -> None:
