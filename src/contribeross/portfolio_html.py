@@ -45,8 +45,8 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
     --project: #38bdf8;
     --merged: #a855f7;
     --open: #84cc16;
-    --issue: #f97316;
-    --reviewer: #f43f5e;
+    --issue: #ef4444;
+    --reviewer: #e2e8f0;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; }
@@ -182,8 +182,8 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
   .tag.pkg { background: rgba(16,185,129,0.18); color: var(--pkg); }
   .tag.merged { background: rgba(168,85,247,0.22); color: #d8b4fe; }
   .tag.open { background: rgba(132,204,22,0.2); color: var(--open); }
-  .tag.issue { background: rgba(249,115,22,0.2); color: var(--issue); }
-  .tag.gov { background: rgba(244,63,94,0.2); color: #fda4af; }
+  .tag.issue { background: rgba(239,68,68,0.22); color: #f87171; }
+  .tag.gov { background: rgba(226,232,240,0.16); color: var(--reviewer); border: 1px solid rgba(226,232,240,0.28); }
   .tag.rel { background: rgba(88,166,255,0.18); color: var(--author); }
   .repro {
     background: #0a101b; border: 1px dashed var(--border); border-radius: 8px; padding: 10px;
@@ -244,8 +244,8 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
       <span><i class="dot" style="background:#38bdf8"></i>Own Project</span>
       <span><i class="dot" style="background:#a855f7"></i>Merged PR</span>
       <span><i class="dot" style="background:#84cc16"></i>Open PR</span>
-      <span><i class="dot" style="background:#f97316"></i>Issue</span>
-      <span><i class="dot" style="background:#f43f5e"></i>Reviewer / Governance</span>
+      <span><i class="dot" style="background:#ef4444"></i>Issue</span>
+      <span><i class="dot" style="background:#e2e8f0"></i>Reviewer / Governance</span>
     </div>
   </div>
   <aside id="sidebar">
@@ -384,8 +384,8 @@ function nodeAccent(n) {
     return n.tier === "published_package" ? "#10b981" : "#38bdf8";
   }
   if (n.label === "PullRequest") return n.state === "merged" ? "#a855f7" : "#84cc16";
-  if (n.label === "Issue") return "#f97316";
-  if (n.label === "Person") return "#f43f5e";
+  if (n.label === "Issue") return "#ef4444";
+  if (n.label === "Person") return "#e2e8f0";
   return "#58a6ff";
 }
 
