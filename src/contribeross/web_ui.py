@@ -20,6 +20,7 @@ from contribeross.preflight import (
     run_preflight,
     triage_open_issues,
 )
+from contribeross.security_overlay import triage_security_findings
 from contribeross.viz import build_repo_overview_subgraph
 
 _ITEM_NUM_RE = re.compile(r"(?:#|issues/|pull/|^\s*)(\d+)\b")
@@ -324,6 +325,7 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
     <div class="tab active" data-tab="preflight">Preflight</div>
     <div class="tab" data-tab="people">My PRs</div>
     <div class="tab" data-tab="hotspots">Hotspots</div>
+    <div class="tab" data-tab="security">Security</div>
     <div class="tab" data-tab="triage">Triage</div>
     <div class="tab" data-tab="cypher">Cypher</div>
   </div>
@@ -403,6 +405,23 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="pane" id="pane-security">
+    <div class="card">
+      <h3>Security Finding Graph Overlay (ai-sec-gate / SARIF)</h3>
+      <div class="muted" style="margin-bottom:8px;">Filter by rule ID to see which scanner findings are actionable vs. already fixed by an open PR or dead code.</div>
+      <div id="sec-summary" class="muted" style="margin-bottom:8px;">Loading security overlay...</div>
+      <div id="sec-rules" style="margin-bottom:6px;"></div>
+      <div class="action-row" style="margin-top:4px;">
+        <button class="sm primary" id="sec-graph-btn">Show Security Overlay on Graph</button>
+        <button class="sm" id="sec-clear-rule">All Rules</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Graph-Triaged Findings</h3>
+      <div id="sec-findings" class="muted">-</div>
+    </div>
+  </div>
+
   <div class="pane" id="pane-triage">
     <div class="card">
       <h3>Safe-to-Pick Open Issues</h3>
@@ -434,6 +453,7 @@ const COLORS = {
   Issue: "#3fb950",
   Person: "#f0883e",
   Workflow: "#d29922",
+  SecurityFinding: "#f85149",
   Repo: "#8b9cb6",
 };
 
@@ -1352,10 +1372,108 @@ document.getElementById("run-btn").addEventListener("click", triggerPreflightFro
     if (ev.key === "Enter") { ev.preventDefault(); triggerPreflightFromInputs(); }
   });
 });
-document.getElementById("clear-btn").addEventListener("click", () => {
+let lastSecurityData = null;
+
+async function loadSecurity(ruleId, showOnGraph) {
+  try {
+    const resp = await fetch(apiUrl("/api/security", { rule: ruleId || "" }));
+    const data = await resp.json();
+    lastSecurityData = data;
+
+    const sum = document.getElementById("sec-summary");
+    sum.textContent = "";
+    if (!data.total_findings) {
+      sum.textContent = "No security findings overlaid in this .rl yet. Run `contribeross overlay-asg <db.rl> <report.json>` to import ai-sec-gate or SARIF findings.";
+      document.getElementById("sec-rules").textContent = "";
+      document.getElementById("sec-findings").textContent = "-";
+      return;
+    }
+    sum.appendChild(makeTag(data.actionable_count + " ACTIONABLE", "ok"));
+    sum.appendChild(makeTag(data.skipped_open_pr_count + " SKIP: OPEN PR", "danger"));
+    sum.appendChild(makeTag(data.skipped_dead_code_count + " SKIP: DEAD CODE", "warn"));
+    const ms = document.createElement("span");
+    ms.className = "muted";
+    ms.textContent = " (" + data.elapsed_ms + " ms)";
+    sum.appendChild(ms);
+
+    const rBox = document.getElementById("sec-rules");
+    rBox.textContent = "";
+    (data.rules || []).forEach((r) => {
+      const ch = document.createElement("span");
+      ch.className = "chip-btn";
+      ch.textContent = r.rule_id + " (" + r.count + ")";
+      ch.addEventListener("click", () => loadSecurity(r.rule_id, true));
+      rBox.appendChild(ch);
+    });
+
+    const fBox = document.getElementById("sec-findings");
+    fBox.textContent = "";
+    (data.findings || []).forEach((f) => {
+      const d = document.createElement("div");
+      d.className = "item clickable";
+      const stCls = f.status === "ACTIONABLE" ? "ok" : (f.status.includes("OPEN PR") ? "danger" : "warn");
+      d.appendChild(makeTag(f.status, stCls));
+      d.appendChild(makeTag(f.severity, f.severity === "CRITICAL" || f.severity === "HIGH" ? "danger" : "muted"));
+      const title = document.createElement("strong");
+      title.textContent = f.rule_id + " — " + f.path + ":" + f.line;
+      d.appendChild(title);
+      const why = document.createElement("div");
+      why.className = "rec-text";
+      why.textContent = f.reason;
+      d.appendChild(why);
+      const msg = document.createElement("div");
+      msg.className = "muted";
+      msg.textContent = f.message;
+      d.appendChild(msg);
+      d.addEventListener("click", () => {
+        document.getElementById("file-input").value = f.path;
+        document.getElementById("issue-input").value = "";
+        runPreflightUI({ file: f.path });
+      });
+      fBox.appendChild(d);
+    });
+
+    if (showOnGraph && data.subgraph && data.subgraph.nodes.length) {
+      setVerdict("SECURITY OVERLAY" + (ruleId ? ": " + ruleId : ""), data.elapsed_ms);
+      loadSubgraph(
+        data.subgraph,
+        "Security Overlay" + (ruleId ? " — Rule " + ruleId : ""),
+        data.actionable_count + " actionable · " + data.skipped_open_pr_count + " already in open PR · " + data.skipped_dead_code_count + " dead code"
+      );
+    }
+  } catch (err) {
+    document.getElementById("sec-summary").textContent = "Security overlay error: " + err;
+  }
+}
+
+document.getElementById("sec-graph-btn").addEventListener("click", () => {
+  if (lastSecurityData && lastSecurityData.subgraph && lastSecurityData.subgraph.nodes.length) {
+    setVerdict("SECURITY OVERLAY", lastSecurityData.elapsed_ms);
+    loadSubgraph(lastSecurityData.subgraph, "Security Findings Overlaid on Repo Graph", "Left: ai-sec-gate finding → Middle: File → Right: Open PR / Calling Workflow / Importer");
+  }
+});
+document.getElementById("sec-clear-rule").addEventListener("click", () => loadSecurity("", true));
+
+function resetPanelsToCleanState() {
+  closeDrawer();
   document.getElementById("file-input").value = "";
   document.getElementById("issue-input").value = "";
   document.getElementById("query-input").value = "";
+  document.getElementById("author-input").value = "";
+  document.getElementById("verdict-reasons").textContent = "Enter an Issue/PR # or File above (press Enter), or pick a Quick View.";
+  document.getElementById("collisions-box").textContent = "-";
+  document.getElementById("reviewers-box").textContent = "-";
+  document.getElementById("blast-box").textContent = "-";
+  document.getElementById("lineage-box").textContent = "-";
+  document.getElementById("author-header").textContent = "Pick a handle to see authored PRs, actionable conflict playbooks, reviewers & adjacent open issues.";
+  document.getElementById("author-prs").textContent = "-";
+  document.getElementById("author-adj").textContent = "-";
+  document.getElementById("author-other").textContent = "-";
+  switchTab("preflight");
+}
+
+document.getElementById("clear-btn").addEventListener("click", () => {
+  resetPanelsToCleanState();
   loadOverview();
 });
 document.getElementById("author-btn").addEventListener("click", () => inspectContributor(document.getElementById("author-input").value));
@@ -1364,9 +1482,7 @@ document.getElementById("author-input").addEventListener("keydown", (ev) => {
 });
 document.getElementById("repo-select").addEventListener("change", (ev) => {
   activeDb = ev.target.value;
-  document.getElementById("file-input").value = "";
-  document.getElementById("issue-input").value = "";
-  document.getElementById("query-input").value = "";
+  resetPanelsToCleanState();
   loadAllForActiveDb();
 });
 
@@ -1616,6 +1732,7 @@ function loadAllForActiveDb() {
   loadOverview();
   loadCatalog();
   loadHotspots();
+  loadSecurity("", false);
   loadTriage();
 }
 
@@ -1765,6 +1882,13 @@ def dispatch_ui_request(
 
         if parsed.path == "/api/hotspots":
             report = repo_hotspots(graph)
+            return _json_resp(report.model_dump())
+
+        if parsed.path == "/api/security":
+            qs = parse_qs(parsed.query)
+            rule = qs.get("rule", [""])[0].strip()
+            sev = qs.get("severity", [""])[0].strip()
+            report = triage_security_findings(graph, rule_id=rule, severity=sev)
             return _json_resp(report.model_dump())
 
         if parsed.path == "/api/triage":

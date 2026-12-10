@@ -22,6 +22,7 @@ from contribeross.preflight import (
     run_preflight,
     triage_open_issues,
 )
+from contribeross.security_overlay import overlay_security_report, triage_security_findings
 from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
 from contribeross.web_ui import create_ui_server
 
@@ -365,6 +366,69 @@ def _cmd_hotspots(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_overlay_asg(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {db_path}")
+        return 1
+    exclude = {r.strip() for r in (args.exclude_rules or "").split(",") if r.strip()}
+    with ContriberossGraph(db_path, read_only=False) as g:
+        summary = overlay_security_report(
+            g,
+            args.report,
+            only_known_files=args.only_known_files,
+            exclude_rules=exclude,
+            max_findings=args.max_findings,
+        )
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        console.print(
+            Panel(
+                f"Overlaid [bold]{summary['imported']}[/bold] finding(s) from [cyan]{args.report}[/cyan] "
+                f"into [cyan]{db_path}[/cyan] (parsed={summary['parsed']}, skipped={summary['skipped']})",
+                title="contribeross overlay-asg complete",
+                border_style="green",
+            )
+        )
+    return 0
+
+
+def _cmd_security_triage(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {db_path}")
+        return 1
+    with ContriberossGraph(db_path, read_only=True) as g:
+        report = triage_security_findings(g, rule_id=args.rule or "", severity=args.severity or "")
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 0
+    console.print(
+        Panel(
+            f"[bold]{report.repo}[/bold] ({report.elapsed_ms} ms)\n"
+            f"Total findings: {report.total_findings} | "
+            f"[green]Actionable: {report.actionable_count}[/green] | "
+            f"[red]Skip (open PR): {report.skipped_open_pr_count}[/red] | "
+            f"[yellow]Skip (dead code): {report.skipped_dead_code_count}[/yellow]",
+            title="Graph-Triaged Security Findings",
+            border_style="magenta",
+        )
+    )
+    if report.findings:
+        t = Table(title="Triaged Security Findings (Reachability + Open-PR Deduplication)")
+        t.add_column("Status")
+        t.add_column("Sev")
+        t.add_column("Rule", style="cyan")
+        t.add_column("Location")
+        t.add_column("Graph Context")
+        for f in report.findings[:20]:
+            c = "green" if f.status == "ACTIONABLE" else ("red" if "OPEN PR" in f.status else "yellow")
+            t.add_row(f"[{c}]{f.status}[/{c}]", f.severity, f.rule_id, f"{f.path}:{f.line}", f.reason)
+        console.print(t)
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     server = create_ui_server(args.db, port=args.port)
     url = f"http://127.0.0.1:{server.server_port}"
@@ -457,6 +521,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_hs.add_argument("db", help="Path to a Relate .rl graph file")
     p_hs.add_argument("--json", action="store_true", help="Output JSON")
     p_hs.set_defaults(func=_cmd_hotspots)
+
+    p_ov = sub.add_parser("overlay-asg", help="Overlay ai-sec-gate JSON or SARIF findings onto a Relate .rl graph.")
+    p_ov.add_argument("db", help="Path to a Relate .rl graph file")
+    p_ov.add_argument("report", help="Path to ai-sec-gate JSON or SARIF 2.1.0 report")
+    p_ov.add_argument("--only-known-files", action="store_true", help="Only import findings for files already in the .rl graph")
+    p_ov.add_argument("--exclude-rules", default="", help="Comma-separated rule IDs to skip (e.g. RS-UNSAFE-001)")
+    p_ov.add_argument("--max-findings", type=int, default=250, help="Max findings to overlay (default: 250)")
+    p_ov.add_argument("--json", action="store_true", help="Output JSON")
+    p_ov.set_defaults(func=_cmd_overlay_asg)
+
+    p_st2 = sub.add_parser("security-triage", help="Graph-triage overlaid security findings against open PRs & dead code.")
+    p_st2.add_argument("db", help="Path to a Relate .rl graph file")
+    p_st2.add_argument("--rule", default="", help="Filter by specific rule ID (e.g. CI-PERM-001)")
+    p_st2.add_argument("--severity", default="", help="Filter by severity (CRITICAL/HIGH/MEDIUM/LOW)")
+    p_st2.add_argument("--json", action="store_true", help="Output JSON")
+    p_st2.set_defaults(func=_cmd_security_triage)
 
     p_ui = sub.add_parser("ui", help="Launch live loopback-only interactive Relate web explorer.")
     p_ui.add_argument("db", nargs="+", help="Path(s) to Relate .rl file(s) or a directory containing .rl files")
