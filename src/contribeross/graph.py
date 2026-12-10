@@ -217,9 +217,17 @@ class ContriberossGraph:
         homepage: str = "",
         tier: str = "",
         inclusion_reason: str = "",
+        total_merged_prs: int = 0,
+        total_open_prs: int = 0,
+        total_commits: int = 0,
+        total_releases: int = 0,
+        latest_tag: str = "",
+        latest_release_url: str = "",
+        metrics_source: str = "",
     ) -> None:
         safe_url = sanitize_http_url(url) or (f"https://github.com/{full_name}" if is_valid_repo_slug(full_name) else "")
         safe_home = sanitize_http_url(homepage) if homepage else ""
+        safe_rel_url = sanitize_http_url(latest_release_url) if latest_release_url else ""
         topic_list = [str(t).strip() for t in (topics or []) if str(t).strip()][:16]
         self._db.execute(
             """
@@ -235,7 +243,14 @@ class ContriberossGraph:
                 r.created_at = CASE WHEN $created_at <> '' THEN $created_at ELSE coalesce(r.created_at, '') END,
                 r.topics = CASE WHEN size($topics) > 0 THEN $topics ELSE coalesce(r.topics, []) END,
                 r.tier = CASE WHEN $tier <> '' THEN $tier ELSE coalesce(r.tier, '') END,
-                r.inclusion_reason = CASE WHEN $inclusion_reason <> '' THEN $inclusion_reason ELSE coalesce(r.inclusion_reason, '') END
+                r.inclusion_reason = CASE WHEN $inclusion_reason <> '' THEN $inclusion_reason ELSE coalesce(r.inclusion_reason, '') END,
+                r.total_merged_prs = CASE WHEN $total_merged_prs > 0 THEN $total_merged_prs ELSE coalesce(r.total_merged_prs, 0) END,
+                r.total_open_prs = CASE WHEN $total_open_prs > 0 THEN $total_open_prs ELSE coalesce(r.total_open_prs, 0) END,
+                r.total_commits = CASE WHEN $total_commits > 0 THEN $total_commits ELSE coalesce(r.total_commits, 0) END,
+                r.total_releases = CASE WHEN $total_releases > 0 THEN $total_releases ELSE coalesce(r.total_releases, 0) END,
+                r.latest_tag = CASE WHEN $latest_tag <> '' THEN $latest_tag ELSE coalesce(r.latest_tag, '') END,
+                r.latest_release_url = CASE WHEN $latest_release_url <> '' THEN $latest_release_url ELSE coalesce(r.latest_release_url, '') END,
+                r.metrics_source = CASE WHEN $metrics_source <> '' THEN $metrics_source ELSE coalesce(r.metrics_source, '') END
             """,
             {
                 "full_name": full_name,
@@ -251,6 +266,13 @@ class ContriberossGraph:
                 "topics": topic_list,
                 "tier": tier.strip(),
                 "inclusion_reason": inclusion_reason.strip(),
+                "total_merged_prs": int(total_merged_prs),
+                "total_open_prs": int(total_open_prs),
+                "total_commits": int(total_commits),
+                "total_releases": int(total_releases),
+                "latest_tag": latest_tag.strip(),
+                "latest_release_url": safe_rel_url,
+                "metrics_source": metrics_source.strip(),
             },
         )
 
@@ -596,13 +618,14 @@ class ContriberossGraph:
         registry_url: str = "",
         verified: bool = True,
     ) -> None:
-        """Create a typed (:Artifact) node (pypi|npm|mcp|crate|site) and link (:Repo)-[:SHIPS]->(:Artifact)."""
+        """Create ONE canonical (:Artifact) per (repo, kind) and link (:Repo)-[:SHIPS]->(:Artifact)."""
         clean_kind = kind.strip().lower()
         clean_name = name.strip()
         if not repo or not clean_kind or not clean_name:
             return
         self.upsert_repo(repo)
-        key = f"{repo}:{clean_kind}:{clean_name}"
+        # Canonical key enforces uniqueness per (repo, kind) — never duplicate MCP/PyPI pills!
+        key = f"{repo}:{clean_kind}"
         safe_url = sanitize_http_url(registry_url)
         self._db.execute(
             """
