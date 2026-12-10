@@ -523,10 +523,75 @@ function hitTest(wx, wy) {
   return null;
 }
 
+function computeLineage(spot, edgeList) {
+  const litNodes = new Set();
+  const litEdges = new Set();
+  if (!spot) return { litNodes, litEdges };
+  litNodes.add(spot.id);
+
+  // 1. Walk upstream (incoming edges) all the way back to origin (Author)
+  const upVisited = new Set([spot.id]);
+  const upQueue = [spot];
+  while (upQueue.length) {
+    const cur = upQueue.shift();
+    edgeList.forEach((e) => {
+      if (e.dst === cur) {
+        litEdges.add(e);
+        litNodes.add(e.src.id);
+        if (!upVisited.has(e.src.id)) {
+          upVisited.add(e.src.id);
+          upQueue.push(e.src);
+        }
+      }
+    });
+  }
+
+  // 2. Walk downstream (outgoing edges) to illuminate full child branch
+  const downVisited = new Set([spot.id]);
+  const downQueue = [spot];
+  while (downQueue.length) {
+    const cur = downQueue.shift();
+    edgeList.forEach((e) => {
+      if (e.src === cur) {
+        litEdges.add(e);
+        litNodes.add(e.dst.id);
+        if (!downVisited.has(e.dst.id)) {
+          downVisited.add(e.dst.id);
+          downQueue.push(e.dst);
+        }
+      }
+    });
+  }
+
+  return { litNodes, litEdges };
+}
+
+function lineagePathToOrigin(spot, edgeList) {
+  if (!spot || spot.focus) return [];
+  const chain = [spot];
+  const seen = new Set([spot.id]);
+  let cur = spot;
+  for (let step = 0; step < 8; step++) {
+    const inc = edgeList.find((e) => e.dst === cur && !seen.has(e.src.id));
+    if (!inc) break;
+    seen.add(inc.src.id);
+    chain.push(inc.src);
+    cur = inc.src;
+    if (cur.focus) break;
+  }
+  return chain.reverse();
+}
+
 function showDrawer(n) {
   const el = document.getElementById("drawer");
   el.textContent = "";
   const h = document.createElement("h4"); h.textContent = n.title; el.appendChild(h);
+  const path = lineagePathToOrigin(n, edges);
+  if (path.length > 1) {
+    const lp = document.createElement("div"); lp.className = "muted";
+    lp.textContent = "Path: " + path.map((p) => p.focus ? ("@" + REPORT.login) : p.title.split(":")[0]).join(" → ");
+    el.appendChild(lp);
+  }
   const sub = document.createElement("div"); sub.className = "muted";
   const bits = [n.label];
   if (n.external) bits.push("Upstream OSS");
@@ -693,14 +758,7 @@ function draw() {
   needsRedraw = false;
 
   const spot = hovered || selected;
-  const lit = new Set();
-  if (spot) {
-    lit.add(spot.id);
-    edges.forEach((e) => {
-      if (e.src === spot) lit.add(e.dst.id);
-      if (e.dst === spot) lit.add(e.src.id);
-    });
-  }
+  const { litNodes, litEdges } = computeLineage(spot, edges);
 
   ctx.clearRect(0, 0, width, height);
   ctx.save();
@@ -721,8 +779,8 @@ function draw() {
   }
 
   edges.forEach((e) => {
-    const isLit = !spot || e.src === spot || e.dst === spot;
-    ctx.globalAlpha = isLit ? 0.88 : 0.1;
+    const isLit = !spot || litEdges.has(e);
+    ctx.globalAlpha = isLit ? 0.92 : 0.1;
     const sx = e.src.x + (e.dst.x >= e.src.x ? CARD_W / 2 : -CARD_W / 2);
     const tx = e.dst.x + (e.dst.x >= e.src.x ? -CARD_W / 2 : CARD_W / 2);
     const midX = (sx + tx) / 2;
@@ -730,7 +788,7 @@ function draw() {
     ctx.moveTo(sx, e.src.y);
     ctx.bezierCurveTo(midX, e.src.y, midX, e.dst.y, tx, e.dst.y);
     ctx.strokeStyle = e.type === "APPROVED" ? "#10b981" : (e.type === "MERGED" ? "#a855f7" : "#445b82");
-    ctx.lineWidth = (spot && isLit) ? 2.2 : 1.2;
+    ctx.lineWidth = (spot && isLit) ? 2.4 : 1.2;
     ctx.stroke();
 
     if ((spot && isLit) || edges.length <= 20) {
@@ -746,7 +804,7 @@ function draw() {
   });
 
   nodes.forEach((n) => {
-    const isLit = !spot || lit.has(n.id);
+    const isLit = !spot || litNodes.has(n.id);
     ctx.globalAlpha = isLit ? 1.0 : 0.15;
     const x = n.x - CARD_W / 2, y = n.y - CARD_H / 2;
     const acc = nodeAccent(n);

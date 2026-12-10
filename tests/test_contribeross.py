@@ -1107,3 +1107,5 @@ def test_portfolio_data_contract_invariants(tmp_path: Path) -> None:
         assert "Showing latest " in html_doc
         assert "--issue: #ef4444;" in html_doc
         assert "--reviewer: #e2e8f0;" in html_doc
+        assert "function computeLineage(" in html_doc
+        assert "function lineagePathToOrigin(" in html_doc
