@@ -36,9 +36,10 @@ def is_read_only_cypher(query: str) -> bool:
 class ContriberossGraph:
     """Thin, typed wrapper over an embedded Relate `.rl` (or `:memory:`) graph."""
 
-    def __init__(self, path: str | Path = ":memory:") -> None:
+    def __init__(self, path: str | Path = ":memory:", *, read_only: bool = False) -> None:
         self.path = str(path)
-        self._db = relate.connect(self.path)
+        self.read_only = read_only
+        self._db = relate.connect(self.path, read_only=read_only)
 
     def __enter__(self) -> ContriberossGraph:
         return self

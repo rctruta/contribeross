@@ -27,7 +27,7 @@ from contribeross.preflight import (
     triage_open_issues,
 )
 from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
-from contribeross.web_ui import dispatch_ui_request
+from contribeross.web_ui import create_ui_server, dispatch_ui_request
 
 
 def _seed_realistic_graph(graph: ContriberossGraph) -> None:
@@ -272,7 +272,7 @@ def test_bundled_real_datafusion_snapshots() -> None:
     dfv_rl = examples / "datafusion-variant.rl"
     assert df_rl.exists() and dfv_rl.exists()
 
-    with ContriberossGraph(df_rl) as g:
+    with ContriberossGraph(df_rl, read_only=True) as g:
         # 1. Active collision on extended.yml (catches open PR #27560)
         r1 = run_preflight(g, target_files=[".github/workflows/extended.yml"])
         assert r1.verdict == "STOP — ACTIVE COLLISION"
@@ -288,7 +288,7 @@ def test_bundled_real_datafusion_snapshots() -> None:
         assert r3.verdict == "CAUTION — HIGH BLAST RADIUS"
         assert any(r.login == "kumarUjjawal" and r.hidden_governance_role for r in r3.reviewers)
 
-    with ContriberossGraph(dfv_rl) as g:
+    with ContriberossGraph(dfv_rl, read_only=True) as g:
         # 4. Issue #175 lineage connects directly to open PR #226 in 1 hop
         r4 = run_preflight(g, issue_number=175)
         assert r4.verdict == "STOP — ACTIVE COLLISION"
@@ -371,6 +371,28 @@ def test_live_web_ui_endpoints(tmp_path: Path) -> None:
             json.dumps({"cypher": "CREATE (:Evil {x: 1})"}).encode("utf-8"),
         )
         assert st == 400
+
+    # Regression test: RelateUIHTTPServer opens Relate lazily on the serving thread (no thread-affinity crash)
+    # and allows concurrent read-only readers without locking the .rl file.
+    import threading
+
+    server = create_ui_server(rl_path, port=0)
+    worker_result: dict[str, object] = {}
+
+    def _serving_thread() -> None:
+        try:
+            g_srv = server.get_graph()
+            st_code, _, raw = dispatch_ui_request(g_srv, "GET", "/api/overview")
+            worker_result["status"] = st_code
+            worker_result["repo"] = json.loads(raw)["repo"]
+        finally:
+            server.close_graph()
+
+    t = threading.Thread(target=_serving_thread)
+    t.start()
+    t.join(timeout=5.0)
+    server.server_close()
+    assert worker_result == {"status": 200, "repo": "apache/datafusion"}
 
 
 def test_mcp_server_tools_live(tmp_path: Path) -> None:

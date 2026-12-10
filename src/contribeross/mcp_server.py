@@ -38,7 +38,7 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
     def graph_stats(db_path: str | None = None) -> dict[str, Any]:
         """Return node and edge counts stored in a Relate (.rl) repository graph."""
         path = _resolve_db_path(db_path or default_db)
-        with ContriberossGraph(path) as g:
+        with ContriberossGraph(path, read_only=True) as g:
             return {"db": str(path), **g.stats()}
 
     @mcp.tool()
@@ -51,7 +51,7 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
     ) -> dict[str, Any]:
         """Run full 4-engine OSS contribution preflight (collisions, reviewers, blast radius, lineage)."""
         path = _resolve_db_path(db_path or default_db)
-        with ContriberossGraph(path) as g:
+        with ContriberossGraph(path, read_only=True) as g:
             report = run_preflight(
                 g,
                 issue_number=issue_number,
@@ -70,7 +70,7 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
     ) -> list[dict[str, Any]]:
         """Find open/recent colliding PRs and hybrid fulltext+vector overlapping issues/PRs."""
         path = _resolve_db_path(db_path or default_db)
-        with ContriberossGraph(path) as g:
+        with ContriberossGraph(path, read_only=True) as g:
             hits = check_collisions(
                 g, target_files=files or [], query_text=query, exclude_pr=exclude_pr
             )
@@ -83,7 +83,7 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
     ) -> list[dict[str, Any]]:
         """Find real subsystem reviewers & owners, cross-checked against GOVERNANCE.md & CODEOWNERS."""
         path = _resolve_db_path(db_path or default_db)
-        with ContriberossGraph(path) as g:
+        with ContriberossGraph(path, read_only=True) as g:
             revs = find_reviewers(g, target_files=files or [])
             return [r.model_dump() for r in revs]
 
@@ -94,7 +94,7 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
     ) -> list[dict[str, Any]]:
         """Inspect workflow callers, code references, git co-changes, and dead-code signals for files."""
         path = _resolve_db_path(db_path or default_db)
-        with ContriberossGraph(path) as g:
+        with ContriberossGraph(path, read_only=True) as g:
             items = check_blast_radius(g, target_files=files or [])
             return [item.model_dump() for item in items]
 
@@ -106,7 +106,7 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
     ) -> dict[str, Any]:
         """Trace Relate SHORTEST 1 paths and 2-hop context connecting an issue/files to PRs and reviewers."""
         path = _resolve_db_path(db_path or default_db)
-        with ContriberossGraph(path) as g:
+        with ContriberossGraph(path, read_only=True) as g:
             collisions = check_collisions(g, target_files=files or [])
             reviewers = find_reviewers(g, target_files=files or [])
             paths, subgraph = trace_lineage(
@@ -129,7 +129,7 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
     ) -> dict[str, Any]:
         """Rank open issues by Safe-to-Pick score using multi-hop Relate Cypher collision & dead-code checks."""
         path = _resolve_db_path(db_path or default_db)
-        with ContriberossGraph(path) as g:
+        with ContriberossGraph(path, read_only=True) as g:
             return triage_open_issues(g, limit=limit).model_dump()
 
     @mcp.tool()
@@ -140,7 +140,7 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
     ) -> list[dict[str, Any]]:
         """Execute a verified read-only Cypher query directly against the embedded Relate (.rl) graph."""
         path = _resolve_db_path(db_path or default_db)
-        with ContriberossGraph(path) as g:
+        with ContriberossGraph(path, read_only=True) as g:
             return g.execute_read_only(cypher, params or {})
 
     return mcp
