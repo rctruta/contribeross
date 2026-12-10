@@ -969,3 +969,139 @@ def test_portfolio_typed_schema_artifacts_exclusion_and_root_commit_date(tmp_pat
         assert len(rep.own_repos) == 1 and rep.own_repos[0].started_at.startswith("2025-11-25")
         assert rep.own_repos[0].artifacts[0].kind == "pypi"
         assert len(rep.excluded_repos) == 1 and rep.excluded_repos[0]["full_name"] == "alice/corise-week-1"
+
+
+def test_portfolio_data_contract_invariants(tmp_path: Path) -> None:
+    """Enforce SOTA data-contract invariants: population >= sample, <=1 canonical artifact/kind, GraphQL parser, unified UI."""
+    from contribeross.portfolio_html import render_portfolio_html
+    from contribeross.profile import (
+        build_portfolio_report,
+        detect_repo_artifacts,
+        fetch_exact_repo_metrics,
+    )
+
+    # 1. Canonical artifact detection: server.json wins over pyproject.toml MCP script, clickable URLs, no dep-only false positives
+    repo_with_both = tmp_path / "pkg-repo"
+    repo_with_both.mkdir()
+    (repo_with_both / "server.json").write_text('{"name": "io.github.alice/demo-mcp"}', encoding="utf-8")
+    (repo_with_both / "pyproject.toml").write_text(
+        '[project]\nname = "demo-pkg"\n[project.scripts]\ndemo-mcp = "demo.mcp:main"\n',
+        encoding="utf-8",
+    )
+
+    class _DummyClient:
+        has_token = True
+
+        def get_text_file(self, repo: str, path: str) -> str:
+            return ""
+
+        def graphql(self, query: str, variables: dict | None = None) -> dict:
+            return {
+                "r0": {
+                    "nameWithOwner": "alice/sbd",
+                    "mergedPRs": {"totalCount": 220},
+                    "openPRs": {"totalCount": 2},
+                    "releases": {"totalCount": 0, "nodes": []},
+                    "tags": {"nodes": [{"name": "v0.4.0"}]},
+                    "defaultBranchRef": {"target": {"history": {"totalCount": 368}}},
+                },
+                "r1": {
+                    "nameWithOwner": "alice/asg",
+                    "mergedPRs": {"totalCount": 35},
+                    "openPRs": {"totalCount": 0},
+                    "releases": {
+                        "totalCount": 23,
+                        "nodes": [{"tagName": "v1.4.4", "url": "https://github.com/alice/asg/releases/tag/v1.4.4"}],
+                    },
+                    "tags": {"nodes": [{"name": "v1.4.4"}]},
+                    "defaultBranchRef": {"target": {"history": {"totalCount": 44}}},
+                },
+            }
+
+    dummy = _DummyClient()
+    arts = detect_repo_artifacts(
+        dummy,  # type: ignore[arg-type]
+        "alice/demo-pkg",
+        local_dir=repo_with_both,
+        default_branch="main",
+        verify_registries=False,
+    )
+    kinds = [a.kind for a in arts]
+    assert len(kinds) == len(set(kinds))  # strictly <= 1 artifact per kind
+    mcp_arts = [a for a in arts if a.kind == "mcp"]
+    assert len(mcp_arts) == 1
+    assert mcp_arts[0].name == "io.github.alice/demo-mcp"
+    assert mcp_arts[0].registry_url == "https://github.com/alice/demo-pkg/blob/main/server.json"
+    assert all(a.registry_url.startswith("https://") for a in arts)
+
+    # Repo that only depends on `mcp` library (no server.json, no mcp CLI script) must NOT be tagged as MCP package
+    repo_dep_only = tmp_path / "dep-only"
+    repo_dep_only.mkdir()
+    (repo_dep_only / "pyproject.toml").write_text(
+        '[project]\nname = "harness-like"\ndependencies = ["fastmcp>=1.0"]\n',
+        encoding="utf-8",
+    )
+    dep_arts = detect_repo_artifacts(
+        dummy,  # type: ignore[arg-type]
+        "alice/harness-like",
+        local_dir=repo_dep_only,
+        verify_registries=False,
+    )
+    assert not any(a.kind == "mcp" for a in dep_arts)
+
+    # 2. Batched GraphQL exact metrics parser (handles both GitHub Releases and git tags fallback)
+    metrics = fetch_exact_repo_metrics(dummy, ["alice/sbd", "alice/asg"])  # type: ignore[arg-type]
+    assert metrics["alice/sbd"]["total_merged_prs"] == 220
+    assert metrics["alice/sbd"]["total_commits"] == 368
+    assert metrics["alice/sbd"]["latest_tag"] == "v0.4.0"
+    assert metrics["alice/sbd"]["latest_release_url"] == "https://github.com/alice/sbd/releases/tag/v0.4.0"
+    assert metrics["alice/sbd"]["metrics_source"] == "graphql"
+    assert metrics["alice/asg"]["total_merged_prs"] == 35
+    assert metrics["alice/asg"]["latest_tag"] == "v1.4.4"
+    assert metrics["alice/asg"]["total_releases"] == 23
+
+    # 3. Graph & report invariants: population >= sample, <=1 canonical artifact per kind, unified HTML UI
+    rl_path = tmp_path / "contract.rl"
+    with ContriberossGraph(rl_path) as g:
+        g.ensure_schema()
+        g.upsert_person("alice")
+        g.upsert_repo(
+            "alice/sbd",
+            tier="published_package",
+            created_at="2025-11-25T06:27:09Z",
+            total_merged_prs=220,
+            total_open_prs=2,
+            total_commits=368,
+            latest_tag="v0.4.0",
+            latest_release_url="https://github.com/alice/sbd/releases/tag/v0.4.0",
+            metrics_source="graphql",
+        )
+        # Writing two MCP artifacts for the same repo must collapse onto 1 canonical node
+        g.upsert_repo_artifact("alice/sbd", kind="mcp", name="sbd-mcp", registry_url="https://github.com/alice/sbd/blob/main/pyproject.toml")
+        g.upsert_repo_artifact("alice/sbd", kind="mcp", name="io.github.alice/sbd", registry_url="https://github.com/alice/sbd/blob/main/server.json")
+        g.upsert_repo_artifact("alice/sbd", kind="pypi", name="sqlbenchdag", registry_url="https://pypi.org/project/sqlbenchdag/")
+        g.link_contributed_to("alice", "alice/sbd", external=False, first_commit_at="2025-11-25T01:28:05-05:00", commit_count=368)
+        # Store only 2 sampled PR highlights out of 220 total merged PRs
+        g.upsert_pr("alice/sbd", 220, "Latest PR", "closed", merged_at="2026-12-09T00:00:00Z", author="alice")
+        g.upsert_pr("alice/sbd", 219, "Prev PR", "closed", merged_at="2026-12-08T00:00:00Z", author="alice")
+        g.link_pr_in_repo("alice/sbd#220", "alice/sbd")
+        g.link_pr_in_repo("alice/sbd#219", "alice/sbd")
+
+        rep = build_portfolio_report(g, "alice", policy="curated")
+        own = rep.own_repos[0]
+        assert own.total_merged_prs == 220
+        assert own.merged_prs == 2  # sampled highlights stored as nodes
+        assert own.total_merged_prs >= len(own.prs)
+        assert own.total_commits == 368
+        assert own.latest_tag == "v0.4.0"
+        assert rep.totals["own_merged_prs"] == 220
+        assert rep.totals["own_commits"] == 368
+        assert len([a for a in own.artifacts if a.kind == "mcp"]) == 1
+        assert all(a.registry_url.startswith("https://") for a in own.artifacts)
+
+        html_doc = render_portfolio_html(rep)
+        assert 'data-layout="layered"' in html_doc
+        assert 'data-layout="force"' in html_doc
+        assert "function renderAll()" in html_doc
+        assert "function makeFocusPill(" in html_doc
+        assert "Showing latest " in html_doc

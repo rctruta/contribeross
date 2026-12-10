@@ -149,9 +149,10 @@ class GitHubClient:
     """Minimal, timeout-bounded GitHub REST v3 client."""
 
     def __init__(self, token: str = "", timeout: float = 20.0) -> None:
+        self.has_token = bool(token)
         headers = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": "contribeross/0.1.0",
+            "User-Agent": "contribeross/0.2.0",
             "X-GitHub-Api-Version": "2022-11-28",
         }
         if token:
@@ -167,6 +168,9 @@ class GitHubClient:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
         self._client.close()
 
     def get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
@@ -175,6 +179,21 @@ class GitHubClient:
             return None
         resp.raise_for_status()
         return resp.json()
+
+    def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Execute a GitHub GraphQL v4 query (requires auth token; returns None if unavailable)."""
+        if not self.has_token:
+            return None
+        try:
+            resp = self._client.post("/graphql", json={"query": query, "variables": variables or {}})
+            if resp.status_code != 200:
+                return None
+            payload = resp.json()
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                return payload["data"]
+        except (httpx.HTTPError, ValueError):
+            return None
+        return None
 
     def get_text_file(self, repo: str, file_path: str) -> str:
         data = self.get_json(f"/repos/{repo}/contents/{file_path}")

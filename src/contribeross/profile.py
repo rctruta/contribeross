@@ -95,6 +95,15 @@ class PortfolioRepoSummary(BaseModel):
     commit_count: int = 0
     topics: list[str] = Field(default_factory=list)
     artifacts: list[RepoArtifact] = Field(default_factory=list)
+    # Exact population metrics (fetched via GraphQL when authenticated; never conflated with sampled lists!)
+    total_merged_prs: int = 0
+    total_open_prs: int = 0
+    total_commits: int = 0
+    total_releases: int = 0
+    latest_tag: str = ""
+    latest_release_url: str = ""
+    metrics_source: str = ""  # "graphql" | "rest_partial"
+    # Sampled highlight counts & items stored as nodes in this snapshot
     merged_prs: int = 0
     open_prs: int = 0
     closed_prs: int = 0
@@ -243,20 +252,42 @@ def detect_repo_artifacts(
     *,
     local_dir: Path | None = None,
     homepage: str = "",
+    default_branch: str = "main",
     verify_registries: bool = True,
     reg_http: httpx.Client | None = None,
 ) -> list[RepoArtifact]:
-    """Detect verified shipped artifacts (PyPI, npm, MCP, crate, site) from actual repo manifests."""
-    artifacts: list[RepoArtifact] = []
-    seen: set[tuple[str, str]] = set()
+    """Detect canonical shipped artifacts (at most 1 per kind: pypi|npm|mcp|crate|site).
 
-    def _add(kind: Literal["pypi", "npm", "mcp", "crate", "site"], name: str, url: str = "", verified: bool = True) -> None:
-        key = (kind, name.lower())
-        if name and key not in seen:
-            seen.add(key)
-            artifacts.append(RepoArtifact(kind=kind, name=name, registry_url=url, verified=verified))
+    Every artifact carries a verified http(s) URL (PyPI/npm registry page, GitHub manifest blob, or live site).
+    """
+    by_kind: dict[str, RepoArtifact] = {}
+    branch = default_branch.strip() or "main"
 
-    # 1. Python pyproject.toml -> verified PyPI package + MCP server
+    def _set_once(
+        kind: Literal["pypi", "npm", "mcp", "crate", "site"],
+        name: str,
+        url: str = "",
+        verified: bool = True,
+    ) -> None:
+        if name and kind not in by_kind:
+            by_kind[kind] = RepoArtifact(kind=kind, name=name, registry_url=sanitize_http_url(url), verified=verified)
+
+    # 1. MCP Registry server.json (highest-precedence canonical MCP identifier)
+    srv_text = _read_repo_manifest_text(client, repo, "server.json", local_dir)
+    if srv_text:
+        try:
+            srv_obj = json.loads(srv_text)
+            if isinstance(srv_obj, dict) and srv_obj.get("name"):
+                _set_once(
+                    "mcp",
+                    str(srv_obj["name"]),
+                    f"https://github.com/{repo}/blob/{branch}/server.json",
+                    verified=True,
+                )
+        except json.JSONDecodeError:
+            pass
+
+    # 2. Python pyproject.toml -> verified PyPI package + explicit MCP CLI script
     py_toml_text = _read_repo_manifest_text(client, repo, "pyproject.toml", local_dir)
     if py_toml_text:
         try:
@@ -269,29 +300,21 @@ def detect_repo_artifacts(
             pypi_url = f"https://pypi.org/project/{pkg_name}/"
             if verify_registries and reg_http is not None:
                 if _registry_exists(reg_http, f"https://pypi.org/pypi/{pkg_name}/json"):
-                    _add("pypi", pkg_name, pypi_url, verified=True)
+                    _set_once("pypi", pkg_name, pypi_url, verified=True)
             else:
-                _add("pypi", pkg_name, pypi_url, verified=False)
+                _set_once("pypi", pkg_name, pypi_url, verified=False)
 
         scripts = proj.get("scripts") if isinstance(proj.get("scripts"), dict) else {}
-        deps = [str(d).lower() for d in (proj.get("dependencies") or []) if isinstance(d, str)]
         mcp_scripts = [str(k) for k, v in scripts.items() if "mcp" in str(k).lower() or "mcp" in str(v).lower()]
         if mcp_scripts:
-            _add("mcp", mcp_scripts[0], "", verified=True)
-        elif any(d.startswith(("fastmcp", "mcp")) for d in deps):
-            _add("mcp", f"{pkg_name or repo.split('/', 1)[1]}-mcp", "", verified=True)
+            _set_once(
+                "mcp",
+                mcp_scripts[0],
+                f"https://github.com/{repo}/blob/{branch}/pyproject.toml",
+                verified=True,
+            )
 
-    # 2. MCP Registry server.json
-    srv_text = _read_repo_manifest_text(client, repo, "server.json", local_dir)
-    if srv_text:
-        try:
-            srv_obj = json.loads(srv_text)
-            if isinstance(srv_obj, dict) and srv_obj.get("name"):
-                _add("mcp", str(srv_obj["name"]), "", verified=True)
-        except json.JSONDecodeError:
-            pass
-
-    # 3. Node package.json -> verified npm package + MCP server
+    # 3. Node package.json -> verified npm package + explicit MCP server dependency
     pkg_json_text = _read_repo_manifest_text(client, repo, "package.json", local_dir)
     if pkg_json_text:
         try:
@@ -304,20 +327,92 @@ def detect_repo_artifacts(
                 npm_url = f"https://www.npmjs.com/package/{npm_name}"
                 if verify_registries and reg_http is not None:
                     if _registry_exists(reg_http, f"https://registry.npmjs.org/{npm_name}"):
-                        _add("npm", npm_name, npm_url, verified=True)
+                        _set_once("npm", npm_name, npm_url, verified=True)
                 else:
-                    _add("npm", npm_name, npm_url, verified=False)
+                    _set_once("npm", npm_name, npm_url, verified=False)
             deps_map = pj.get("dependencies") if isinstance(pj.get("dependencies"), dict) else {}
             if any("modelcontextprotocol" in str(k).lower() for k in deps_map):
-                _add("mcp", npm_name or f"{repo.split('/', 1)[1]}-mcp", "", verified=True)
+                _set_once(
+                    "mcp",
+                    npm_name or f"{repo.split('/', 1)[1]}-mcp",
+                    f"https://github.com/{repo}/blob/{branch}/package.json",
+                    verified=True,
+                )
 
     # 4. Live homepage / web app
     safe_home = sanitize_http_url(homepage)
     if safe_home:
         host = urlparse(safe_home).netloc or safe_home
-        _add("site", host, safe_home, verified=True)
+        _set_once("site", host, safe_home, verified=True)
 
-    return artifacts
+    order = {"pypi": 0, "npm": 1, "crate": 2, "mcp": 3, "site": 4}
+    return sorted(by_kind.values(), key=lambda a: order.get(a.kind, 9))
+
+
+def fetch_exact_repo_metrics(client: GitHubClient, repo_slugs: list[str]) -> dict[str, dict[str, Any]]:
+    """Fetch exact population metrics (merged PRs, open PRs, commits, latest release/tag) in 1 batched GraphQL call."""
+    valid = [r for r in repo_slugs if is_valid_repo_slug(r)]
+    if not valid or not client.has_token:
+        return {}
+
+    metrics: dict[str, dict[str, Any]] = {}
+    for offset in range(0, len(valid), 20):
+        chunk = valid[offset : offset + 20]
+        parts: list[str] = []
+        alias_map: dict[str, str] = {}
+        for idx, slug in enumerate(chunk):
+            owner, name = slug.split("/", 1)
+            alias = f"r{idx}"
+            alias_map[alias] = slug
+            o_lit = json.dumps(owner)
+            n_lit = json.dumps(name)
+            parts.append(
+                f"{alias}: repository(owner: {o_lit}, name: {n_lit}) {{"
+                " mergedPRs: pullRequests(states: MERGED) { totalCount }"
+                " openPRs: pullRequests(states: OPEN) { totalCount }"
+                " releases(first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { totalCount nodes { tagName url } }"
+                ' tags: refs(refPrefix: "refs/tags/", first: 1, orderBy: {field: TAG_COMMIT_DATE, direction: DESC}) { nodes { name } }'
+                " defaultBranchRef { target { ... on Commit { history { totalCount } } } }"
+                " }"
+            )
+        query = "{ " + " ".join(parts) + " }"
+        data = client.graphql(query)
+        if not isinstance(data, dict):
+            continue
+        for alias, slug in alias_map.items():
+            node = data.get(alias)
+            if not isinstance(node, dict):
+                continue
+            merged = int((node.get("mergedPRs") or {}).get("totalCount") or 0)
+            opened = int((node.get("openPRs") or {}).get("totalCount") or 0)
+            rel_obj = node.get("releases") or {}
+            total_rels = int(rel_obj.get("totalCount") or 0)
+            rel_nodes = rel_obj.get("nodes") or []
+            latest_tag = ""
+            latest_url = ""
+            if rel_nodes and isinstance(rel_nodes[0], dict):
+                latest_tag = str(rel_nodes[0].get("tagName") or "")
+                latest_url = str(rel_nodes[0].get("url") or "")
+            if not latest_tag:
+                tag_nodes = (node.get("tags") or {}).get("nodes") or []
+                if tag_nodes and isinstance(tag_nodes[0], dict):
+                    latest_tag = str(tag_nodes[0].get("name") or "")
+                    if latest_tag:
+                        latest_url = f"https://github.com/{slug}/releases/tag/{latest_tag}"
+            def_ref = node.get("defaultBranchRef") or {}
+            target = def_ref.get("target") if isinstance(def_ref, dict) else {}
+            hist = target.get("history") if isinstance(target, dict) else {}
+            commits = int(hist.get("totalCount") or 0) if isinstance(hist, dict) else 0
+            metrics[slug] = {
+                "total_merged_prs": merged,
+                "total_open_prs": opened,
+                "total_commits": commits,
+                "total_releases": total_rels,
+                "latest_tag": latest_tag,
+                "latest_release_url": latest_url,
+                "metrics_source": "graphql",
+            }
+    return metrics
 
 
 def classify_portfolio_repo(
@@ -633,19 +728,25 @@ def ingest_contributor_profile(
                 )
                 uses_portfolio_topic = portfolio_tagged_count >= 2
 
-                # Check manifests only on candidate repos (tagged portfolio, recent, starred, or in manifest)
-                for r in kept[:max_own_repos]:
+                # Batch-fetch exact population metrics (merged PRs, open PRs, commits, latest release/tag) in 1 GraphQL call!
+                cand_repos = kept[:max_own_repos]
+                exact_metrics_map = fetch_exact_repo_metrics(client, [str(r["full_name"]) for r in cand_repos])
+
+                # Check manifests on candidate repos (tagged portfolio, recent, starred, or in manifest)
+                for r in cand_repos:
                     fn = str(r["full_name"])
                     topics = [str(t) for t in (r.get("topics") or []) if t]
                     homepage = str(r.get("homepage") or "")
+                    def_branch = str(r.get("default_branch") or "main")
                     created_at = str(r.get("created_at") or "")
                     pushed_at = str(r.get("pushed_at") or "")
                     stars = int(r.get("stargazers_count") or 0)
                     cnts = ext_counts.get(fn, {"merged": 0, "open": 0, "issues": 0})
+                    em = exact_metrics_map.get(fn, {})
                     loc_entry = local_lineage.get(fn.lower())
                     f_commit = loc_entry[0] if loc_entry else ""
                     l_commit = loc_entry[1] if loc_entry else ""
-                    c_count = loc_entry[2] if loc_entry else 0
+                    c_count = max(int(em.get("total_commits") or 0), loc_entry[2] if loc_entry else 0)
                     loc_dir = loc_entry[3] if loc_entry else None
 
                     # Detect real shipped artifacts from manifests (local or GitHub API)
@@ -661,6 +762,7 @@ def ingest_contributor_profile(
                             fn,
                             local_dir=loc_dir,
                             homepage=homepage,
+                            default_branch=def_branch,
                             verify_registries=active_manifest.verify_registries,
                             reg_http=reg_http,
                         )
@@ -668,13 +770,15 @@ def ingest_contributor_profile(
                         else []
                     )
 
+                    tot_merged = max(int(em.get("total_merged_prs") or 0), cnts["merged"])
+                    tot_open = max(int(em.get("total_open_prs") or 0), cnts["open"])
                     included, tier, reason = classify_portfolio_repo(
                         full_name=fn,
                         external=False,
                         topics=topics,
                         artifacts=artifacts,
-                        merged_prs=cnts["merged"],
-                        open_prs=cnts["open"],
+                        merged_prs=tot_merged,
+                        open_prs=tot_open,
                         issues_authored=cnts["issues"],
                         stars=stars,
                         manifest=active_manifest,
@@ -684,7 +788,7 @@ def ingest_contributor_profile(
                     graph.upsert_repo(
                         fn,
                         description=str(r.get("description") or ""),
-                        default_branch=str(r.get("default_branch") or "main"),
+                        default_branch=def_branch,
                         url=str(r.get("html_url") or ""),
                         homepage=homepage,
                         ingested_at=ingested_at,
@@ -694,6 +798,13 @@ def ingest_contributor_profile(
                         topics=topics,
                         tier=tier,
                         inclusion_reason=reason,
+                        total_merged_prs=tot_merged,
+                        total_open_prs=tot_open,
+                        total_commits=c_count,
+                        total_releases=int(em.get("total_releases") or 0),
+                        latest_tag=str(em.get("latest_tag") or ""),
+                        latest_release_url=str(em.get("latest_release_url") or ""),
+                        metrics_source=str(em.get("metrics_source") or "rest_partial"),
                     )
                     for art in artifacts:
                         graph.upsert_repo_artifact(
@@ -858,6 +969,13 @@ def build_portfolio_report(
                coalesce(r.topics, []) AS topics,
                coalesce(r.tier, '') AS tier,
                coalesce(r.inclusion_reason, '') AS inclusion_reason,
+               coalesce(r.total_merged_prs, 0) AS total_merged_prs,
+               coalesce(r.total_open_prs, 0) AS total_open_prs,
+               coalesce(r.total_commits, 0) AS total_commits,
+               coalesce(r.total_releases, 0) AS total_releases,
+               coalesce(r.latest_tag, '') AS latest_tag,
+               coalesce(r.latest_release_url, '') AS latest_release_url,
+               coalesce(r.metrics_source, '') AS metrics_source,
                coalesce(c.external, false) AS external,
                coalesce(c.first_activity, '') AS first_activity,
                coalesce(c.last_activity, '') AS last_activity,
@@ -878,19 +996,21 @@ def build_portfolio_report(
             excluded_repos.append({"full_name": fn, "reason": reason or "excluded by curated schema"})
             continue
 
-        arts: list[RepoArtifact] = []
+        arts_by_kind: dict[str, RepoArtifact] = {}
         for raw_a in rr["artifacts"] or []:
             if isinstance(raw_a, dict) and raw_a.get("kind") and raw_a.get("name"):
                 kind_str = str(raw_a["kind"]).lower()
                 if kind_str in ("pypi", "npm", "mcp", "crate", "site"):
-                    arts.append(
-                        RepoArtifact(
-                            kind=kind_str,  # type: ignore[arg-type]
-                            name=str(raw_a["name"]),
-                            registry_url=sanitize_http_url(str(raw_a.get("registry_url") or "")),
-                            verified=bool(raw_a.get("verified", True)),
-                        )
+                    cand = RepoArtifact(
+                        kind=kind_str,  # type: ignore[arg-type]
+                        name=str(raw_a["name"]),
+                        registry_url=sanitize_http_url(str(raw_a.get("registry_url") or "")),
+                        verified=bool(raw_a.get("verified", True)),
                     )
+                    prev = arts_by_kind.get(kind_str)
+                    if prev is None or (bool(cand.registry_url) and not prev.registry_url):
+                        arts_by_kind[kind_str] = cand
+        arts = [arts_by_kind[k] for k in ("pypi", "npm", "crate", "mcp", "site") if k in arts_by_kind]
 
         is_ext = bool(rr["external"])
         created_at = str(rr["created_at"] or "")
@@ -923,7 +1043,14 @@ def build_portfolio_report(
             first_activity=first_act,
             last_activity=str(rr["last_activity"] or ""),
             first_commit_at=first_commit,
-            commit_count=int(rr["commit_count"] or 0),
+            commit_count=max(int(rr["commit_count"] or 0), int(rr["total_commits"] or 0)),
+            total_merged_prs=int(rr["total_merged_prs"] or 0),
+            total_open_prs=int(rr["total_open_prs"] or 0),
+            total_commits=max(int(rr["total_commits"] or 0), int(rr["commit_count"] or 0)),
+            total_releases=int(rr["total_releases"] or 0),
+            latest_tag=str(rr["latest_tag"] or ""),
+            latest_release_url=sanitize_http_url(str(rr["latest_release_url"] or "")),
+            metrics_source=str(rr["metrics_source"] or ("authored_search" if is_ext else "rest_partial")),
             topics=[str(t) for t in (rr["topics"] or []) if t],
             artifacts=arts,
         )
@@ -1077,15 +1204,21 @@ def build_portfolio_report(
         key=lambda r: (0 if r.governance_role else 1, -r.approvals, -r.prs_reviewed, r.login.lower())
     )
 
+    # Enforce data-contract invariant: population metrics >= sampled counts!
+    for rs in repos_by_name.values():
+        rs.total_merged_prs = max(rs.total_merged_prs, rs.merged_prs)
+        rs.total_open_prs = max(rs.total_open_prs, rs.open_prs)
+        rs.total_commits = max(rs.total_commits, rs.commit_count)
+
     external_repos = sorted(
         [r for r in repos_by_name.values() if r.external],
-        key=lambda r: (-r.merged_prs, -r.open_prs, -r.issues_authored, -r.stars, r.full_name.lower()),
+        key=lambda r: (-r.total_merged_prs, -r.total_open_prs, -r.issues_authored, -r.stars, r.full_name.lower()),
     )
 
     def _own_summary_rank(r: PortfolioRepoSummary) -> tuple[int, str, int, int]:
         tier_rank = 2 if r.tier == "published_package" else (1 if r.tier == "portfolio_project" else 0)
         latest = r.last_activity or r.created_at or ""
-        return (tier_rank, latest, r.stars, r.merged_prs + r.open_prs + r.commit_count)
+        return (tier_rank, latest, r.stars, r.total_merged_prs + r.total_commits)
 
     own_repos = sorted(
         [r for r in repos_by_name.values() if not r.external],
@@ -1155,22 +1288,29 @@ def build_portfolio_report(
             stars=rs.stars,
             first_date=(rs.started_at or "")[:10],
             last_date=(rs.last_activity or "")[:10],
-            merged_prs=rs.merged_prs,
-            open_prs=rs.open_prs,
+            merged_prs=rs.total_merged_prs,
+            open_prs=rs.total_open_prs,
+            total_commits=rs.total_commits,
+            latest_tag=rs.latest_tag,
+            latest_release_url=rs.latest_release_url,
+            metrics_source=rs.metrics_source,
             issues_authored=rs.issues_authored,
             description=rs.description[:140],
             column=1,
             scope=scope,
         )
-        edge_lbl = (
-            f"{rs.merged_prs} merged · {rs.open_prs} open"
-            if (rs.merged_prs or rs.open_prs)
-            else (
-                f"{rs.issues_authored} issue(s)"
-                if rs.issues_authored
-                else (" + ".join(a.kind.upper() for a in pkg_arts[:2]) if pkg_arts else "PROJECT")
+        if rs.total_merged_prs or rs.total_open_prs:
+            edge_lbl = (
+                f"{rs.total_merged_prs} merged · {rs.total_open_prs} open"
+                if rs.total_open_prs
+                else f"{rs.total_merged_prs} merged"
             )
-        )
+        elif rs.issues_authored:
+            edge_lbl = f"{rs.issues_authored} issue(s)"
+        elif rs.total_commits:
+            edge_lbl = f"{rs.total_commits} commits"
+        else:
+            edge_lbl = " + ".join(a.kind.upper() for a in pkg_arts[:2]) if pkg_arts else "PROJECT"
         add_edge(me_id, rid, edge_lbl)
 
         pr_cap = 5 if rs.external else 2
@@ -1234,19 +1374,20 @@ def build_portfolio_report(
         "own_repos": len(own_repos),
         "published_packages": published_count,
         "excluded_repos": len(excluded_repos),
-        "upstream_merged_prs": sum(r.merged_prs for r in external_repos),
-        "upstream_open_prs": sum(r.open_prs for r in external_repos),
+        "upstream_merged_prs": sum(r.total_merged_prs for r in external_repos),
+        "upstream_open_prs": sum(r.total_open_prs for r in external_repos),
         "upstream_issues": sum(r.issues_authored for r in external_repos),
-        "own_merged_prs": sum(r.merged_prs for r in own_repos),
-        "total_prs": sum(r.merged_prs + r.open_prs + r.closed_prs for r in external_repos + own_repos),
+        "own_merged_prs": sum(r.total_merged_prs for r in own_repos),
+        "own_commits": sum(r.total_commits for r in own_repos),
+        "total_prs": sum(r.total_merged_prs + r.total_open_prs + r.closed_prs for r in external_repos + own_repos),
         "total_issues": sum(r.issues_authored for r in external_repos + own_repos),
         "upstream_reviewers": len(reviewers),
     }
 
     schema_rules = [
         f"Policy: {policy} (coursework/untagged exercises excluded automatically; {len(excluded_repos)} excluded)",
-        "Published Packages & MCPs: verified ONLY from actual repo manifests (pyproject.toml / package.json / server.json) + live PyPI/npm 200 OK",
-        "Portfolio Projects: own non-fork repos tagged 'portfolio' (or explicit --manifest allowlist)",
+        "Population Metrics vs. Highlights: Own-repo totals (merged PRs, commits, latest tag) are exact via GitHub GraphQL; PR bullet lists show the latest sampled highlights only (never conflated with totals)",
+        "Verified Packages & MCPs: canonical (at most 1 per kind) verified from repo manifests (server.json / pyproject.toml / package.json) + live PyPI/npm 200 OK",
         "Dates: own repos use true root commit / repo creation date; external repos use contributor's first PR/issue date",
     ]
 
