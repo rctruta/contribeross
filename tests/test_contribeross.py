@@ -24,8 +24,10 @@ from contribeross.preflight import (
     check_collisions,
     find_reviewers,
     run_preflight,
+    triage_open_issues,
 )
 from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
+from contribeross.web_ui import dispatch_ui_request
 
 
 def _seed_realistic_graph(graph: ContriberossGraph) -> None:
@@ -292,3 +294,116 @@ def test_bundled_real_datafusion_snapshots() -> None:
         assert r4.verdict == "STOP — ACTIVE COLLISION"
         assert any(c.number == 226 for c in r4.collisions)
         assert any(lp.target.startswith("PR #226") and lp.hops == 1 for lp in r4.lineage_paths)
+        assert r4.elapsed_ms >= 0.0
+
+
+def test_triage_open_issues_and_covering_tests(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rl_path = tmp_path / "triage.rl"
+    with ContriberossGraph(rl_path) as g:
+        _seed_realistic_graph(g)
+        g.upsert_file("docs/test_rustdoc_trim.py", language="python", category="test")
+        g.link_file_tests("docs/test_rustdoc_trim.py", "docs/rustdoc_trim.py")
+        g.upsert_issue(
+            repo="apache/datafusion",
+            number=29999,
+            title="Add unit test for safe_module edge case",
+            state="open",
+            body="Please cover src/safe_module.py",
+            labels=["good first issue"],
+            author="alamb",
+        )
+        g.link_issue_mentions_file("apache/datafusion#29999", "src/safe_module.py")
+
+        blast = check_blast_radius(g, target_files=["docs/rustdoc_trim.py"])[0]
+        assert "docs/test_rustdoc_trim.py" in blast.tests_covering
+
+        triage = triage_open_issues(g)
+        assert triage.total_open_issues == 2
+        by_num = {c.number: c for c in triage.candidates}
+        assert by_num[29999].status == "SAFE TO PICK"
+        assert by_num[27500].status == "AVOID — CLAIMED"
+        assert by_num[29999].score > by_num[27500].score
+
+    parser = build_parser()
+    args = parser.parse_args(["triage", str(rl_path), "--json"])
+    assert args.func(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["candidates"][0]["number"] == 29999
+
+
+def test_live_web_ui_endpoints(tmp_path: Path) -> None:
+    rl_path = tmp_path / "ui.rl"
+    with ContriberossGraph(rl_path) as g:
+        _seed_realistic_graph(g)
+
+        st, ctype, body = dispatch_ui_request(g, "GET", "/")
+        assert st == 200 and "text/html" in ctype
+        assert b"Live Relate Preflight Explorer" in body
+
+        st, _, body = dispatch_ui_request(g, "GET", "/api/overview")
+        assert st == 200
+        ov = json.loads(body)
+        assert ov["repo"] == "apache/datafusion"
+        assert len(ov["presets"]) >= 2
+
+        st, _, body = dispatch_ui_request(g, "GET", "/api/preflight?file=.github/workflows/extended.yml")
+        assert st == 200
+        assert json.loads(body)["verdict"] == "STOP — ACTIVE COLLISION"
+
+        st, _, body = dispatch_ui_request(g, "GET", "/api/triage")
+        assert st == 200
+        assert json.loads(body)["total_open_issues"] == 1
+
+        st, _, body = dispatch_ui_request(
+            g,
+            "POST",
+            "/api/cypher",
+            json.dumps({"cypher": "MATCH (r:Repo) RETURN r.full_name AS repo"}).encode("utf-8"),
+        )
+        assert st == 200
+        assert json.loads(body)["rows"] == [{"repo": "apache/datafusion"}]
+
+        # Mutation must be rejected
+        st, _, _ = dispatch_ui_request(
+            g,
+            "POST",
+            "/api/cypher",
+            json.dumps({"cypher": "CREATE (:Evil {x: 1})"}).encode("utf-8"),
+        )
+        assert st == 400
+
+
+def test_mcp_server_tools_live(tmp_path: Path) -> None:
+    import asyncio
+    from fastmcp import Client
+
+    rl_path = tmp_path / "mcp.rl"
+    with ContriberossGraph(rl_path) as g:
+        _seed_realistic_graph(g)
+
+    server = create_mcp_server(default_db=str(rl_path))
+
+    async def _run() -> None:
+        async with Client(server) as client:
+            tools = await client.list_tools()
+            names = {t.name for t in tools}
+            assert {
+                "graph_stats",
+                "preflight_work",
+                "collision_radar",
+                "reviewer_map",
+                "blast_radius",
+                "lineage_paths",
+                "triage_issues",
+                "run_cypher",
+            }.issubset(names)
+
+            res = await client.call_tool("preflight_work", {"issue_number": 27500})
+            payload = json.loads(res.content[0].text)
+            assert payload["verdict"] == "STOP — ACTIVE COLLISION"
+
+            tr = await client.call_tool("triage_issues", {"limit": 5})
+            tr_payload = json.loads(tr.content[0].text)
+            assert tr_payload["total_open_issues"] == 1
+
+    asyncio.run(_run())

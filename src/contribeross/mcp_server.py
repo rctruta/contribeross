@@ -16,6 +16,7 @@ from contribeross.preflight import (
     find_reviewers,
     run_preflight,
     trace_lineage,
+    triage_open_issues,
 )
 
 
@@ -120,6 +121,16 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
                 "node_count": len(subgraph.nodes),
                 "edge_count": len(subgraph.edges),
             }
+
+    @mcp.tool()
+    def triage_issues(
+        db_path: str | None = None,
+        limit: int = 15,
+    ) -> dict[str, Any]:
+        """Rank open issues by Safe-to-Pick score using multi-hop Relate Cypher collision & dead-code checks."""
+        path = _resolve_db_path(db_path or default_db)
+        with ContriberossGraph(path) as g:
+            return triage_open_issues(g, limit=limit).model_dump()
 
     @mcp.tool()
     def run_cypher(

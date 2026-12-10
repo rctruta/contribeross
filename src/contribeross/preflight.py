@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import re
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -74,6 +75,7 @@ class FileBlastRadius(BaseModel):
     workflows_calling: list[dict[str, Any]] = Field(default_factory=list)
     inbound_references: list[dict[str, Any]] = Field(default_factory=list)
     outbound_references: list[dict[str, Any]] = Field(default_factory=list)
+    tests_covering: list[str] = Field(default_factory=list)
     co_changed_files: list[dict[str, Any]] = Field(default_factory=list)
     missing_workflow_ref: str = ""
     probable_dead_code: bool = False
@@ -95,6 +97,7 @@ class SubgraphPayload(BaseModel):
 class PreflightReport(BaseModel):
     repo: str = ""
     verdict: str  # "STOP — ACTIVE COLLISION" | "STOP — PROBABLE DEAD CODE" | "CAUTION — HIGH BLAST RADIUS" | "CLEAR — READY TO BRANCH"
+    elapsed_ms: float = 0.0
     reasons: list[str] = Field(default_factory=list)
     target_issue: dict[str, Any] | None = None
     target_files: list[str] = Field(default_factory=list)
@@ -104,6 +107,26 @@ class PreflightReport(BaseModel):
     blast_radius: list[FileBlastRadius] = Field(default_factory=list)
     lineage_paths: list[LineagePath] = Field(default_factory=list)
     subgraph: SubgraphPayload = Field(default_factory=SubgraphPayload)
+
+
+class TriageCandidate(BaseModel):
+    number: int
+    key: str
+    title: str
+    url: str = ""
+    labels: list[str] = Field(default_factory=list)
+    status: str  # "SAFE TO PICK" | "NEEDS CHECK" | "AVOID — CLAIMED"
+    score: int
+    open_prs_blocking: list[int] = Field(default_factory=list)
+    mentioned_files: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+
+
+class TriageReport(BaseModel):
+    repo: str = ""
+    elapsed_ms: float = 0.0
+    total_open_issues: int = 0
+    candidates: list[TriageCandidate] = Field(default_factory=list)
 
 
 def _resolve_repo_name(graph: ContriberossGraph) -> str:
@@ -521,6 +544,15 @@ def check_blast_radius(
             """,
             {"path": path},
         )
+        test_rows = graph.execute(
+            """
+            MATCH (t:File)-[:TESTS]->(f:File {path: $path})
+            RETURN t.path AS path
+            ORDER BY t.path
+            LIMIT 15
+            """,
+            {"path": path},
+        )
         co_rows = graph.execute(
             """
             MATCH (f:File {path: $path})-[c:CO_CHANGED_WITH]-(sib:File)
@@ -557,6 +589,7 @@ def check_blast_radius(
                 workflows_calling=wf_rows,
                 inbound_references=in_rows,
                 outbound_references=out_rows,
+                tests_covering=[str(r["path"]) for r in test_rows],
                 co_changed_files=co_rows,
                 missing_workflow_ref=missing_wf,
                 probable_dead_code=probable_dead,
@@ -654,6 +687,13 @@ def trace_lineage(
             d_id = f"File:{dep['path']}"
             add_node(d_id, "File", str(dep["path"]))
             add_edge(f_id, d_id, "REFERENCES", kind=dep["kind"])
+        for tst in graph.execute(
+            "MATCH (t:File)-[:TESTS]->(f:File {path: $p}) RETURN t.path AS path LIMIT 8",
+            {"p": fp},
+        ):
+            t_id = f"File:{tst['path']}"
+            add_node(t_id, "File", str(tst["path"]), category="test")
+            add_edge(t_id, f_id, "TESTS")
         for co in graph.execute(
             "MATCH (f:File {path: $p})-[c:CO_CHANGED_WITH]-(b:File) RETURN b.path AS path, c.count AS count ORDER BY c.count DESC LIMIT 6",
             {"p": fp},
@@ -749,6 +789,7 @@ def run_preflight(
     exclude_pr: int | None = None,
 ) -> PreflightReport:
     """Execute all 4 Relate preflight engines and synthesize a clear GO/STOP verdict."""
+    t0 = time.perf_counter()
     repo = _resolve_repo_name(graph)
     files = [normalize_repo_path(f) for f in (target_files or []) if f.strip()]
     effective_query = query_text.strip()
@@ -814,9 +855,11 @@ def run_preflight(
             f"Governance alert: {names} hold repo authority in governance docs even though GitHub association is '{hidden_gov[0].github_association or 'hidden'}'."
         )
 
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return PreflightReport(
         repo=repo,
         verdict=verdict,
+        elapsed_ms=elapsed_ms,
         reasons=reasons,
         target_issue=issue_meta,
         target_files=files,
@@ -826,4 +869,112 @@ def run_preflight(
         blast_radius=blast,
         lineage_paths=lineage_paths,
         subgraph=subgraph,
+    )
+
+
+def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageReport:
+    """Rank open issues by Safe-to-Pick score using multi-hop Relate Cypher graph signals."""
+    t0 = time.perf_counter()
+    repo = _resolve_repo_name(graph)
+
+    rows = graph.execute(
+        """
+        MATCH (i:Issue {state: 'open'})
+        OPTIONAL MATCH (op:PullRequest {state: 'open'})-[:CLOSES|MENTIONS]->(i)
+        OPTIONAL MATCH (i)-[:MENTIONS_FILE]->(mf:File)
+        OPTIONAL MATCH (fp:PullRequest {state: 'open'})-[:TOUCHES]->(mf)
+        OPTIONAL MATCH (mp:PullRequest {state: 'merged'})-[:CLOSES|MENTIONS]->(i)
+        RETURN i.number AS number,
+               i.key AS key,
+               i.title AS title,
+               coalesce(i.url, '') AS url,
+               coalesce(i.labels, []) AS labels,
+               collect(DISTINCT op.number) AS direct_open_prs,
+               collect(DISTINCT fp.number) AS file_open_prs,
+               collect(DISTINCT mp.number) AS merged_prs,
+               collect(DISTINCT mf.path) AS mentioned_files,
+               collect(DISTINCT mf.missing_workflow_ref) AS dead_refs
+        ORDER BY i.number DESC
+        """
+    )
+
+    candidates: list[TriageCandidate] = []
+    for row in rows:
+        num = int(row["number"])
+        title = str(row["title"] or "")
+        labels = [str(lbl) for lbl in (row["labels"] or []) if lbl]
+        lower_labels = {lbl.lower() for lbl in labels}
+        direct_open = sorted({int(n) for n in (row["direct_open_prs"] or []) if n is not None})
+        file_open = sorted({int(n) for n in (row["file_open_prs"] or []) if n is not None})
+        blocking = sorted(set(direct_open) | set(file_open))
+        merged = sorted({int(n) for n in (row["merged_prs"] or []) if n is not None})
+        mentioned_files = sorted({str(p) for p in (row["mentioned_files"] or []) if p})
+        dead_refs = [str(d) for d in (row["dead_refs"] or []) if d]
+
+        score = 70
+        reasons: list[str] = []
+
+        if direct_open:
+            score -= 60
+            reasons.append(f"Open PR(s) already linked: {', '.join(f'#{n}' for n in direct_open[:3])}")
+        elif file_open:
+            score -= 45
+            reasons.append(f"Open PR(s) touching mentioned file(s): {', '.join(f'#{n}' for n in file_open[:3])}")
+        else:
+            score += 15
+            reasons.append("No open PRs currently linked or colliding on mentioned files.")
+
+        if dead_refs:
+            score -= 50
+            reasons.append(f"Mentions file with missing workflow ref: {dead_refs[0]}")
+
+        if "good first issue" in lower_labels or "documentation" in lower_labels:
+            score += 12
+            reasons.append("Scoped label (good first issue / documentation).")
+        elif "bug" in lower_labels:
+            score += 8
+            reasons.append("Actionable bug label.")
+
+        if "epic" in lower_labels or "[epic]" in title.lower() or "release" in title.lower():
+            score -= 20
+            reasons.append("Broad umbrella/epic or release tracker (not a single PR).")
+
+        if mentioned_files:
+            score += 5
+            reasons.append(f"Explicit file target(s): {', '.join(mentioned_files[:3])}")
+
+        if merged:
+            score += 5
+            reasons.append(f"Prior merged context PR(s): {', '.join(f'#{n}' for n in merged[:2])}")
+
+        clamped = max(0, min(100, score))
+        if blocking or dead_refs:
+            status = "AVOID — CLAIMED"
+        elif clamped >= 75:
+            status = "SAFE TO PICK"
+        else:
+            status = "NEEDS CHECK"
+
+        candidates.append(
+            TriageCandidate(
+                number=num,
+                key=str(row["key"]),
+                title=title,
+                url=str(row["url"] or ""),
+                labels=labels,
+                status=status,
+                score=clamped,
+                open_prs_blocking=blocking,
+                mentioned_files=mentioned_files,
+                reasons=reasons,
+            )
+        )
+
+    candidates.sort(key=lambda c: (-c.score, len(c.open_prs_blocking), -c.number))
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TriageReport(
+        repo=repo,
+        elapsed_ms=elapsed_ms,
+        total_open_issues=len(rows),
+        candidates=candidates[:limit],
     )

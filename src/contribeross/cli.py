@@ -15,8 +15,9 @@ from contribeross import __version__
 from contribeross.github_ingest import ingest_repository
 from contribeross.graph import ContriberossGraph
 from contribeross.mcp_server import create_mcp_server
-from contribeross.preflight import PreflightReport, run_preflight
+from contribeross.preflight import PreflightReport, run_preflight, triage_open_issues
 from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
+from contribeross.web_ui import create_ui_server
 
 console = Console()
 
@@ -39,7 +40,9 @@ def _render_report_terminal(report: PreflightReport) -> None:
     elif report.verdict.startswith("CAUTION"):
         style = "bold yellow"
 
-    header_lines = [f"[bold]Repository:[/bold] {report.repo or '(unknown)'}"]
+    header_lines = [
+        f"[bold]Repository:[/bold] {report.repo or '(unknown)'}   [dim](Relate query: {report.elapsed_ms} ms)[/dim]"
+    ]
     if report.target_issue:
         header_lines.append(
             f"[bold]Issue:[/bold] #{report.target_issue['number']} ({report.target_issue['state']}) — {report.target_issue['title']}"
@@ -99,10 +102,11 @@ def _render_report_terminal(report: PreflightReport) -> None:
 
     # 3. Blast Radius & Dead Code
     if report.blast_radius:
-        t = Table(title="3. Blast Radius & Dead-Code Reachability")
+        t = Table(title="3. Blast Radius, Covering Tests & Dead-Code Reachability")
         t.add_column("File", style="cyan")
         t.add_column("Workflows")
         t.add_column("Inbound Refs", justify="right")
+        t.add_column("Tests")
         t.add_column("Co-Changed", justify="right")
         t.add_column("Status")
         ranked_blast = sorted(
@@ -115,6 +119,7 @@ def _render_report_terminal(report: PreflightReport) -> None:
         )
         for item in ranked_blast[:12]:
             wf_str = ", ".join(w["name"] for w in item.workflows_calling[:3]) or "-"
+            tests_str = ", ".join(Path(tp).name for tp in item.tests_covering[:2]) or "-"
             status = (
                 f"[bold red]DEAD CODE: {item.dead_code_reason}[/bold red]"
                 if item.probable_dead_code
@@ -124,6 +129,7 @@ def _render_report_terminal(report: PreflightReport) -> None:
                 item.path,
                 wf_str,
                 str(len(item.inbound_references)),
+                tests_str,
                 str(len(item.co_changed_files)),
                 status,
             )
@@ -256,6 +262,59 @@ def _cmd_viz(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_triage(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {db_path}")
+        return 1
+    with ContriberossGraph(db_path) as g:
+        report = triage_open_issues(g, limit=args.limit)
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 0
+    t = Table(
+        title=f"Safe-to-Pick Open Issue Triage — {report.repo} ({report.total_open_issues} open, {report.elapsed_ms} ms)"
+    )
+    t.add_column("Score", justify="right", style="bold")
+    t.add_column("Status")
+    t.add_column("Issue", style="cyan")
+    t.add_column("Title")
+    t.add_column("Graph Signals")
+    for cand in report.candidates:
+        color = "green" if cand.status.startswith("SAFE") else ("red" if cand.status.startswith("AVOID") else "yellow")
+        t.add_row(
+            f"{cand.score}/100",
+            f"[{color}]{cand.status}[/{color}]",
+            f"#{cand.number}",
+            cand.title[:54],
+            "; ".join(cand.reasons[:2]),
+        )
+    console.print(t)
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    server, graph = create_ui_server(args.db, port=args.port)
+    url = f"http://127.0.0.1:{server.server_port}"
+    console.print(
+        Panel(
+            f"Serving live Relate Preflight Explorer at [bold cyan]{url}[/bold cyan]\n"
+            f"Database: [dim]{Path(args.db).resolve()}[/dim]\n"
+            "Press Ctrl+C to stop.",
+            title="contribeross ui",
+            border_style="blue",
+        )
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        graph.close()
+    return 0
+
+
 def _cmd_mcp(args: argparse.Namespace) -> int:
     server = create_mcp_server(default_db=args.db)
     server.run()
@@ -309,6 +368,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_v.add_argument("--file", "-f", action="append", default=[], help="Optional target file(s)")
     p_v.add_argument("--query", "-q", default="", help="Optional query focus")
     p_v.set_defaults(func=_cmd_viz)
+
+    p_tr = sub.add_parser("triage", help="Rank open issues by Safe-to-Pick score using Relate graph signals.")
+    p_tr.add_argument("db", help="Path to a Relate .rl graph file")
+    p_tr.add_argument("--limit", type=int, default=15, help="Max issues to display (default: 15)")
+    p_tr.add_argument("--json", action="store_true", help="Output JSON")
+    p_tr.set_defaults(func=_cmd_triage)
+
+    p_ui = sub.add_parser("ui", help="Launch live loopback-only interactive Relate web explorer.")
+    p_ui.add_argument("db", help="Path to a Relate .rl graph file")
+    p_ui.add_argument("--port", type=int, default=8765, help="Local port on 127.0.0.1 (default: 8765)")
+    p_ui.set_defaults(func=_cmd_ui)
 
     p_m = sub.add_parser("mcp", help="Start the contribeross FastMCP server over stdio.")
     p_m.add_argument("--db", default=None, help="Default path to a Relate .rl graph file")

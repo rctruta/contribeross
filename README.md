@@ -38,9 +38,16 @@ uv run contribeross preflight examples/apache-datafusion-demo.rl \
 
 # 4. Issue Lineage -> maps datafusion-variant #175 to open PR #226 (1 hop), #227 (3 hops), reviewers & co-changed files
 uv run contribeross preflight examples/datafusion-variant.rl --issue 175
+
+# 5. Safe-to-Pick Open Issue Triage -> ranks all open issues in ~2 ms using multi-hop collision & dead-code signals
+uv run contribeross triage examples/apache-datafusion-demo.rl
+
+# 6. Live Interactive Web Explorer -> loopback-only Relate graph explorer with 1-click presets, triage board & live Cypher
+uv run contribeross ui examples/apache-datafusion-demo.rl
+# Open http://127.0.0.1:8765
 ```
 
-Open `/tmp/collision.html` in any browser for the **zero-CDN, interactive force-directed graph** of the preflight neighborhood.
+Or open `/tmp/collision.html` in any browser for a **zero-CDN, standalone interactive force-directed graph** snapshot.
 
 ---
 
@@ -63,17 +70,18 @@ flowchart LR
     PR -- "CLOSES / MENTIONS" --> Issue
     Issue -- "MENTIONS_FILE" --> File
     Workflow -- "CALLS_FILE" --> File
-    File -- "REFERENCES / CO_CHANGED_WITH" --> File
+    File -- "REFERENCES / TESTS / CO_CHANGED_WITH" --> File
 ```
 
-### Four Relate Cypher Preflight Engines
+### Five Relate Cypher Capabilities
 
-| Engine | Relate Features Used | Real-World Failure Prevented |
+| Capability | Relate Features Used | Real-World Failure Prevented |
 | --- | --- | --- |
 | **1. Collision & Duplicate Radar** | Direct `TOUCHES`, 2-hop `REFERENCES \| CO_CHANGED_WITH` overlap, `FULLTEXT INDEX` + `VECTOR INDEX` (`SEARCH` + RRF) | Stops you before opening a duplicate PR when an open PR already touches the target file or coupled sibling (`apache/datafusion#27560`). |
 | **2. Governance-Aware Reviewer Map** | `OWNS_PATH` + `REVIEWED -> TOUCHES` joined with `GOVERNS` from `GOVERNANCE.md` | Surfaces true subsystem maintainers and flags `HIDDEN GOVERNANCE ROLE` when GitHub hides org membership (`@kumarUjjawal`, `@alamb`). |
-| **3. Blast Radius & Dead-Code Check** | Inbound `CALLS_FILE`, `REFERENCES` (Python AST / Sphinx extensions / Rust `mod`), `CO_CHANGED_WITH`, dangling workflow-name check | Flags unreachable dead scripts (`dev/release/download-python-wheels.py` → missing `"Python Release Build"`) and warns on high-blast-radius hooks (`docs/rustdoc_trim.py` ← `docs/source/conf.py`). |
-| **4. Cross-Issue Lineage & Interactive Viz** | Cypher 25 `SHORTEST 1` quantified path patterns + 2-hop subgraph extraction | Explains in exact hop counts how an issue connects to open PRs, files, workflows, and committers — exported to a standalone HTML graph. |
+| **3. Blast Radius, Covering Tests & Dead Code** | Inbound `CALLS_FILE`, `REFERENCES` (Python AST / Sphinx / Rust `mod` & `use`), `TESTS`, `CO_CHANGED_WITH`, missing-workflow check | Flags unreachable dead scripts (`dev/release/download-python-wheels.py` → missing `"Python Release Build"`), warns on high-blast-radius hooks (`docs/rustdoc_trim.py` ← `docs/source/conf.py`), and lists covering tests to run. |
+| **4. Cross-Issue Lineage & Live Web Explorer** | Cypher 25 `SHORTEST 1` quantified path patterns + live loopback Web UI (`contribeross ui`) + standalone HTML (`--viz`) | Explains in exact hop counts how an issue connects to open PRs, files, workflows, tests, and committers — interactive in browser with live read-only Cypher. |
+| **5. Safe-to-Pick Open Issue Triage** | Multi-hop open-issue scoring (`triage`) across `CLOSES`/`MENTIONS`/`TOUCHES`/dead-code edges (`~2 ms`) | Ranks unclaimed, actionable open issues above already-claimed issues (`#26648` → PR `#28183`, `#27941` → PR `#28004`) and umbrella epics. |
 
 ---
 
@@ -97,9 +105,20 @@ uv run contribeross ingest apache/datafusion \
 
 Because `contribeross` persists a standard **Relate `.rl` database**, AI coding agents (Claude Code, Cursor, Antigravity, etc.) can query it in two ways:
 
-1. **Domain Preflight MCP (`contribeross-mcp`)** — 7 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `graph_stats`, `run_cypher`):
+1. **Domain Preflight MCP (`contribeross-mcp`)** — 8 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `graph_stats`, `run_cypher`):
    ```bash
    uv run contribeross mcp --db examples/apache-datafusion-demo.rl
+   ```
+   MCP client configuration snippet (Claude Code / Cursor / Antigravity):
+   ```json
+   {
+     "mcpServers": {
+       "contribeross": {
+         "command": "uv",
+         "args": ["run", "--directory", "/path/to/contribeross", "contribeross", "mcp", "--db", "examples/apache-datafusion-demo.rl"]
+       }
+     }
+   }
    ```
 2. **Native Relate CLI / MCP / Bolt Server** — open the exact same `.rl` file directly with the official `relate` binary:
    ```bash
