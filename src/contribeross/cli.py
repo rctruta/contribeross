@@ -736,7 +736,7 @@ def _resolve_ui_targets(
 def _print_quickstart() -> None:
     console.print(
         Panel(
-            "[bold]Embedded OSS Context Graph powered by Relate by Neo4j[/bold]\n\n"
+            "[bold]Embedded OSS Preflight & Contributor Graph powered by Relate by Neo4j[/bold]\n\n"
             "[bold cyan]1. Launch the Original OSS Preflight Explorer (zero-clone demo):[/bold cyan]\n"
             "   [green]uvx contribeross ui --demo[/green]\n\n"
             "[bold cyan]2. Explore ANY live GitHub repository in one command:[/bold cyan]\n"
