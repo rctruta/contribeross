@@ -25,6 +25,8 @@ from contribeross.preflight import SubgraphPayload, _is_bot_login
 
 _LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 _REPO_FROM_API_URL_RE = re.compile(r"/repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$")
+_FLAGSHIP_TOPICS = frozenset({"portfolio", "mcp", "pypi", "npm", "relate", "neo4j", "ai-security", "crate", "cli"})
+_PACKAGE_TOPICS = frozenset({"mcp", "pypi", "npm", "relate", "neo4j", "crate", "ai-security"})
 
 
 class PortfolioRepoSummary(BaseModel):
@@ -167,7 +169,7 @@ def ingest_contributor_profile(
     max_prs: int = 60,
     max_issues: int = 30,
     include_own_repos: bool = True,
-    max_own_repos: int = 12,
+    max_own_repos: int = 24,
     local_dirs: list[str | Path] | None = None,
     token: str | None = None,
 ) -> dict[str, Any]:
@@ -356,9 +358,10 @@ def ingest_contributor_profile(
         if include_own_repos:
             own_list = client.get_json(
                 f"/users/{exact_login}/repos",
-                params={"type": "owner", "sort": "pushed", "direction": "desc", "per_page": 50},
+                params={"type": "owner", "sort": "pushed", "direction": "desc", "per_page": 100},
             )
             if isinstance(own_list, list):
+                profile_readme_slug = f"{exact_login.lower()}/{exact_login.lower()}"
                 kept = [
                     r
                     for r in own_list
@@ -367,14 +370,18 @@ def ingest_contributor_profile(
                     and not r.get("archived")
                     and not r.get("private")
                     and r.get("full_name")
+                    and str(r["full_name"]).lower() != profile_readme_slug
                 ]
-                kept.sort(
-                    key=lambda r: (
-                        -int(r.get("stargazers_count") or 0),
-                        str(r.get("pushed_at") or ""),
-                    )
-                )
-                # Ensure repos with existing PR activity OR top recently active flagship repos are included
+
+                def _own_rank(r: dict[str, Any]) -> tuple[int, int, str, int]:
+                    tset = {str(t).lower() for t in (r.get("topics") or []) if t}
+                    is_flagship = 1 if (tset & _FLAGSHIP_TOPICS) else 0
+                    is_pkg = 1 if (tset & _PACKAGE_TOPICS) else 0
+                    pushed = str(r.get("pushed_at") or "")
+                    stars = int(r.get("stargazers_count") or 0)
+                    return (is_flagship, is_pkg, pushed, stars)
+
+                kept.sort(key=_own_rank, reverse=True)
                 chosen: list[dict[str, Any]] = []
                 seen_own: set[str] = set()
                 for r in kept:
@@ -696,9 +703,18 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
         [r for r in repos_by_name.values() if r.external],
         key=lambda r: (-r.merged_prs, -r.open_prs, -r.issues_authored, -r.stars, r.full_name.lower()),
     )
+
+    def _own_summary_rank(r: PortfolioRepoSummary) -> tuple[int, int, str, int, int]:
+        tset = {t.lower() for t in r.topics}
+        is_flag = 1 if (tset & _FLAGSHIP_TOPICS) else 0
+        is_pkg = 1 if (tset & _PACKAGE_TOPICS) else 0
+        latest = r.last_activity or r.created_at or ""
+        return (is_flag, is_pkg, latest, r.stars, r.merged_prs + r.open_prs + r.commit_count)
+
     own_repos = sorted(
         [r for r in repos_by_name.values() if not r.external],
-        key=lambda r: (-r.stars, -(r.merged_prs + r.open_prs + r.commit_count), r.full_name.lower()),
+        key=_own_summary_rank,
+        reverse=True,
     )
 
     for rs in list(external_repos) + list(own_repos):
@@ -739,17 +755,21 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
     )
 
     included_pr_keys: set[str] = set()
-    # Add all upstream external repos + top 8 own flagship repos
-    shown_repos = external_repos[:10] + own_repos[:8]
+    # Include ALL ingested external and own repos so KPI count == sidebar count == graph count!
+    shown_repos = external_repos + own_repos
     for rs in shown_repos:
         rid = f"Repo:{rs.full_name}"
         scope = "external" if rs.external else "own"
+        tset = {t.lower() for t in rs.topics}
+        is_pkg = bool(tset & _PACKAGE_TOPICS)
         add_node(
             rid,
             "Repo",
             rs.full_name,
             url=rs.url,
             external=rs.external,
+            packaged=is_pkg,
+            topics=rs.topics[:8],
             language=rs.language,
             stars=rs.stars,
             first_date=(rs.first_commit_at or rs.first_activity or rs.created_at)[:10],
@@ -767,7 +787,7 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
         )
         add_edge(me_id, rid, edge_lbl)
 
-        # Show up to 4 PRs for upstream repos and 2 highlight PRs for own repos
+        # Show up to 5 PRs for upstream repos and top 2 highlight PRs for own repos
         pr_cap = 5 if rs.external else 2
         for pr in rs.prs[:pr_cap]:
             pid = f"PR:{pr['key']}"
@@ -779,6 +799,7 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
                 state=pr["state"],
                 url=pr["url"],
                 repo=rs.full_name,
+                packaged=is_pkg,
                 created_at=str(pr["created_at"])[:10],
                 column=2,
                 scope=scope,

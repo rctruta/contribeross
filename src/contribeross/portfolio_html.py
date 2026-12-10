@@ -48,14 +48,16 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
     --teal: #2dd4bf;
   }
   * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
   body {
-    margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+    display: flex; flex-direction: column;
     background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
   }
   header {
+    flex: 0 0 auto;
     display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
-    padding: 12px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
   }
   .hero-left { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   .avatar-badge {
@@ -64,7 +66,7 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
     display: flex; align-items: center; justify-content: center;
     font-weight: 800; font-size: 16px; color: #fff; flex-shrink: 0;
   }
-  .hero-title { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .hero-title { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .hero-title a { color: var(--text); text-decoration: none; }
   .hero-title a:hover { color: var(--blue); text-decoration: underline; }
   .hero-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
@@ -72,15 +74,11 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
     display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
     background: rgba(88,166,255,0.14); color: var(--blue); border: 1px solid rgba(88,166,255,0.3);
   }
-  .pill.green { background: rgba(63,185,80,0.14); color: var(--green); border-color: rgba(63,185,80,0.35); }
   .pill.purple { background: rgba(188,140,255,0.14); color: var(--purple); border-color: rgba(188,140,255,0.35); }
-  .pill.orange { background: rgba(240,136,62,0.14); color: var(--orange); border-color: rgba(240,136,62,0.35); }
-  .kpi-strip {
-    display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
-  }
+  .kpi-strip { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .kpi {
     background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
-    padding: 5px 10px; text-align: center; min-width: 78px;
+    padding: 5px 10px; text-align: center; min-width: 76px;
   }
   .kpi-val { font-size: 15px; font-weight: 800; color: var(--text); line-height: 1.1; }
   .kpi-val.green { color: var(--green); }
@@ -88,6 +86,7 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
   .kpi-val.blue { color: var(--blue); }
   .kpi-lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-top: 2px; }
   .toolbar {
+    flex: 0 0 auto;
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     padding: 8px 18px; background: #0c121e; border-bottom: 1px solid var(--border); font-size: 12px;
   }
@@ -98,10 +97,19 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
   }
   button:hover { border-color: var(--blue); color: #fff; }
   button.active { background: #1f6feb; border-color: #388bfd; color: #fff; }
-  main { flex: 1; display: flex; min-height: 0; }
-  #stage-wrap { flex: 1; position: relative; min-width: 0; background: radial-gradient(circle at 30% 25%, #111b2e 0%, #080d16 70%); }
+  button.icon-btn { min-width: 30px; padding: 5px 8px; font-size: 13px; }
+  main { flex: 1 1 auto; display: flex; min-height: 0; overflow: hidden; }
+  #stage-wrap {
+    flex: 1 1 auto; position: relative; min-width: 0; min-height: 0;
+    background: radial-gradient(circle at 30% 25%, #111b2e 0%, #080d16 70%);
+  }
   canvas { width: 100%; height: 100%; display: block; cursor: grab; }
   canvas:active { cursor: grabbing; }
+  .stage-hud {
+    position: absolute; top: 12px; left: 14px; display: flex; gap: 6px; align-items: center;
+    background: rgba(15,22,35,0.9); border: 1px solid var(--border); border-radius: 8px;
+    padding: 5px 8px; font-size: 11px; color: var(--muted);
+  }
   .stage-legend {
     position: absolute; bottom: 12px; left: 14px; display: flex; gap: 10px; flex-wrap: wrap;
     background: rgba(15,22,35,0.88); border: 1px solid var(--border); border-radius: 8px;
@@ -109,8 +117,8 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
   }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 4px; vertical-align: middle; }
   #drawer {
-    position: absolute; top: 12px; right: 12px; width: 320px; max-width: calc(100% - 24px);
-    background: rgba(15,22,35,0.96); border: 1px solid var(--blue); border-radius: 10px;
+    position: absolute; top: 12px; right: 12px; width: 330px; max-width: calc(100% - 24px);
+    background: rgba(15,22,35,0.97); border: 1px solid var(--blue); border-radius: 10px;
     padding: 12px; font-size: 12px; display: none; box-shadow: 0 12px 32px rgba(0,0,0,0.55);
   }
   #drawer h4 { margin: 0 0 6px; font-size: 13px; color: #fff; word-break: break-word; }
@@ -118,9 +126,21 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
   #drawer a { color: var(--blue); font-weight: 600; text-decoration: none; }
   #drawer a:hover { text-decoration: underline; }
   aside {
-    width: 390px; max-width: 42vw; background: var(--panel); border-left: 1px solid var(--border);
-    overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px;
+    flex: 0 0 410px; width: 410px; max-width: 42vw; height: 100%;
+    background: var(--panel); border-left: 1px solid var(--border);
+    overflow-y: auto; overflow-x: hidden; display: block; padding: 14px;
+    -webkit-overflow-scrolling: touch;
   }
+  .sidebar-search {
+    position: sticky; top: -14px; z-index: 4; background: var(--panel);
+    padding: 10px 0 10px; margin: -10px 0 10px; border-bottom: 1px solid var(--border);
+  }
+  .sidebar-search input {
+    width: 100%; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--panel2); color: var(--text); font-size: 12px; outline: none;
+  }
+  .sidebar-search input:focus { border-color: var(--blue); }
+  aside section { margin-bottom: 18px; }
   .sec-title {
     font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
     color: var(--muted); margin: 0 0 8px; display: flex; justify-content: space-between;
@@ -131,10 +151,11 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
   }
   .card.clickable { cursor: pointer; }
   .card.clickable:hover { border-color: var(--blue); }
-  .card-hdr { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+  .card-hdr { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; flex-wrap: wrap; }
   .card-hdr a { color: var(--text); font-weight: 700; font-size: 13px; text-decoration: none; }
   .card-hdr a:hover { color: var(--blue); text-decoration: underline; }
   .card-meta { font-size: 11px; color: var(--muted); margin-top: 3px; }
+  .topic-row { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 5px; }
   .pr-list { margin: 6px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
   .pr-list li { font-size: 11.5px; line-height: 1.35; display: flex; gap: 6px; align-items: baseline; }
   .pr-list a { color: #c9d6e8; text-decoration: none; }
@@ -147,9 +168,10 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
   .tag.open { background: rgba(63,185,80,0.18); color: var(--green); }
   .tag.issue { background: rgba(240,136,62,0.18); color: var(--orange); }
   .tag.gov { background: rgba(247,120,186,0.2); color: var(--pink); }
+  .tag.pkg { background: rgba(45,212,191,0.18); color: var(--teal); }
   .repro {
     background: #0a101b; border: 1px dashed var(--border); border-radius: 8px; padding: 10px;
-    font-size: 11px; color: var(--muted);
+    font-size: 11px; color: var(--muted); margin-top: 10px;
   }
   .repro code {
     display: block; margin-top: 6px; padding: 6px 8px; border-radius: 5px;
@@ -158,7 +180,7 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
   }
   @media (max-width: 900px) {
     main { flex-direction: column; }
-    aside { width: 100%; max-width: 100%; height: 45vh; border-left: 0; border-top: 1px solid var(--border); }
+    aside { flex: 0 0 46vh; width: 100%; max-width: 100%; height: 46vh; border-left: 0; border-top: 1px solid var(--border); }
   }
 </style>
 </head>
@@ -177,20 +199,24 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
 <div class="toolbar">
   <div class="btn-group" id="filter-group">
     <button class="active" data-filter="all">All Contributions</button>
-    <button data-filter="external">Upstream OSS Only</button>
+    <button data-filter="external">Upstream OSS</button>
     <button data-filter="merged">Merged PRs + Reviewers</button>
-    <button data-filter="own">Own Flagship Projects</button>
+    <button data-filter="own">Own Projects</button>
+    <button data-filter="packaged">Packages &amp; MCPs</button>
   </div>
   <div class="btn-group">
     <button id="btn-layout">Layout: Layered</button>
-    <button id="btn-fit">Auto-Fit</button>
-    <button id="btn-clear">Clear Focus</button>
+    <button id="btn-zoom-in" class="icon-btn" title="Zoom In (+)">+</button>
+    <button id="btn-zoom-out" class="icon-btn" title="Zoom Out (-)">−</button>
+    <button id="btn-fit" title="Auto-Fit Graph (0)">Fit</button>
+    <button id="btn-reset" title="Reset Filter & Focus">Reset</button>
   </div>
 </div>
 
 <main>
   <div id="stage-wrap">
     <canvas id="graph"></canvas>
+    <div class="stage-hud" id="stage-hud">Scroll or use + / − to zoom · Drag canvas to pan · Click any card to inspect</div>
     <div id="drawer"></div>
     <div class="stage-legend">
       <span><i class="dot" style="background:#58a6ff"></i>Author</span>
@@ -202,7 +228,10 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
       <span><i class="dot" style="background:#f778ba"></i>Reviewer / Governance</span>
     </div>
   </div>
-  <aside>
+  <aside id="sidebar">
+    <div class="sidebar-search">
+      <input id="sidebar-filter" type="search" placeholder="Filter repos, PRs, reviewers, or topics (e.g. mcp, pypi, neo4j)..." />
+    </div>
     <section>
       <div class="sec-title"><span>Upstream Open-Source Contributions</span><span id="ext-cnt"></span></div>
       <div id="ext-list"></div>
@@ -226,6 +255,7 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
 
 <script>
 const REPORT = __PAYLOAD_JSON__;
+const HIGHLIGHT_TOPICS = new Set(["mcp", "pypi", "npm", "relate", "neo4j", "ai-security", "apache-datafusion", "duckdb", "rust"]);
 
 function safeUrl(u) {
   if (!u || typeof u !== "string") return "";
@@ -269,7 +299,7 @@ const kpis = [
   { v: t.upstream_open_prs || 0, l: "Upstream Open", c: "green" },
   { v: t.upstream_issues || 0, l: "Upstream Issues", c: "blue" },
   { v: t.external_repos || 0, l: "External Repos", c: "blue" },
-  { v: t.own_repos || 0, l: "Own Projects", c: "" },
+  { v: (REPORT.own_repos || []).length, l: "Own Projects", c: "" },
   { v: t.upstream_reviewers || 0, l: "Reviewers", c: "purple" },
 ];
 const kpiEl = document.getElementById("kpi-strip");
@@ -285,12 +315,13 @@ document.getElementById("repro-cmd").textContent =
 // 2. Interactive Canvas Engine
 const canvas = document.getElementById("graph");
 const ctx = canvas.getContext("2d");
-const CARD_W = 216, CARD_H = 54;
+const CARD_W = 218, CARD_H = 56;
 const COL_LABELS = ["AUTHOR", "REPOSITORIES", "PRs & ISSUES", "UPSTREAM REVIEWERS"];
 let width = 800, height = 600, panX = 0, panY = 0, scale = 1;
 let nodes = [], edges = [], activeFilter = "all", layoutMode = "layered";
 let hovered = null, selected = null, dragging = null, panning = false, lastX = 0, lastY = 0;
 let forceAlpha = 0, needsRedraw = true;
+let colMeta = [];
 
 function resize() {
   const dpr = window.devicePixelRatio || 1;
@@ -306,7 +337,7 @@ resize();
 
 function nodeAccent(n) {
   if (n.focus) return "#58a6ff";
-  if (n.label === "Repo") return n.external ? "#2dd4bf" : "#3fb950";
+  if (n.label === "Repo") return n.external ? "#2dd4bf" : (n.packaged ? "#3fb950" : "#56d364");
   if (n.label === "PullRequest") return n.state === "merged" ? "#bc8cff" : "#388bfd";
   if (n.label === "Issue") return "#f0883e";
   if (n.label === "Person") return "#f778ba";
@@ -324,6 +355,7 @@ function buildFilteredGraph(mode) {
     if (mode === "all") keepIds.add(n.id);
     else if (mode === "external" && n.scope === "external") keepIds.add(n.id);
     else if (mode === "own" && n.scope === "own") keepIds.add(n.id);
+    else if (mode === "packaged" && n.packaged) keepIds.add(n.id);
     else if (mode === "merged") {
       if (n.label === "PullRequest" && n.state === "merged") keepIds.add(n.id);
       if (n.label === "Repo" && n.merged_prs > 0) keepIds.add(n.id);
@@ -331,7 +363,6 @@ function buildFilteredGraph(mode) {
     }
   });
 
-  // Drop orphan reviewers/repos in merged mode
   const filteredEdges = rawEdges.filter((e) => keepIds.has(e.source) && keepIds.has(e.target));
   if (mode === "merged") {
     const connected = new Set();
@@ -351,6 +382,8 @@ function buildFilteredGraph(mode) {
 
   selected = null;
   hideDrawer();
+  document.getElementById("stage-hud").textContent =
+    nodes.length + " nodes · " + edges.length + " edges · Scroll or +/− to zoom · Drag to pan";
   applyLayout();
 }
 
@@ -362,16 +395,43 @@ function applyLayout() {
     cols.get(c).push(n);
   });
   const sortedCols = Array.from(cols.keys()).sort((a, b) => a - b);
-  const colGap = 290, rowGap = 72;
-  sortedCols.forEach((cIdx, idx) => {
+  const MAX_ROWS = 6;
+  const subGapX = CARD_W + 26;
+  const colGapX = 96;
+  const rowGapY = CARD_H + 14;
+
+  // Multi-column grid wrapping inside tall columns so the graph stays wide & scannable!
+  colMeta = [];
+  let cursorX = 0;
+  sortedCols.forEach((cIdx) => {
     const list = cols.get(cIdx);
-    const totalH = (list.length - 1) * rowGap;
-    list.forEach((n, rIdx) => {
-      n.x = (idx - (sortedCols.length - 1) / 2) * colGap;
-      n.y = rIdx * rowGap - totalH / 2;
+    const subCols = Math.max(1, Math.ceil(list.length / MAX_ROWS));
+    const perSub = Math.ceil(list.length / subCols);
+    const groupW = (subCols - 1) * subGapX + CARD_W;
+    const groupStartX = cursorX + CARD_W / 2;
+    colMeta.push({ col: cIdx, cx: cursorX + groupW / 2 });
+
+    list.forEach((n, idx) => {
+      const sc = Math.floor(idx / perSub);
+      const row = idx % perSub;
+      const rowsInThisSub = Math.min(perSub, list.length - sc * perSub);
+      const totalH = (rowsInThisSub - 1) * rowGapY;
+      n.x = groupStartX + sc * subGapX;
+      n.y = row * rowGapY - totalH / 2;
       n.vx = 0; n.vy = 0;
     });
+    cursorX += groupW + colGapX;
   });
+
+  // Center around x=0
+  if (nodes.length) {
+    let minX = Infinity, maxX = -Infinity;
+    nodes.forEach((n) => { minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x); });
+    const mid = (minX + maxX) / 2;
+    nodes.forEach((n) => { n.x -= mid; });
+    colMeta.forEach((m) => { m.cx -= mid; });
+  }
+
   forceAlpha = layoutMode === "force" ? 1.0 : 0;
   fitToView();
 }
@@ -382,14 +442,23 @@ function fitToView() {
   nodes.forEach((n) => {
     minX = Math.min(minX, n.x - CARD_W / 2);
     maxX = Math.max(maxX, n.x + CARD_W / 2);
-    minY = Math.min(minY, n.y - CARD_H / 2 - 28);
+    minY = Math.min(minY, n.y - CARD_H / 2 - 30);
     maxY = Math.max(maxY, n.y + CARD_H / 2);
   });
   const bw = Math.max(260, maxX - minX + 90);
-  const bh = Math.max(200, maxY - minY + 90);
-  scale = Math.max(0.35, Math.min(1.15, Math.min(width / bw, height / bh)));
+  const bh = Math.max(200, maxY - minY + 110);
+  scale = Math.max(0.28, Math.min(1.15, Math.min(width / bw, height / bh)));
   panX = width / 2 - ((minX + maxX) / 2) * scale;
   panY = height / 2 - ((minY + maxY) / 2) * scale;
+  needsRedraw = true;
+}
+
+function zoomBy(factor) {
+  const cx = width / 2, cy = height / 2;
+  const ns = Math.max(0.22, Math.min(2.6, scale * factor));
+  panX = cx - (cx - panX) * (ns / scale);
+  panY = cy - (cy - panY) * (ns / scale);
+  scale = ns;
   needsRedraw = true;
 }
 
@@ -418,31 +487,36 @@ function showDrawer(n) {
   if (n.approvals) bits.push(n.approvals + " approval(s)");
   sub.textContent = bits.join(" · ");
   el.appendChild(sub);
+  if (n.topics && n.topics.length) {
+    const tr = document.createElement("div"); tr.className = "topic-row"; tr.style.marginBottom = "6px";
+    n.topics.slice(0, 6).forEach((tp) => tr.appendChild(makeTag(tp, HIGHLIGHT_TOPICS.has(tp) ? "pkg" : "")));
+    el.appendChild(tr);
+  }
   if (n.description) {
     const desc = document.createElement("div"); desc.className = "muted";
     desc.textContent = n.description; el.appendChild(desc);
   }
   if (n.url && safeUrl(n.url)) {
-    const lnk = makeLink("Verify live on GitHub ↗", n.url);
-    el.appendChild(lnk);
+    el.appendChild(makeLink("Verify live on GitHub ↗", n.url));
   }
   el.style.display = "block";
 }
 function hideDrawer() { document.getElementById("drawer").style.display = "none"; }
 
 function focusNodeById(nid) {
-  const target = nodes.find((n) => n.id === nid);
+  let target = nodes.find((n) => n.id === nid);
   if (!target) {
+    document.querySelectorAll("#filter-group button").forEach((b) => b.classList.toggle("active", b.dataset.filter === "all"));
     buildFilteredGraph("all");
-    const retry = nodes.find((n) => n.id === nid);
-    if (!retry) return;
-    selected = retry;
-    showDrawer(retry);
-    needsRedraw = true;
-    return;
+    target = nodes.find((n) => n.id === nid);
+    if (!target) return;
   }
   selected = target;
   showDrawer(target);
+  // Smoothly pan & bring to readable zoom around the selected node
+  scale = Math.max(scale, 0.85);
+  panX = width / 2 - target.x * scale;
+  panY = height / 2 - target.y * scale;
   needsRedraw = true;
 }
 
@@ -473,12 +547,19 @@ canvas.addEventListener("wheel", (ev) => {
   ev.preventDefault();
   const r = canvas.getBoundingClientRect();
   const mx = ev.clientX - r.left, my = ev.clientY - r.top;
-  const f = ev.deltaY < 0 ? 1.1 : 0.9;
-  const ns = Math.max(0.25, Math.min(2.4, scale * f));
+  const f = ev.deltaY < 0 ? 1.12 : 0.89;
+  const ns = Math.max(0.22, Math.min(2.6, scale * f));
   panX = mx - (mx - panX) * (ns / scale);
   panY = my - (my - panY) * (ns / scale);
   scale = ns; needsRedraw = true;
 }, { passive: false });
+
+window.addEventListener("keydown", (ev) => {
+  if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+  if (ev.key === "+" || ev.key === "=") zoomBy(1.2);
+  else if (ev.key === "-") zoomBy(0.83);
+  else if (ev.key === "0") fitToView();
+});
 
 function roundRect(x, y, w, h, r) {
   ctx.beginPath();
@@ -495,14 +576,14 @@ function stepForce() {
     for (let j = i + 1; j < nodes.length; j++) {
       const a = nodes[i], b = nodes[j];
       const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy) || 1;
-      const rep = (dist < 240 ? 40000 : 14000) / (dist * dist);
+      const rep = (dist < 250 ? 48000 : 18000) / (dist * dist);
       const fx = (dx / dist) * rep * forceAlpha, fy = (dy / dist) * rep * forceAlpha;
       a.vx -= fx; a.vy -= fy; b.vx += fx; b.vy += fy;
     }
   }
   edges.forEach((e) => {
     const dx = e.dst.x - e.src.x, dy = e.dst.y - e.src.y, dist = Math.hypot(dx, dy) || 1;
-    const f = (dist - 250) * 0.025 * forceAlpha;
+    const f = (dist - 270) * 0.025 * forceAlpha;
     e.src.vx += (dx / dist) * f; e.src.vy += (dy / dist) * f;
     e.dst.vx -= (dx / dist) * f; e.dst.vy -= (dy / dist) * f;
   });
@@ -536,29 +617,22 @@ function draw() {
   ctx.translate(panX, panY);
   ctx.scale(scale, scale);
 
-  // Subtle column headers in layered mode
   if (layoutMode === "layered" && nodes.length) {
-    const colXs = new Map();
     let topY = Infinity;
-    nodes.forEach((n) => {
-      const c = Number.isInteger(n.column) ? n.column : 1;
-      colXs.set(c, n.x);
-      topY = Math.min(topY, n.y - CARD_H / 2);
-    });
-    ctx.font = "700 10.5px -apple-system, sans-serif";
-    ctx.fillStyle = "rgba(139,155,180,0.75)";
+    nodes.forEach((n) => { topY = Math.min(topY, n.y - CARD_H / 2); });
+    ctx.font = "700 11px -apple-system, sans-serif";
+    ctx.fillStyle = "rgba(139,155,180,0.8)";
     ctx.textAlign = "center";
-    colXs.forEach((cx, c) => {
-      const lbl = COL_LABELS[c] || "";
-      if (lbl) ctx.fillText(lbl, cx, topY - 16);
+    colMeta.forEach((m) => {
+      const lbl = COL_LABELS[m.col] || "";
+      if (lbl) ctx.fillText(lbl, m.cx, topY - 16);
     });
     ctx.textAlign = "left";
   }
 
-  // Curved Bezier edges
   edges.forEach((e) => {
     const isLit = !spot || e.src === spot || e.dst === spot;
-    ctx.globalAlpha = isLit ? 0.9 : 0.12;
+    ctx.globalAlpha = isLit ? 0.88 : 0.1;
     const sx = e.src.x + (e.dst.x >= e.src.x ? CARD_W / 2 : -CARD_W / 2);
     const tx = e.dst.x + (e.dst.x >= e.src.x ? -CARD_W / 2 : CARD_W / 2);
     const midX = (sx + tx) / 2;
@@ -566,10 +640,10 @@ function draw() {
     ctx.moveTo(sx, e.src.y);
     ctx.bezierCurveTo(midX, e.src.y, midX, e.dst.y, tx, e.dst.y);
     ctx.strokeStyle = e.type === "APPROVED" ? "#3fb950" : (e.type === "MERGED" ? "#bc8cff" : "#445b82");
-    ctx.lineWidth = (spot && isLit) ? 2.2 : 1.3;
+    ctx.lineWidth = (spot && isLit) ? 2.2 : 1.2;
     ctx.stroke();
 
-    if ((spot && isLit) || edges.length <= 24) {
+    if ((spot && isLit) || edges.length <= 20) {
       const lx = midX, ly = (e.src.y + e.dst.y) / 2;
       ctx.font = "600 9.5px -apple-system, sans-serif";
       const tw = ctx.measureText(e.type).width + 8;
@@ -581,10 +655,9 @@ function draw() {
     }
   });
 
-  // Rounded Node Cards
   nodes.forEach((n) => {
     const isLit = !spot || lit.has(n.id);
-    ctx.globalAlpha = isLit ? 1.0 : 0.16;
+    ctx.globalAlpha = isLit ? 1.0 : 0.15;
     const x = n.x - CARD_W / 2, y = n.y - CARD_H / 2;
     const acc = nodeAccent(n);
 
@@ -601,7 +674,7 @@ function draw() {
     ctx.font = "700 9.5px -apple-system, sans-serif";
     ctx.fillStyle = acc;
     let badgeTxt = n.label.toUpperCase();
-    if (n.label === "Repo") badgeTxt = n.external ? "UPSTREAM OSS" : "OWN PROJECT";
+    if (n.label === "Repo") badgeTxt = n.external ? "UPSTREAM OSS" : (n.packaged ? "PACKAGE / MCP" : "OWN PROJECT");
     if (n.label === "PullRequest") badgeTxt = "PR · " + (n.state || "").toUpperCase();
     if (n.label === "Person" && n.governance_role) badgeTxt = "REVIEWER · " + n.governance_role.toUpperCase();
     ctx.fillText(badgeTxt.slice(0, 28), x + 13, y + 16);
@@ -609,7 +682,7 @@ function draw() {
     ctx.font = "600 11.5px -apple-system, sans-serif";
     ctx.fillStyle = "#e6edf3";
     const tStr = n.title.length > 27 ? n.title.slice(0, 25) + "…" : n.title;
-    ctx.fillText(tStr, x + 13, y + 33);
+    ctx.fillText(tStr, x + 13, y + 34);
 
     ctx.font = "500 10px -apple-system, sans-serif";
     ctx.fillStyle = "#8b9bb4";
@@ -617,17 +690,18 @@ function draw() {
     if (n.label === "Repo") sub = [n.language, n.stars ? ("★" + n.stars) : "", n.first_date ? ("since " + n.first_date) : ""].filter(Boolean).join(" · ");
     else if (n.created_at) sub = n.created_at;
     else if (n.prs_reviewed) sub = n.prs_reviewed + " PR(s) reviewed" + (n.approvals ? (" · " + n.approvals + " approved") : "");
-    ctx.fillText(sub.slice(0, 32), x + 13, y + 47);
+    ctx.fillText(sub.slice(0, 32), x + 13, y + 48);
   });
 
   ctx.restore();
   requestAnimationFrame(draw);
 }
 
-// 3. Populate Narrative Sidebar
+// 3. Narrative Sidebar (100% of repos shown, natively scrollable, live search)
 function renderRepoCard(r, isExt) {
   const card = document.createElement("div");
   card.className = "card clickable";
+  card.dataset.search = [r.full_name, r.language, r.description, (r.topics || []).join(" ")].join(" ").toLowerCase();
   card.addEventListener("click", () => focusNodeById("Repo:" + r.full_name));
 
   const hdr = document.createElement("div"); hdr.className = "card-hdr";
@@ -647,6 +721,13 @@ function renderRepoCard(r, isExt) {
   if (dt) parts.push("first: " + dt);
   meta.textContent = parts.join(" · ");
   card.appendChild(meta);
+
+  const keyTopics = (r.topics || []).filter((tp) => HIGHLIGHT_TOPICS.has(tp.toLowerCase())).slice(0, 5);
+  if (keyTopics.length) {
+    const tr = document.createElement("div"); tr.className = "topic-row";
+    keyTopics.forEach((tp) => tr.appendChild(makeTag(tp, "pkg")));
+    card.appendChild(tr);
+  }
 
   const items = (r.prs || []).slice(0, isExt ? 5 : 2);
   const issues = isExt ? (r.issues || []).slice(0, 3) : [];
@@ -681,8 +762,9 @@ const revList = document.getElementById("rev-list");
 const revs = REPORT.reviewers || [];
 document.getElementById("rev-cnt").textContent = revs.length + " person(s)";
 if (!revs.length) revList.textContent = "No upstream reviewers ingested.";
-else revs.slice(0, 12).forEach((rv) => {
+else revs.forEach((rv) => {
   const card = document.createElement("div"); card.className = "card clickable";
+  card.dataset.search = [rv.login, rv.name, rv.governance_role, (rv.repos || []).join(" ")].join(" ").toLowerCase();
   card.addEventListener("click", () => focusNodeById("Reviewer:" + rv.login));
   const hdr = document.createElement("div"); hdr.className = "card-hdr";
   const a = makeLink("@" + rv.login + (rv.name ? " (" + rv.name + ")" : ""), rv.url);
@@ -700,7 +782,15 @@ const ownList = document.getElementById("own-list");
 const owns = REPORT.own_repos || [];
 document.getElementById("own-cnt").textContent = owns.length + " project(s)";
 if (!owns.length) ownList.textContent = "No own projects included.";
-else owns.slice(0, 10).forEach((r) => ownList.appendChild(renderRepoCard(r, false)));
+else owns.forEach((r) => ownList.appendChild(renderRepoCard(r, false)));
+
+document.getElementById("sidebar-filter").addEventListener("input", (ev) => {
+  const q = ev.target.value.trim().toLowerCase();
+  document.querySelectorAll("#sidebar .card").forEach((card) => {
+    const hay = card.dataset.search || card.textContent.toLowerCase();
+    card.style.display = (!q || hay.includes(q)) ? "" : "none";
+  });
+});
 
 // 4. Toolbar wiring
 document.querySelectorAll("#filter-group button").forEach((btn) => {
@@ -715,8 +805,17 @@ document.getElementById("btn-layout").addEventListener("click", (ev) => {
   ev.target.textContent = "Layout: " + (layoutMode === "layered" ? "Layered" : "Force");
   applyLayout();
 });
+document.getElementById("btn-zoom-in").addEventListener("click", () => zoomBy(1.22));
+document.getElementById("btn-zoom-out").addEventListener("click", () => zoomBy(0.82));
 document.getElementById("btn-fit").addEventListener("click", fitToView);
-document.getElementById("btn-clear").addEventListener("click", () => { selected = null; hideDrawer(); needsRedraw = true; });
+document.getElementById("btn-reset").addEventListener("click", () => {
+  document.getElementById("sidebar-filter").value = "";
+  document.querySelectorAll("#sidebar .card").forEach((c) => { c.style.display = ""; });
+  document.querySelectorAll("#filter-group button").forEach((b) => b.classList.toggle("active", b.dataset.filter === "all"));
+  layoutMode = "layered";
+  document.getElementById("btn-layout").textContent = "Layout: Layered";
+  buildFilteredGraph("all");
+});
 
 buildFilteredGraph("all");
 requestAnimationFrame(draw);
