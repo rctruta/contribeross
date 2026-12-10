@@ -244,6 +244,10 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
       <div class="sec-title"><span>Flagship Own Projects &amp; Lineage</span><span id="own-cnt"></span></div>
       <div id="own-list"></div>
     </section>
+    <section>
+      <div class="sec-title"><span>Schema &amp; Inclusion Rules</span><span id="exc-cnt"></span></div>
+      <div class="card" id="schema-box"></div>
+    </section>
     <div class="repro">
       <strong>100% Verifiable Embedded Graph</strong> — Generated from a single portable
       <strong>Relate by Neo4j</strong> (<code>.rl</code>) database via <strong>contribeross</strong>.
@@ -298,8 +302,8 @@ const kpis = [
   { v: t.upstream_merged_prs || 0, l: "Upstream Merged", c: "purple" },
   { v: t.upstream_open_prs || 0, l: "Upstream Open", c: "green" },
   { v: t.upstream_issues || 0, l: "Upstream Issues", c: "blue" },
-  { v: t.external_repos || 0, l: "External Repos", c: "blue" },
-  { v: (REPORT.own_repos || []).length, l: "Own Projects", c: "" },
+  { v: t.published_packages || 0, l: "Verified Pkgs/MCP", c: "green" },
+  { v: (REPORT.own_repos || []).length, l: "Curated Projects", c: "" },
   { v: t.upstream_reviewers || 0, l: "Reviewers", c: "purple" },
 ];
 const kpiEl = document.getElementById("kpi-strip");
@@ -487,10 +491,24 @@ function showDrawer(n) {
   if (n.approvals) bits.push(n.approvals + " approval(s)");
   sub.textContent = bits.join(" · ");
   el.appendChild(sub);
-  if (n.topics && n.topics.length) {
-    const tr = document.createElement("div"); tr.className = "topic-row"; tr.style.marginBottom = "6px";
-    n.topics.slice(0, 6).forEach((tp) => tr.appendChild(makeTag(tp, HIGHLIGHT_TOPICS.has(tp) ? "pkg" : "")));
-    el.appendChild(tr);
+  if (n.artifacts && n.artifacts.length) {
+    const ar = document.createElement("div"); ar.className = "topic-row"; ar.style.marginBottom = "6px";
+    n.artifacts.forEach((a) => {
+      const lbl = a.kind.toUpperCase() + ": " + a.name;
+      if (a.registry_url && safeUrl(a.registry_url)) {
+        const lnk = makeLink(lbl + " ↗", a.registry_url);
+        lnk.className = "tag pkg";
+        ar.appendChild(lnk);
+      } else {
+        ar.appendChild(makeTag(lbl, "pkg"));
+      }
+    });
+    el.appendChild(ar);
+  }
+  if (n.inclusion_reason) {
+    const inc = document.createElement("div"); inc.className = "muted";
+    inc.textContent = "Included via: " + n.inclusion_reason;
+    el.appendChild(inc);
   }
   if (n.description) {
     const desc = document.createElement("div"); desc.className = "muted";
@@ -674,7 +692,11 @@ function draw() {
     ctx.font = "700 9.5px -apple-system, sans-serif";
     ctx.fillStyle = acc;
     let badgeTxt = n.label.toUpperCase();
-    if (n.label === "Repo") badgeTxt = n.external ? "UPSTREAM OSS" : (n.packaged ? "PACKAGE / MCP" : "OWN PROJECT");
+    if (n.label === "Repo") {
+      if (n.external) badgeTxt = "UPSTREAM OSS";
+      else if (n.tier === "published_package") badgeTxt = "VERIFIED PKG / MCP";
+      else badgeTxt = "PORTFOLIO PROJECT";
+    }
     if (n.label === "PullRequest") badgeTxt = "PR · " + (n.state || "").toUpperCase();
     if (n.label === "Person" && n.governance_role) badgeTxt = "REVIEWER · " + n.governance_role.toUpperCase();
     ctx.fillText(badgeTxt.slice(0, 28), x + 13, y + 16);
@@ -717,16 +739,30 @@ function renderRepoCard(r, isExt) {
   if (r.open_prs) parts.push(r.open_prs + " open PR(s)");
   if (r.issues_authored) parts.push(r.issues_authored + " issue(s)");
   if (r.stars) parts.push("★ " + r.stars);
-  const dt = (r.first_commit_at || r.first_activity || r.created_at || "").slice(0, 10);
-  if (dt) parts.push("first: " + dt);
+  const dt = (r.started_at || r.first_commit_at || r.first_activity || r.created_at || "").slice(0, 10);
+  if (dt) parts.push((isExt ? "first PR/issue: " : "since ") + dt);
   meta.textContent = parts.join(" · ");
   card.appendChild(meta);
 
-  const keyTopics = (r.topics || []).filter((tp) => HIGHLIGHT_TOPICS.has(tp.toLowerCase())).slice(0, 5);
-  if (keyTopics.length) {
-    const tr = document.createElement("div"); tr.className = "topic-row";
-    keyTopics.forEach((tp) => tr.appendChild(makeTag(tp, "pkg")));
-    card.appendChild(tr);
+  if (r.artifacts && r.artifacts.length) {
+    const ar = document.createElement("div"); ar.className = "topic-row";
+    r.artifacts.forEach((a) => {
+      const lbl = a.kind.toUpperCase() + ": " + a.name;
+      if (a.registry_url && safeUrl(a.registry_url)) {
+        const lnk = makeLink(lbl + " ↗", a.registry_url);
+        lnk.className = "tag pkg";
+        lnk.addEventListener("click", (e) => e.stopPropagation());
+        ar.appendChild(lnk);
+      } else {
+        ar.appendChild(makeTag(lbl, "pkg"));
+      }
+    });
+    card.appendChild(ar);
+  }
+  if (r.inclusion_reason) {
+    const inc = document.createElement("div"); inc.className = "card-meta";
+    inc.textContent = r.inclusion_reason;
+    card.appendChild(inc);
   }
 
   const items = (r.prs || []).slice(0, isExt ? 5 : 2);
@@ -783,6 +819,30 @@ const owns = REPORT.own_repos || [];
 document.getElementById("own-cnt").textContent = owns.length + " project(s)";
 if (!owns.length) ownList.textContent = "No own projects included.";
 else owns.forEach((r) => ownList.appendChild(renderRepoCard(r, false)));
+
+const schemaBox = document.getElementById("schema-box");
+const excList = REPORT.excluded_repos || [];
+document.getElementById("exc-cnt").textContent = excList.length + " excluded";
+const ulRules = document.createElement("ul"); ulRules.className = "pr-list";
+(REPORT.schema_rules || []).forEach((rule) => {
+  const li = document.createElement("li"); li.className = "card-meta"; li.textContent = "• " + rule;
+  ulRules.appendChild(li);
+});
+schemaBox.appendChild(ulRules);
+if (excList.length) {
+  const det = document.createElement("details"); det.style.marginTop = "8px";
+  const sum = document.createElement("summary"); sum.className = "card-meta"; sum.style.cursor = "pointer";
+  sum.textContent = "Show " + excList.length + " excluded repo(s) (coursework / untagged)";
+  det.appendChild(sum);
+  const ulExc = document.createElement("ul"); ulExc.className = "pr-list";
+  excList.forEach((ex) => {
+    const li = document.createElement("li"); li.className = "card-meta";
+    li.textContent = ex.full_name + " — " + ex.reason;
+    ulExc.appendChild(li);
+  });
+  det.appendChild(ulExc);
+  schemaBox.appendChild(det);
+}
 
 document.getElementById("sidebar-filter").addEventListener("input", (ev) => {
   const q = ev.target.value.trim().toLowerCase();

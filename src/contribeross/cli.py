@@ -31,7 +31,7 @@ from contribeross.preflight import (
     run_preflight,
     triage_open_issues,
 )
-from contribeross.profile import build_portfolio_report, ingest_contributor_profile
+from contribeross.profile import PortfolioManifest, build_portfolio_report, ingest_contributor_profile
 from contribeross.security_overlay import overlay_security_report, triage_security_findings
 from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
 from contribeross.web_ui import create_ui_server
@@ -533,13 +533,14 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
 
 
 def _cmd_profile(args: argparse.Namespace) -> int:
+    manifest = PortfolioManifest.from_file(args.manifest) if args.manifest else PortfolioManifest(policy=args.policy)
     if args.db:
         db_path = Path(args.db)
         if not db_path.exists():
             console.print(f"[red]Database not found:[/red] {escape_markup(str(db_path))}")
             return 1
         with ContriberossGraph(db_path, read_only=True) as g:
-            report = build_portfolio_report(g, args.login)
+            report = build_portfolio_report(g, args.login, policy=manifest.policy)
     else:
         out_path = Path(args.out) if args.out else Path(f"{args.login.lstrip('@')}-portfolio.rl")
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -552,8 +553,9 @@ def _cmd_profile(args: argparse.Namespace) -> int:
                 max_issues=args.max_issues,
                 include_own_repos=not args.external_only,
                 local_dirs=local_dirs,
+                manifest=manifest,
             )
-            report = build_portfolio_report(g, args.login)
+            report = build_portfolio_report(g, args.login, policy=manifest.policy)
         if not args.json:
             console.print(f"[green]Portfolio Relate graph written to:[/green] {escape_markup(str(out_path))}")
 
@@ -761,6 +763,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--local-repos",
         default="",
         help="Comma-separated local git checkout paths to record exact first-commit date & commit counts",
+    )
+    p_prof.add_argument(
+        "--policy",
+        choices=["curated", "all"],
+        default="curated",
+        help="Inclusion grammar: 'curated' excludes untagged coursework/exercises (default: curated)",
+    )
+    p_prof.add_argument(
+        "--manifest",
+        default=None,
+        help="Optional YAML/JSON portfolio manifest defining explicit include/exclude rules",
     )
     p_prof.add_argument("--json", action="store_true", help="Output JSON report")
     p_prof.set_defaults(func=_cmd_profile)
