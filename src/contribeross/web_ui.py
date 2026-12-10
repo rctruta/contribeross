@@ -1,4 +1,4 @@
-"""Loopback-only, zero-CDN live interactive Web UI over embedded Relate by Neo4j."""
+"""Loopback-only, zero-CDN SOTA interactive Web UI over embedded Relate by Neo4j."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 from contribeross.graph import ContriberossGraph
 from contribeross.preflight import (
+    conflict_focus,
     contributor_profile,
     list_catalog,
     repo_hotspots,
@@ -40,18 +41,20 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>contribeross — Live Relate Preflight Explorer</title>
+<title>contribeross — Relate Graph Preflight Explorer</title>
 <style>
   :root {
-    --bg: #0b0f17;
-    --panel: #121826;
-    --card: #0e1420;
-    --border: #263248;
-    --text: #e6edf3;
-    --muted: #8b9bb4;
+    --bg: #090d14;
+    --surface: #0f1521;
+    --card: #141c2b;
+    --card-hover: #1a2438;
+    --border: #243047;
+    --border-bright: #374a6d;
+    --text: #eef2f8;
+    --muted: #8b9cb6;
     --accent: #58a6ff;
     --danger: #f85149;
-    --warn: #d29922;
+    --warn: #e3a835;
     --ok: #3fb950;
     --purple: #a371f7;
     --orange: #f0883e;
@@ -59,99 +62,213 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg); color: var(--text); height: 100vh; overflow: hidden;
-    display: grid; grid-template-rows: auto auto 1fr; grid-template-columns: 1fr 460px;
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    overflow: hidden;
+    display: grid;
+    grid-template-rows: auto auto 1fr;
+    grid-template-columns: 1fr 495px;
   }
   header {
-    grid-column: 1 / -1; background: var(--panel); border-bottom: 1px solid var(--border);
-    padding: 9px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    grid-column: 1 / -1;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
   }
-  .brand { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
-  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 24px; height: 24px; border-radius: 6px;
+    background: linear-gradient(135deg, #1f6feb, #a371f7);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 13px; color: #fff;
+  }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
   .pill {
     padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
     border: 1px solid var(--border); background: var(--card); color: var(--muted);
+    white-space: nowrap;
   }
-  .pill.relate { color: #58a6ff; border-color: rgba(88,166,255,0.45); background: rgba(88,166,255,0.1); }
-  .pill.stop { color: var(--danger); border-color: var(--danger); background: rgba(248,81,73,0.14); }
-  .pill.caution { color: var(--warn); border-color: var(--warn); background: rgba(210,153,34,0.14); }
-  .pill.clear { color: var(--ok); border-color: var(--ok); background: rgba(63,185,80,0.14); }
+  .pill.relate { color: #6cb6ff; border-color: rgba(88,166,255,0.4); background: rgba(88,166,255,0.09); }
+  .pill.stop { color: var(--danger); border-color: rgba(248,81,73,0.65); background: rgba(248,81,73,0.14); }
+  .pill.caution { color: var(--warn); border-color: rgba(227,168,53,0.65); background: rgba(227,168,53,0.14); }
+  .pill.clear { color: var(--ok); border-color: rgba(63,185,80,0.65); background: rgba(63,185,80,0.14); }
+
   .toolbar {
-    grid-column: 1 / -1; background: var(--card); border-bottom: 1px solid var(--border);
-    padding: 8px 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+    grid-column: 1 / -1;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+    padding: 8px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .toolbar-row {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   }
   input, select, button, textarea {
-    font-family: inherit; font-size: 12.5px; color: var(--text); background: var(--bg);
-    border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px;
+    font-family: inherit; font-size: 12.5px; color: var(--text);
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 10px;
   }
-  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
-  button { cursor: pointer; font-weight: 600; background: #1d293f; }
-  button:hover { background: #263654; border-color: var(--accent); }
+  input:focus, select:focus, textarea:focus {
+    outline: none; border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(88,166,255,0.16);
+  }
+  button {
+    cursor: pointer; font-weight: 600; background: var(--card);
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover { background: var(--card-hover); border-color: var(--border-bright); }
   button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
   button.primary:hover { background: #388bfd; }
-  .preset-btn { font-size: 11.5px; padding: 4px 8px; background: var(--panel); }
+  button.sm { font-size: 11.5px; padding: 4px 8px; border-radius: 6px; }
+  button.active-mode { background: rgba(88,166,255,0.16); border-color: var(--accent); color: #9ecbff; }
+  .preset-btn {
+    font-size: 11.5px; padding: 3px 9px; border-radius: 999px;
+    background: var(--surface); border-color: var(--border); color: #c7d4e8;
+  }
+  .preset-btn:hover { border-color: var(--accent); color: #fff; }
   .chip-btn {
-    display: inline-block; font-size: 11px; padding: 2px 7px; margin: 2px 4px 2px 0;
-    border-radius: 999px; border: 1px solid var(--border); background: var(--bg);
+    display: inline-block; font-size: 11px; padding: 2px 8px; margin: 2px 4px 2px 0;
+    border-radius: 999px; border: 1px solid var(--border); background: var(--surface);
     color: var(--accent); cursor: pointer;
   }
-  .chip-btn:hover { border-color: var(--accent); background: rgba(88,166,255,0.12); }
-  #stage { position: relative; width: 100%; height: 100%; overflow: hidden; }
+  .chip-btn:hover { border-color: var(--accent); background: rgba(88,166,255,0.14); }
+
+  #stage {
+    position: relative; width: 100%; height: 100%; overflow: hidden;
+    background:
+      radial-gradient(circle at 20% 20%, rgba(31,111,235,0.06), transparent 45%),
+      radial-gradient(circle at 80% 80%, rgba(163,113,247,0.05), transparent 45%),
+      var(--bg);
+  }
   canvas { width: 100%; height: 100%; display: block; cursor: grab; }
   canvas:active { cursor: grabbing; }
-  #stage-banner {
-    position: absolute; left: 14px; top: 12px; max-width: 560px;
-    background: rgba(18,24,38,0.9); border: 1px solid var(--border); border-radius: 8px;
-    padding: 8px 12px; font-size: 12px; color: var(--muted); pointer-events: none;
+
+  #stage-header {
+    position: absolute; left: 16px; top: 14px; max-width: 520px;
+    background: rgba(15,21,33,0.92); backdrop-filter: blur(8px);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 9px 14px; pointer-events: none;
   }
-  #stage-banner strong { color: var(--text); }
+  #stage-title { font-size: 13px; font-weight: 700; color: var(--text); }
+  #stage-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  #canvas-controls {
+    position: absolute; right: 16px; top: 14px;
+    background: rgba(15,21,33,0.92); backdrop-filter: blur(8px);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 5px; display: flex; align-items: center; gap: 4px;
+  }
   #hud {
-    position: absolute; left: 14px; bottom: 12px; background: rgba(18,24,38,0.9);
-    border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px;
-    font-size: 11.5px; display: flex; gap: 11px; flex-wrap: wrap; pointer-events: none;
+    position: absolute; left: 16px; bottom: 14px;
+    background: rgba(15,21,33,0.9); backdrop-filter: blur(8px);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 6px 12px; font-size: 11px; color: var(--muted);
+    display: flex; gap: 11px; flex-wrap: wrap; pointer-events: none;
   }
-  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+
   aside {
-    background: var(--panel); border-left: 1px solid var(--border);
+    background: var(--surface); border-left: 1px solid var(--border);
     display: flex; flex-direction: column; overflow: hidden;
   }
-  .tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--card); }
+  .tabs {
+    display: flex; border-bottom: 1px solid var(--border); background: var(--bg);
+    padding: 0 6px; gap: 2px;
+  }
   .tab {
-    flex: 1; text-align: center; padding: 9px 4px; font-size: 11.5px; font-weight: 600;
-    color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap;
+    flex: 1; text-align: center; padding: 10px 4px; font-size: 12px; font-weight: 600;
+    color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent;
+    transition: color 0.12s;
   }
-  .tab.active { color: var(--text); border-bottom-color: var(--accent); background: var(--panel); }
-  .pane { flex: 1; overflow-y: auto; padding: 13px; display: none; flex-direction: column; gap: 11px; }
+  .tab:hover { color: var(--text); }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+
+  #node-drawer {
+    display: none; background: #141e30; border-bottom: 1px solid var(--border-bright);
+    padding: 11px 14px; max-height: 245px; overflow-y: auto;
+  }
+  #node-drawer.open { display: block; }
+  .drawer-head {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;
+  }
+
+  .pane { flex: 1; overflow-y: auto; padding: 14px; display: none; flex-direction: column; gap: 12px; }
   .pane.active { display: flex; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 11px; }
-  .card h3 { margin: 0 0 7px 0; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
-  .item { padding: 7px 4px; border-top: 1px solid rgba(38,50,72,0.7); font-size: 12.5px; line-height: 1.45; }
-  .item:first-of-type { border-top: none; padding-top: 0; }
-  .tag {
-    display: inline-block; font-size: 10.5px; font-weight: 700; padding: 1px 6px;
-    border-radius: 4px; margin-right: 5px; background: #1e293b; color: var(--accent);
+
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 13px;
   }
-  .tag.danger { background: rgba(248,81,73,0.18); color: var(--danger); }
-  .tag.warn { background: rgba(210,153,34,0.18); color: var(--warn); }
-  .tag.ok { background: rgba(63,185,80,0.18); color: var(--ok); }
-  .tag.purple { background: rgba(163,113,247,0.18); color: var(--purple); }
+  .card h3 {
+    margin: 0 0 8px 0; font-size: 11px; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--muted); font-weight: 700;
+  }
+  .item {
+    padding: 9px 6px; border-top: 1px solid rgba(36,48,71,0.75);
+    font-size: 12.5px; line-height: 1.48;
+  }
+  .item:first-of-type { border-top: none; padding-top: 0; }
+  .clickable { cursor: pointer; border-radius: 6px; }
+  .clickable:hover { background: rgba(88,166,255,0.08); }
+
+  .conflict-box {
+    margin-top: 8px; padding: 9px 10px; border-radius: 8px;
+    background: rgba(9,13,20,0.75); border: 1px solid var(--border);
+    border-left-width: 3px;
+  }
+  .conflict-box.HIGH { border-left-color: var(--danger); background: rgba(248,81,73,0.06); }
+  .conflict-box.MEDIUM { border-left-color: var(--warn); background: rgba(227,168,53,0.06); }
+  .conflict-box.LOW { border-left-color: var(--ok); background: rgba(63,185,80,0.05); }
+
+  .rec-text {
+    margin-top: 5px; font-size: 12px; color: #dbe6f5; line-height: 1.45;
+  }
+  .churn-table {
+    margin-top: 6px; width: 100%; border-collapse: collapse; font-size: 11.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .churn-table td { padding: 3px 4px; border-top: 1px solid rgba(36,48,71,0.5); }
+  .churn-add { color: #3fb950; }
+  .churn-del { color: #f85149; }
+  .action-row {
+    margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  }
+
+  .tag {
+    display: inline-block; font-size: 10.5px; font-weight: 700; padding: 2px 6px;
+    border-radius: 4px; margin-right: 5px; background: #1e293b; color: #9ecbff;
+    vertical-align: middle;
+  }
+  .tag.danger { background: rgba(248,81,73,0.18); color: #ff7b72; }
+  .tag.warn { background: rgba(227,168,53,0.18); color: #f0be4f; }
+  .tag.ok { background: rgba(63,185,80,0.18); color: #56d364; }
+  .tag.purple { background: rgba(163,113,247,0.18); color: #d2a8ff; }
+  .tag.muted { background: rgba(139,156,182,0.15); color: var(--muted); }
+
   .muted { color: var(--muted); font-size: 12px; }
-  .sublist { margin: 4px 0 0 0; padding-left: 14px; font-size: 11.5px; color: var(--muted); }
+  .sublist { margin: 5px 0 0 0; padding-left: 16px; font-size: 11.5px; color: var(--muted); }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .clickable { cursor: pointer; border-radius: 5px; }
-  .clickable:hover { background: rgba(88,166,255,0.09); }
   pre {
     margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
     white-space: pre-wrap; word-break: break-word; background: var(--bg);
-    border: 1px solid var(--border); border-radius: 6px; padding: 8px; max-height: 320px; overflow: auto;
+    border: 1px solid var(--border); border-radius: 7px; padding: 9px; max-height: 310px; overflow: auto;
   }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
+    <div class="logo">C</div>
     <h1>contribeross</h1>
     <select id="repo-select" title="Switch loaded Relate .rl snapshot"></select>
     <span class="pill" id="stats-pill">loading...</span>
@@ -163,32 +280,40 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 </header>
 
 <div class="toolbar">
-  <input id="issue-input" list="dl-items" type="text" placeholder="Issue or PR # (e.g. #28008, 175)" style="width:190px">
-  <datalist id="dl-items"></datalist>
-
-  <input id="file-input" list="dl-files" type="text" placeholder="File path (e.g. extended.yml)" style="width:230px">
-  <datalist id="dl-files"></datalist>
-
-  <input id="query-input" type="text" placeholder="Topic search (fulltext + vector)" style="width:195px">
-  <button class="primary" id="run-btn">Run Preflight</button>
-  <button id="clear-btn" title="Reset inputs & show overview">Reset</button>
-
-  <span class="muted" style="margin-left:4px;">Try:</span>
-  <div id="presets" style="display:flex;gap:5px;flex-wrap:wrap;"></div>
+  <div class="toolbar-row">
+    <input id="issue-input" list="dl-items" type="text" placeholder="Issue or PR # (e.g. #227, #28008)" style="width:195px">
+    <datalist id="dl-items"></datalist>
+    <input id="file-input" list="dl-files" type="text" placeholder="File path (e.g. extended.yml)" style="width:240px">
+    <datalist id="dl-files"></datalist>
+    <input id="query-input" type="text" placeholder="Topic search (Relate fulltext + vector)" style="flex:1;min-width:170px">
+    <button class="primary" id="run-btn">Run Preflight</button>
+    <button id="clear-btn">Reset</button>
+  </div>
+  <div class="toolbar-row">
+    <span class="muted" style="font-size:11.5px;font-weight:600;">Quick views:</span>
+    <div id="presets" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+  </div>
 </div>
 
 <div id="stage">
   <canvas id="graph-canvas"></canvas>
-  <div id="stage-banner">
-    <strong id="stage-title">Repository Overview</strong> —
-    <span id="stage-sub">Pick an Issue/PR #, a File, a Contributor ("My PRs"), or a Hotspot to traverse Relate's graph. Click any node to inspect.</span>
+  <div id="stage-header">
+    <div id="stage-title">Repository Overview</div>
+    <div id="stage-sub">Hover any card to spotlight its connections. Click a card to inspect or drill down.</div>
+  </div>
+  <div id="canvas-controls">
+    <button class="sm active-mode" id="mode-layered" title="Clean left-to-right layered cards (zero overlap)">Layered</button>
+    <button class="sm" id="mode-force" title="Cooled force-directed graph">Force</button>
+    <button class="sm" id="btn-fit" title="Fit entire graph to view">Fit</button>
+    <button class="sm" id="btn-zoom-in" title="Zoom in">+</button>
+    <button class="sm" id="btn-zoom-out" title="Zoom out">&minus;</button>
   </div>
   <div id="hud">
-    <span><span class="dot" style="background:#58a6ff"></span>File</span>
-    <span><span class="dot" style="background:#f85149"></span>Colliding PR</span>
-    <span><span class="dot" style="background:#a371f7"></span>PullRequest</span>
-    <span><span class="dot" style="background:#3fb950"></span>Issue</span>
     <span><span class="dot" style="background:#f0883e"></span>Person</span>
+    <span><span class="dot" style="background:#a371f7"></span>PullRequest</span>
+    <span><span class="dot" style="background:#f85149"></span>Conflict PR</span>
+    <span><span class="dot" style="background:#3fb950"></span>Issue</span>
+    <span><span class="dot" style="background:#58a6ff"></span>File</span>
     <span><span class="dot" style="background:#d29922"></span>Workflow</span>
     <span><span class="dot" style="background:#2dd4bf"></span>Test</span>
   </div>
@@ -197,20 +322,27 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 <aside>
   <div class="tabs">
     <div class="tab active" data-tab="preflight">Preflight</div>
-    <div class="tab" data-tab="people">My PRs / People</div>
+    <div class="tab" data-tab="people">My PRs</div>
     <div class="tab" data-tab="hotspots">Hotspots</div>
     <div class="tab" data-tab="triage">Triage</div>
     <div class="tab" data-tab="cypher">Cypher</div>
-    <div class="tab" data-tab="inspector">Node</div>
+  </div>
+
+  <div id="node-drawer">
+    <div class="drawer-head">
+      <strong id="drawer-title" style="font-size:12.5px;">Selected Node</strong>
+      <button class="sm" id="drawer-close">&times;</button>
+    </div>
+    <div id="drawer-body"></div>
   </div>
 
   <div class="pane active" id="pane-preflight">
     <div class="card">
-      <h3>Verdict &amp; Why</h3>
-      <div id="verdict-reasons" class="muted">Enter an Issue/PR # or File above (press Enter) — or pick a Preset / Hotspot / Contributor.</div>
+      <h3>Verdict &amp; Action Summary</h3>
+      <div id="verdict-reasons" class="muted">Enter an Issue/PR # or File above (press Enter), or pick a Quick View.</div>
     </div>
     <div class="card">
-      <h3>1. Collision &amp; Duplicate Radar</h3>
+      <h3>1. Conflict &amp; Duplicate Playbook</h3>
       <div id="collisions-box" class="muted">-</div>
     </div>
     <div class="card">
@@ -229,21 +361,21 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 
   <div class="pane" id="pane-people">
     <div class="card">
-      <h3>Find Contributor / My PRs</h3>
+      <h3>Contributor / My PRs</h3>
       <div style="display:flex;gap:6px;margin-bottom:8px;">
         <input id="author-input" list="dl-authors" type="text" placeholder="GitHub handle (e.g. rctruta)" style="flex:1">
         <datalist id="dl-authors"></datalist>
         <button class="primary" id="author-btn">Inspect</button>
       </div>
-      <div id="author-chips" style="margin-bottom:4px;"></div>
-      <div id="author-header" class="muted">Pick a handle above to view their PRs, live conflict radar on open PRs, reviewers, and adjacent issues.</div>
+      <div id="author-chips" style="margin-bottom:6px;"></div>
+      <div id="author-header" class="muted">Pick a handle to see authored PRs, actionable conflict playbooks, reviewers &amp; adjacent open issues.</div>
     </div>
     <div class="card">
-      <h3>Authored PRs &amp; Live Conflict Radar</h3>
+      <h3>Authored PRs &amp; Actionable Conflict Playbooks</h3>
       <div id="author-prs" class="muted">-</div>
     </div>
     <div class="card">
-      <h3>Next Adjacent Open Issues (In Your Touched Areas)</h3>
+      <h3>Adjacent Open Issues (Files You Already Know)</h3>
       <div id="author-adj" class="muted">-</div>
     </div>
     <div class="card">
@@ -254,15 +386,15 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 
   <div class="pane" id="pane-hotspots">
     <div class="card">
-      <h3>Merge-Conflict Hotspots (&ge; 2 Open PRs Touching Same File)</h3>
+      <h3>Merge-Conflict Magnets (&ge; 2 Open PRs)</h3>
       <div id="hs-conflicts" class="muted">Loading...</div>
     </div>
     <div class="card">
-      <h3>Dead-Code &amp; Orphan Script Candidates</h3>
+      <h3>Dead-Code &amp; Orphan Scripts</h3>
       <div id="hs-dead" class="muted">Loading...</div>
     </div>
     <div class="card">
-      <h3>Hidden Governance Maintainers (GitHub Says CONTRIBUTOR)</h3>
+      <h3>Hidden Governance Maintainers</h3>
       <div id="hs-hidden" class="muted">Loading...</div>
     </div>
     <div class="card">
@@ -274,7 +406,7 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
   <div class="pane" id="pane-triage">
     <div class="card">
       <h3>Safe-to-Pick Open Issues</h3>
-      <div class="muted" style="margin-bottom:8px;">Ranked by Relate graph signals (penalizes claimed PRs, epics &amp; dead code). Click any issue to run preflight.</div>
+      <div class="muted" style="margin-bottom:8px;">Click any issue to run live 4-engine preflight.</div>
       <div id="triage-box" class="muted">Loading triage...</div>
     </div>
   </div>
@@ -293,13 +425,6 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
       <pre id="cypher-out">[]</pre>
     </div>
   </div>
-
-  <div class="pane" id="pane-inspector">
-    <div class="card">
-      <h3>Selected Graph Node</h3>
-      <div id="inspector-box" class="muted">Click any node in the graph canvas to inspect its properties, clickable edges, and run preflight directly on it.</div>
-    </div>
-  </div>
 </aside>
 
 <script>
@@ -309,21 +434,28 @@ const COLORS = {
   Issue: "#3fb950",
   Person: "#f0883e",
   Workflow: "#d29922",
-  Repo: "#8b949e",
+  Repo: "#8b9cb6",
 };
 
+const CARD_W = 196, CARD_H = 48;
 let activeDb = "";
+let layoutMode = "layered"; // "layered" | "force"
+let forceAlpha = 0;
+
 const canvas = document.getElementById("graph-canvas");
 const ctx = canvas.getContext("2d");
 let width = 800, height = 600, dpr = window.devicePixelRatio || 1;
 let scale = 1, panX = 0, panY = 0;
-let nodes = [], edges = [], dragging = null, selected = null, panning = false, lastX = 0, lastY = 0;
+let nodes = [], edges = [];
+let dragging = null, selected = null, hovered = null, panning = false, lastX = 0, lastY = 0;
+let needsRedraw = true;
 
 function resize() {
   const rect = canvas.parentElement.getBoundingClientRect();
   width = rect.width; height = rect.height;
   canvas.width = width * dpr; canvas.height = height * dpr;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  needsRedraw = true;
 }
 resize();
 window.addEventListener("resize", resize);
@@ -340,25 +472,87 @@ function apiUrl(path, paramsObj) {
   return qs ? path + "?" + qs : path;
 }
 
+function defaultColumnFor(n) {
+  if (typeof n.column === "number") return n.column;
+  if (n.label === "Person") return 0;
+  if (n.label === "Issue") return 1;
+  if (n.label === "PullRequest" && !n.collision) return 1;
+  if (n.label === "File" && n.category !== "test") return 2;
+  if (n.label === "PullRequest" && n.collision) return 3;
+  if (n.label === "Workflow" || n.category === "test") return 3;
+  return 4;
+}
+
+function applyLayeredLayout() {
+  const cols = new Map();
+  nodes.forEach((n) => {
+    const c = defaultColumnFor(n);
+    if (!cols.has(c)) cols.set(c, []);
+    cols.get(c).push(n);
+  });
+  const colKeys = Array.from(cols.keys()).sort((a, b) => a - b);
+  const colGap = 275;
+  const rowGap = 72;
+  colKeys.forEach((ck, ci) => {
+    const list = cols.get(ck);
+    list.sort((a, b) => (b.focus ? 1 : 0) - (a.focus ? 1 : 0) || String(a.title).localeCompare(String(b.title)));
+    const totalH = (list.length - 1) * rowGap;
+    list.forEach((n, ri) => {
+      n.x = ci * colGap;
+      n.y = ri * rowGap - totalH / 2;
+      n.vx = 0; n.vy = 0;
+    });
+  });
+  forceAlpha = 0;
+  fitToView();
+}
+
+function startForceLayout() {
+  const r = Math.max(180, nodes.length * 14);
+  nodes.forEach((n, i) => {
+    const angle = (i / Math.max(1, nodes.length)) * Math.PI * 2;
+    n.x = Math.cos(angle) * r;
+    n.y = Math.sin(angle) * r;
+    n.vx = 0; n.vy = 0;
+  });
+  forceAlpha = 1.0;
+  needsRedraw = true;
+}
+
+function fitToView() {
+  if (!nodes.length) { scale = 1; panX = width / 2; panY = height / 2; needsRedraw = true; return; }
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  nodes.forEach((n) => {
+    minX = Math.min(minX, n.x - CARD_W / 2);
+    maxX = Math.max(maxX, n.x + CARD_W / 2);
+    minY = Math.min(minY, n.y - CARD_H / 2);
+    maxY = Math.max(maxY, n.y + CARD_H / 2);
+  });
+  const padX = 80, padTop = 95, padBottom = 70;
+  const boxW = Math.max(200, maxX - minX);
+  const boxH = Math.max(120, maxY - minY);
+  const sx = (width - padX * 2) / boxW;
+  const sy = (height - padTop - padBottom) / boxH;
+  scale = Math.max(0.35, Math.min(1.15, Math.min(sx, sy)));
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  panX = width / 2 - cx * scale;
+  panY = (padTop + (height - padTop - padBottom) / 2) - cy * scale;
+  needsRedraw = true;
+}
+
 function loadSubgraph(sub, bannerTitle, bannerSub) {
-  scale = 1; panX = 0; panY = 0; selected = null;
+  selected = null; hovered = null;
+  closeDrawer();
   if (bannerTitle) document.getElementById("stage-title").textContent = bannerTitle;
   if (bannerSub) document.getElementById("stage-sub").textContent = bannerSub;
   const rawNodes = (sub && sub.nodes) || [];
   const rawEdges = (sub && sub.edges) || [];
-  nodes = rawNodes.map((n, i) => {
-    const angle = (i / Math.max(1, rawNodes.length)) * Math.PI * 2;
-    const radius = Math.min(width, height) * 0.27;
-    return {
-      ...n,
-      x: width / 2 + Math.cos(angle) * radius,
-      y: height / 2 + Math.sin(angle) * radius,
-      vx: 0, vy: 0,
-      r: n.focus ? 15 : (n.collision ? 14 : 10.5),
-    };
-  });
+  nodes = rawNodes.map((n) => ({ ...n, x: 0, y: 0, vx: 0, vy: 0 }));
   const byId = new Map(nodes.map((n) => [n.id, n]));
   edges = rawEdges.map((e) => ({ ...e, src: byId.get(e.source), dst: byId.get(e.target) })).filter((e) => e.src && e.dst);
+  if (layoutMode === "layered") applyLayeredLayout();
+  else startForceLayout();
 }
 
 function setVerdict(verdict, elapsedMs) {
@@ -366,7 +560,7 @@ function setVerdict(verdict, elapsedMs) {
   pill.textContent = verdict || "OVERVIEW";
   pill.className = "pill";
   if (verdict && (verdict.startsWith("STOP") || verdict.startsWith("NOT FOUND"))) pill.classList.add("stop");
-  else if (verdict && verdict.startsWith("CAUTION")) pill.classList.add("caution");
+  else if (verdict && (verdict.startsWith("CAUTION") || verdict.startsWith("CONFLICT"))) pill.classList.add("caution");
   else if (verdict && verdict.startsWith("CLEAR")) pill.classList.add("clear");
   if (elapsedMs !== undefined) {
     document.getElementById("latency-pill").textContent = elapsedMs + " ms (Relate)";
@@ -390,6 +584,7 @@ function makeLink(label, url) {
   if (url && (url.startsWith("https://") || url.startsWith("http://"))) {
     const a = document.createElement("a");
     a.href = url; a.target = "_blank"; a.rel = "noopener"; a.textContent = label;
+    a.addEventListener("click", (ev) => ev.stopPropagation());
     return a;
   }
   const sp = document.createElement("span");
@@ -397,11 +592,29 @@ function makeLink(label, url) {
   return sp;
 }
 
+function makeCopyButton(label, textToCopy) {
+  const btn = document.createElement("button");
+  btn.className = "sm";
+  btn.textContent = label;
+  btn.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      const prev = btn.textContent;
+      btn.textContent = "Copied!";
+      setTimeout(() => { btn.textContent = prev; }, 1400);
+    } catch (_) {
+      window.prompt("Copy command/text:", textToCopy);
+    }
+  });
+  return btn;
+}
+
 function makeFileChip(fp) {
   const btn = document.createElement("span");
   btn.className = "chip-btn";
   btn.textContent = fp;
-  btn.title = "Click to run preflight on " + fp;
+  btn.title = "Run preflight on " + fp;
   btn.addEventListener("click", (ev) => {
     ev.stopPropagation();
     document.getElementById("issue-input").value = "";
@@ -410,6 +623,137 @@ function makeFileChip(fp) {
     runPreflightUI({ file: fp });
   });
   return btn;
+}
+
+function riskTagClass(risk) {
+  if (risk === "HIGH") return "danger";
+  if (risk === "MEDIUM") return "warn";
+  return "ok";
+}
+
+function renderActionableConflictCard(c, myPrNum) {
+  const box = document.createElement("div");
+  const risk = c.risk || "MEDIUM";
+  box.className = "conflict-box " + risk;
+
+  const top = document.createElement("div");
+  top.appendChild(makeTag(risk + " RISK", riskTagClass(risk)));
+  if (c.draft) top.appendChild(makeTag("DRAFT", "muted"));
+  top.appendChild(makeLink("PR #" + c.number + " — " + c.title, c.url));
+  box.appendChild(top);
+
+  const meta = document.createElement("div");
+  meta.className = "muted";
+  const upd = c.updated_at ? " · updated " + c.updated_at.slice(0, 10) : "";
+  meta.textContent = (c.author ? "by @" + c.author : "") + upd;
+  box.appendChild(meta);
+
+  if (c.recommendation) {
+    const rec = document.createElement("div");
+    rec.className = "rec-text";
+    rec.textContent = c.recommendation;
+    box.appendChild(rec);
+  }
+
+  if (c.overlap_details && c.overlap_details.length) {
+    const tbl = document.createElement("table");
+    tbl.className = "churn-table";
+    c.overlap_details.forEach((d) => {
+      const tr = document.createElement("tr");
+      const tdPath = document.createElement("td");
+      tdPath.appendChild(makeFileChip(d.path));
+      tr.appendChild(tdPath);
+
+      const tdCh = document.createElement("td");
+      tdCh.style.textAlign = "right";
+      if (d.your_adds !== undefined) {
+        const y = document.createElement("span");
+        y.className = "muted";
+        y.textContent = "yours +" + d.your_adds + "/-" + d.your_dels + "  vs  ";
+        tdCh.appendChild(y);
+        const oa = document.createElement("span"); oa.className = "churn-add"; oa.textContent = "+" + d.other_adds;
+        const od = document.createElement("span"); od.className = "churn-del"; od.textContent = " / -" + d.other_dels;
+        tdCh.appendChild(oa); tdCh.appendChild(od);
+      } else {
+        const oa = document.createElement("span"); oa.className = "churn-add"; oa.textContent = "+" + (d.additions || 0);
+        const od = document.createElement("span"); od.className = "churn-del"; od.textContent = " / -" + (d.deletions || 0);
+        tdCh.appendChild(oa); tdCh.appendChild(od);
+      }
+      tr.appendChild(tdCh);
+      tbl.appendChild(tr);
+    });
+    box.appendChild(tbl);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "action-row";
+  if (myPrNum) {
+    const fBtn = document.createElement("button");
+    fBtn.className = "sm primary";
+    fBtn.textContent = "Focus Conflict Graph";
+    fBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openConflictFocus(myPrNum);
+    });
+    actions.appendChild(fBtn);
+  }
+  if (c.files_url) {
+    const a = document.createElement("a");
+    a.href = c.files_url; a.target = "_blank"; a.rel = "noopener";
+    a.style.fontSize = "11.5px"; a.style.fontWeight = "600";
+    a.textContent = "View Diff on GitHub ↗";
+    a.addEventListener("click", (ev) => ev.stopPropagation());
+    actions.appendChild(a);
+  }
+  if (c.diff_command) {
+    actions.appendChild(makeCopyButton("Copy gh pr diff", c.diff_command));
+  }
+  if (c.pr_comment_template) {
+    actions.appendChild(makeCopyButton("Copy PR Comment", c.pr_comment_template));
+  }
+  box.appendChild(actions);
+  return box;
+}
+
+async function openConflictFocus(prNumber) {
+  try {
+    const resp = await fetch(apiUrl("/api/conflict-focus", { pr: prNumber }));
+    const data = await resp.json();
+    if (!data.found) return;
+    setVerdict("CONFLICT FOCUS: PR #" + prNumber, data.elapsed_ms);
+    loadSubgraph(
+      data.subgraph,
+      "Conflict Map for PR #" + prNumber + " (" + data.conflicts.length + " open overlap(s))",
+      "Left-to-right: Author → Your PR → Shared Files (+adds/-dels) → Overlapping Open PRs → Authors"
+    );
+    switchTab("preflight");
+    const rBox = document.getElementById("verdict-reasons");
+    rBox.textContent = "";
+    const head = document.createElement("div");
+    head.className = "item";
+    head.appendChild(makeTag("YOUR PR", "purple"));
+    head.appendChild(makeLink("PR #" + data.pr.number + " — " + data.pr.title, data.pr.url));
+    if (data.pr.files_url) {
+      const sp = document.createElement("div");
+      sp.className = "action-row";
+      const lnk = makeLink("Open Your PR Diff on GitHub ↗", data.pr.files_url);
+      lnk.style.fontSize = "12px";
+      sp.appendChild(lnk);
+      sp.appendChild(makeCopyButton("Copy Rebase Command", "git fetch upstream && git rebase upstream/main"));
+      head.appendChild(sp);
+    }
+    rBox.appendChild(head);
+
+    const cBox = document.getElementById("collisions-box");
+    cBox.textContent = "";
+    if (!data.conflicts.length) {
+      cBox.textContent = "No open PRs currently overlap with PR #" + prNumber + ".";
+    } else {
+      data.conflicts.forEach((c) => cBox.appendChild(renderActionableConflictCard(c, null)));
+    }
+  } catch (err) {
+    document.getElementById("verdict-reasons").textContent = "Conflict focus failed: " + err;
+  }
 }
 
 function renderPreflightReport(rep) {
@@ -426,7 +770,7 @@ function renderPreflightReport(rep) {
   loadSubgraph(
     rep.subgraph,
     title,
-    (rep.subgraph.nodes || []).length + " connected nodes · " + (rep.subgraph.edges || []).length + " edges in " + rep.elapsed_ms + " ms"
+    (rep.subgraph.nodes || []).length + " nodes · " + (rep.subgraph.edges || []).length + " edges · " + rep.elapsed_ms + " ms"
   );
   switchTab("preflight");
 
@@ -439,13 +783,22 @@ function renderPreflightReport(rep) {
     head.appendChild(makeTag(kindTag, "purple"));
     head.appendChild(makeTag(rep.target_issue.state.toUpperCase(), rep.target_issue.state === "open" ? "ok" : ""));
     head.appendChild(makeLink("#" + rep.target_issue.number + " — " + rep.target_issue.title, rep.target_issue.url));
-    if (rep.target_issue.author) {
-      const by = document.createElement("div");
-      by.className = "muted";
-      by.textContent = "Author: @" + rep.target_issue.author + " (click to open contributor view)";
-      by.style.cursor = "pointer";
-      by.addEventListener("click", () => inspectContributor(rep.target_issue.author));
-      head.appendChild(by);
+    if (rep.target_issue.kind === "pr") {
+      const act = document.createElement("div");
+      act.className = "action-row";
+      const btn = document.createElement("button");
+      btn.className = "sm primary";
+      btn.textContent = "Focus Conflict Graph for PR #" + rep.target_issue.number;
+      btn.addEventListener("click", () => openConflictFocus(rep.target_issue.number));
+      act.appendChild(btn);
+      if (rep.target_issue.author) {
+        const aBtn = document.createElement("button");
+        aBtn.className = "sm";
+        aBtn.textContent = "View @" + rep.target_issue.author + "'s PRs";
+        aBtn.addEventListener("click", () => inspectContributor(rep.target_issue.author));
+        act.appendChild(aBtn);
+      }
+      head.appendChild(act);
     }
     rBox.appendChild(head);
   }
@@ -461,21 +814,22 @@ function renderPreflightReport(rep) {
   if (!rep.collisions || rep.collisions.length === 0) {
     cBox.textContent = "No overlapping PRs or issues detected.";
   } else {
-    rep.collisions.slice(0, 10).forEach((c) => {
-      const d = document.createElement("div");
-      d.className = "item clickable";
-      d.appendChild(makeTag(c.state.toUpperCase(), c.kind === "open_pr_file_overlap" ? "danger" : ""));
-      d.appendChild(makeLink("#" + c.number + " " + c.title, c.url));
-      const ev = document.createElement("div");
-      ev.className = "muted";
-      ev.textContent = (c.author ? "@" + c.author + " · " : "") + (c.evidence || []).join(" · ");
-      d.appendChild(ev);
-      d.addEventListener("click", () => {
-        document.getElementById("issue-input").value = "#" + c.number;
-        document.getElementById("file-input").value = "";
-        runPreflightUI({ issue: c.number });
-      });
-      cBox.appendChild(d);
+    const myPr = (rep.target_issue && rep.target_issue.kind === "pr") ? rep.target_issue.number : null;
+    rep.collisions.slice(0, 8).forEach((c) => {
+      if (c.kind === "open_pr_file_overlap" || c.kind === "recent_pr_file_overlap") {
+        cBox.appendChild(renderActionableConflictCard(c, myPr));
+      } else {
+        const d = document.createElement("div");
+        d.className = "item clickable";
+        d.appendChild(makeTag(c.state.toUpperCase(), "muted"));
+        d.appendChild(makeLink("#" + c.number + " " + c.title, c.url));
+        const ev = document.createElement("div");
+        ev.className = "muted";
+        ev.textContent = (c.evidence || []).join(" · ");
+        d.appendChild(ev);
+        d.addEventListener("click", () => runPreflightUI({ issue: c.number }));
+        cBox.appendChild(d);
+      }
     });
   }
 
@@ -498,12 +852,6 @@ function renderPreflightReport(rep) {
       const states = (r.review_states || []).length ? " [" + r.review_states.join(", ") + "]" : "";
       sub.textContent = "PRs reviewed: " + r.prs_reviewed + states + " · GitHub assoc: " + (r.github_association || "none");
       d.appendChild(sub);
-      if (r.governance_source) {
-        const src = document.createElement("div");
-        src.className = "muted";
-        src.textContent = "Source: " + r.governance_source;
-        d.appendChild(src);
-      }
       d.addEventListener("click", () => inspectContributor(r.login));
       revBox.appendChild(d);
     });
@@ -521,7 +869,7 @@ function renderPreflightReport(rep) {
       d.appendChild(makeFileChip(b.path));
       if (b.dead_code_reason) {
         const warn = document.createElement("div");
-        warn.style.color = "#f85149"; warn.style.fontSize = "12px";
+        warn.style.color = "#ff7b72"; warn.style.fontSize = "12px"; warn.style.marginTop = "4px";
         warn.textContent = b.dead_code_reason;
         d.appendChild(warn);
       }
@@ -529,7 +877,7 @@ function renderPreflightReport(rep) {
       ul.className = "sublist";
       if ((b.workflows_calling || []).length) {
         const li = document.createElement("li");
-        li.textContent = "Workflows: " + b.workflows_calling.map((w) => w.name + (w.triggers && w.triggers.length ? " (" + w.triggers.join(",") + ")" : "")).join(", ");
+        li.textContent = "Workflows: " + b.workflows_calling.map((w) => w.name).join(", ");
         ul.appendChild(li);
       }
       if ((b.inbound_references || []).length) {
@@ -561,9 +909,7 @@ function renderPreflightReport(rep) {
       const d = document.createElement("div");
       d.className = "item";
       d.appendChild(makeTag(lp.hops + " hop(s)"));
-      const txt = document.createElement("span");
-      txt.textContent = lp.source + " -> " + lp.target;
-      d.appendChild(txt);
+      d.appendChild(document.createTextNode(lp.source + " → " + lp.target));
       lBox.appendChild(d);
     });
   }
@@ -577,8 +923,7 @@ async function runPreflightUI(opts) {
       query: opts.query || "",
     }));
     if (!resp.ok) throw new Error("HTTP " + resp.status);
-    const data = await resp.json();
-    renderPreflightReport(data);
+    renderPreflightReport(await resp.json());
   } catch (err) {
     setVerdict("ERROR", 0);
     document.getElementById("verdict-reasons").textContent = "Preflight request failed: " + err;
@@ -596,7 +941,7 @@ async function inspectContributor(login) {
     const hdr = document.getElementById("author-header");
     hdr.textContent = "";
     if (!data.found) {
-      hdr.textContent = "Contributor @" + clean + " was not found in this .rl snapshot. Pick a handle from the chips above.";
+      hdr.textContent = "Contributor @" + clean + " was not found in this .rl snapshot.";
       document.getElementById("author-prs").textContent = "-";
       document.getElementById("author-adj").textContent = "-";
       document.getElementById("author-other").textContent = "-";
@@ -616,7 +961,7 @@ async function inspectContributor(login) {
     loadSubgraph(
       data.subgraph,
       "Contributor Graph: @" + data.login,
-      data.authored_prs.length + " authored PR(s) · click any PR or file to drill down"
+      "Click 'Focus Conflict Graph' on any colliding PR for a clean diff & rebase playbook"
     );
 
     const prBox = document.getElementById("author-prs");
@@ -626,44 +971,46 @@ async function inspectContributor(login) {
     } else {
       data.authored_prs.forEach((p) => {
         const d = document.createElement("div");
-        d.className = "item clickable";
-        const stCls = p.state === "open" ? "ok" : (p.state === "merged" ? "purple" : "");
+        d.className = "item";
+        const stCls = p.state === "open" ? "ok" : (p.state === "merged" ? "purple" : "muted");
         d.appendChild(makeTag(p.state.toUpperCase(), stCls));
         if (p.conflicting_open_prs && p.conflicting_open_prs.length) {
-          d.appendChild(makeTag(p.conflicting_open_prs.length + " CONFLICT(S)", "danger"));
+          d.appendChild(makeTag(p.conflicting_open_prs.length + " OVERLAP(S)", "warn"));
+        } else if (p.state === "open") {
+          d.appendChild(makeTag("CLEAN — 0 CONFLICTS", "ok"));
         }
         d.appendChild(makeLink("PR #" + p.number + " — " + p.title, p.url));
 
-        if (p.conflicting_open_prs && p.conflicting_open_prs.length) {
-          p.conflicting_open_prs.forEach((c) => {
-            const warn = document.createElement("div");
-            warn.style.color = "#f85149"; warn.style.fontSize = "11.5px";
-            warn.textContent = "⚠ Collides with open PR #" + c.number + " on " + c.overlap.slice(0, 3).join(", ");
-            d.appendChild(warn);
-          });
-        }
         if (p.reviewers && p.reviewers.length) {
           const rv = document.createElement("div");
-          rv.className = "muted";
+          rv.className = "muted"; rv.style.marginTop = "3px";
           rv.textContent = "Reviewed by: " + p.reviewers.map((r) => "@" + r.login + (r.governance_role ? " [" + r.governance_role + "]" : "") + " (" + r.state + ")").join(", ");
           d.appendChild(rv);
         }
-        if (p.files && p.files.length) {
-          const fwrap = document.createElement("div");
-          fwrap.style.marginTop = "4px";
-          p.files.slice(0, 5).forEach((fp) => fwrap.appendChild(makeFileChip(fp)));
-          if (p.files.length > 5) {
-            const more = document.createElement("span");
-            more.className = "muted"; more.textContent = "+" + (p.files.length - 5) + " more";
-            fwrap.appendChild(more);
-          }
-          d.appendChild(fwrap);
-        }
-        d.addEventListener("click", () => {
+
+        const prAct = document.createElement("div");
+        prAct.className = "action-row";
+        const preBtn = document.createElement("button");
+        preBtn.className = "sm";
+        preBtn.textContent = "Full Preflight";
+        preBtn.addEventListener("click", () => {
           document.getElementById("issue-input").value = "#" + p.number;
           document.getElementById("file-input").value = "";
           runPreflightUI({ issue: p.number });
         });
+        prAct.appendChild(preBtn);
+        if (p.conflicting_open_prs && p.conflicting_open_prs.length) {
+          const cfBtn = document.createElement("button");
+          cfBtn.className = "sm primary";
+          cfBtn.textContent = "Focus Conflict Graph";
+          cfBtn.addEventListener("click", () => openConflictFocus(p.number));
+          prAct.appendChild(cfBtn);
+        }
+        d.appendChild(prAct);
+
+        if (p.conflicting_open_prs && p.conflicting_open_prs.length) {
+          p.conflicting_open_prs.forEach((c) => d.appendChild(renderActionableConflictCard(c, p.number)));
+        }
         prBox.appendChild(d);
       });
     }
@@ -721,91 +1068,66 @@ async function loadHotspots() {
 
     const hc = document.getElementById("hs-conflicts");
     hc.textContent = "";
-    if (!data.conflict_files.length) {
-      hc.textContent = "No multi-PR file collisions currently open.";
-    } else {
-      data.conflict_files.forEach((f) => {
-        const d = document.createElement("div");
-        d.className = "item clickable";
-        d.appendChild(makeTag(f.open_pr_count + " OPEN PRs", "danger"));
-        const st = document.createElement("strong"); st.textContent = f.path;
-        d.appendChild(st);
-        const sub = document.createElement("div"); sub.className = "muted";
-        sub.textContent = f.prs.map((p) => "#" + p.number + " " + p.title.slice(0, 32)).join(" · ");
-        d.appendChild(sub);
-        d.addEventListener("click", () => {
-          document.getElementById("file-input").value = f.path;
-          document.getElementById("issue-input").value = "";
-          runPreflightUI({ file: f.path });
-        });
-        hc.appendChild(d);
-      });
-    }
+    if (!data.conflict_files.length) hc.textContent = "No multi-PR file collisions currently open.";
+    else data.conflict_files.forEach((f) => {
+      const d = document.createElement("div");
+      d.className = "item clickable";
+      d.appendChild(makeTag(f.open_pr_count + " OPEN PRs", "danger"));
+      const st = document.createElement("strong"); st.textContent = f.path;
+      d.appendChild(st);
+      const sub = document.createElement("div"); sub.className = "muted";
+      sub.textContent = f.prs.map((p) => "#" + p.number + " " + p.title.slice(0, 32)).join(" · ");
+      d.appendChild(sub);
+      d.addEventListener("click", () => { document.getElementById("file-input").value = f.path; runPreflightUI({ file: f.path }); });
+      hc.appendChild(d);
+    });
 
     const hd = document.getElementById("hs-dead");
     hd.textContent = "";
-    if (!data.dead_code_files.length) {
-      hd.textContent = "No dead-code script candidates flagged.";
-    } else {
-      data.dead_code_files.forEach((f) => {
-        const d = document.createElement("div");
-        d.className = "item clickable";
-        d.appendChild(makeTag(f.missing_workflow_ref ? "MISSING WORKFLOW" : "0 REFS", "warn"));
-        const st = document.createElement("strong"); st.textContent = f.path;
-        d.appendChild(st);
-        if (f.missing_workflow_ref) {
-          const sub = document.createElement("div"); sub.className = "muted";
-          sub.textContent = 'Looks up deleted workflow "' + f.missing_workflow_ref + '"';
-          d.appendChild(sub);
-        }
-        d.addEventListener("click", () => {
-          document.getElementById("file-input").value = f.path;
-          document.getElementById("issue-input").value = "";
-          runPreflightUI({ file: f.path });
-        });
-        hd.appendChild(d);
-      });
-    }
+    if (!data.dead_code_files.length) hd.textContent = "No dead-code script candidates flagged.";
+    else data.dead_code_files.forEach((f) => {
+      const d = document.createElement("div");
+      d.className = "item clickable";
+      d.appendChild(makeTag(f.missing_workflow_ref ? "MISSING WORKFLOW" : "0 REFS", "warn"));
+      const st = document.createElement("strong"); st.textContent = f.path;
+      d.appendChild(st);
+      if (f.missing_workflow_ref) {
+        const sub = document.createElement("div"); sub.className = "muted";
+        sub.textContent = 'Looks up deleted workflow "' + f.missing_workflow_ref + '"';
+        d.appendChild(sub);
+      }
+      d.addEventListener("click", () => { document.getElementById("file-input").value = f.path; runPreflightUI({ file: f.path }); });
+      hd.appendChild(d);
+    });
 
     const hh = document.getElementById("hs-hidden");
     hh.textContent = "";
-    if (!data.hidden_maintainers.length) {
-      hh.textContent = "No hidden governance roles in this snapshot.";
-    } else {
-      data.hidden_maintainers.forEach((m) => {
-        const d = document.createElement("div");
-        d.className = "item clickable";
-        const st = document.createElement("strong"); st.textContent = "@" + m.login + " ";
-        d.appendChild(st);
-        d.appendChild(makeTag(m.role, "ok"));
-        d.appendChild(makeTag("GH: " + (m.github_association || "hidden"), "warn"));
-        const sub = document.createElement("div"); sub.className = "muted";
-        sub.textContent = (m.name ? m.name + " · " : "") + m.prs_reviewed + " PR(s) reviewed in snapshot";
-        d.appendChild(sub);
-        d.addEventListener("click", () => inspectContributor(m.login));
-        hh.appendChild(d);
-      });
-    }
+    if (!data.hidden_maintainers.length) hh.textContent = "No hidden governance roles in this snapshot.";
+    else data.hidden_maintainers.forEach((m) => {
+      const d = document.createElement("div");
+      d.className = "item clickable";
+      const st = document.createElement("strong"); st.textContent = "@" + m.login + " ";
+      d.appendChild(st);
+      d.appendChild(makeTag(m.role, "ok"));
+      d.appendChild(makeTag("GH: " + (m.github_association || "hidden"), "warn"));
+      const sub = document.createElement("div"); sub.className = "muted";
+      sub.textContent = (m.name ? m.name + " · " : "") + m.prs_reviewed + " PR(s) reviewed";
+      d.appendChild(sub);
+      d.addEventListener("click", () => inspectContributor(m.login));
+      hh.appendChild(d);
+    });
 
     const hp = document.getElementById("hs-coupled");
     hp.textContent = "";
-    if (!data.coupled_pairs.length) {
-      hp.textContent = "No git co-change pairs ingested.";
-    } else {
-      data.coupled_pairs.forEach((cp) => {
-        const d = document.createElement("div");
-        d.className = "item clickable";
-        d.appendChild(makeTag(cp.count + "x co-changed"));
-        const sp = document.createElement("span");
-        sp.textContent = cp.file_a + "  ↔  " + cp.file_b;
-        d.appendChild(sp);
-        d.addEventListener("click", () => {
-          document.getElementById("file-input").value = cp.file_a;
-          runPreflightUI({ file: cp.file_a });
-        });
-        hp.appendChild(d);
-      });
-    }
+    if (!data.coupled_pairs.length) hp.textContent = "No git co-change pairs ingested.";
+    else data.coupled_pairs.forEach((cp) => {
+      const d = document.createElement("div");
+      d.className = "item clickable";
+      d.appendChild(makeTag(cp.count + "x"));
+      d.appendChild(document.createTextNode(cp.file_a + "  ↔  " + cp.file_b));
+      d.addEventListener("click", () => { document.getElementById("file-input").value = cp.file_a; runPreflightUI({ file: cp.file_a }); });
+      hp.appendChild(d);
+    });
   } catch (err) {
     document.getElementById("hs-conflicts").textContent = "Hotspots failed: " + err;
   }
@@ -846,19 +1168,17 @@ async function loadCatalog() {
     (cat.contributors || []).forEach((c, idx) => {
       const opt = document.createElement("option");
       opt.value = c.login;
-      opt.label = c.authored_prs + " PRs authored, " + c.reviewed_prs + " reviewed" + (c.role ? " [" + c.role + "]" : "");
+      opt.label = c.authored_prs + " PRs, " + c.reviewed_prs + " reviews" + (c.role ? " [" + c.role + "]" : "");
       dlAuthors.appendChild(opt);
-      if (idx < 12) {
+      if (idx < 10) {
         const ch = document.createElement("span");
         ch.className = "chip-btn";
-        ch.textContent = "@" + c.login + " (" + c.authored_prs + " PRs)";
+        ch.textContent = "@" + c.login + " (" + c.authored_prs + ")";
         ch.addEventListener("click", () => inspectContributor(c.login));
         chips.appendChild(ch);
       }
     });
-  } catch (err) {
-    // non-fatal
-  }
+  } catch (_) {}
 }
 
 async function loadOverview() {
@@ -885,7 +1205,7 @@ async function loadOverview() {
     loadSubgraph(
       data.subgraph,
       (data.repo || "Repository") + " — Overview",
-      "Use Issue/PR #, File, My PRs, or Hotspots to explore connected Relate context"
+      "Layered view (zero overlap). Hover any card to spotlight connections; click to inspect."
     );
 
     const presetsEl = document.getElementById("presets");
@@ -895,9 +1215,9 @@ async function loadOverview() {
       btn.className = "preset-btn";
       btn.textContent = p.label;
       btn.addEventListener("click", () => {
-        if (p.author) {
-          inspectContributor(p.author);
-        } else {
+        if (p.author) inspectContributor(p.author);
+        else if (p.conflict_pr) openConflictFocus(p.conflict_pr);
+        else {
           document.getElementById("file-input").value = p.file || "";
           document.getElementById("issue-input").value = p.issue ? "#" + p.issue : "";
           document.getElementById("query-input").value = p.query || "";
@@ -915,11 +1235,10 @@ async function loadOverview() {
 async function loadTriage() {
   try {
     const resp = await fetch(apiUrl("/api/triage"));
-    if (!resp.ok) throw new Error("HTTP " + resp.status);
     const data = await resp.json();
     const box = document.getElementById("triage-box");
     box.textContent = "";
-    if (!data.candidates || data.candidates.length === 0) {
+    if (!data.candidates || !data.candidates.length) {
       box.textContent = "No open issues in this .rl snapshot.";
       return;
     }
@@ -936,7 +1255,6 @@ async function loadTriage() {
       d.addEventListener("click", () => {
         document.getElementById("file-input").value = "";
         document.getElementById("issue-input").value = "#" + c.number;
-        document.getElementById("query-input").value = "";
         runPreflightUI({ issue: c.number });
       });
       box.appendChild(d);
@@ -944,6 +1262,80 @@ async function loadTriage() {
   } catch (err) {
     document.getElementById("triage-box").textContent = "Triage failed: " + err;
   }
+}
+
+function closeDrawer() {
+  document.getElementById("node-drawer").classList.remove("open");
+}
+document.getElementById("drawer-close").addEventListener("click", () => { selected = null; closeDrawer(); needsRedraw = true; });
+
+function showDrawer(n) {
+  const drawer = document.getElementById("node-drawer");
+  document.getElementById("drawer-title").textContent = n.label + " — " + n.title;
+  const body = document.getElementById("drawer-body");
+  body.textContent = "";
+
+  const actions = document.createElement("div");
+  actions.className = "action-row";
+  actions.style.marginTop = "0";
+  actions.style.marginBottom = "8px";
+  if (n.label === "File") {
+    const b = document.createElement("button");
+    b.className = "sm primary"; b.textContent = "Run Preflight on File";
+    b.addEventListener("click", () => { document.getElementById("file-input").value = n.title; runPreflightUI({ file: n.title }); });
+    actions.appendChild(b);
+  } else if (n.label === "Person") {
+    const login = n.title.replace(/^@/, "");
+    const b = document.createElement("button");
+    b.className = "sm primary"; b.textContent = "Open @" + login + "'s PRs";
+    b.addEventListener("click", () => inspectContributor(login));
+    actions.appendChild(b);
+  } else if (n.label === "PullRequest" || n.label === "Issue") {
+    const m = n.title.match(/#(\d+)/);
+    if (m) {
+      const b = document.createElement("button");
+      b.className = "sm primary"; b.textContent = "Preflight #" + m[1];
+      b.addEventListener("click", () => runPreflightUI({ issue: m[1] }));
+      actions.appendChild(b);
+      if (n.label === "PullRequest") {
+        const cf = document.createElement("button");
+        cf.className = "sm"; cf.textContent = "Focus Conflicts";
+        cf.addEventListener("click", () => openConflictFocus(Number(m[1])));
+        actions.appendChild(cf);
+      }
+    }
+  }
+  if (n.url) {
+    const a = makeLink("Open on GitHub ↗", n.url);
+    a.style.fontSize = "11.5px";
+    actions.appendChild(a);
+  }
+  body.appendChild(actions);
+
+  const rels = edges.filter((e) => e.src === n || e.dst === n);
+  const meta = document.createElement("div");
+  meta.className = "muted";
+  const extras = [];
+  if (n.state) extras.push("state: " + n.state);
+  if (n.risk) extras.push("risk: " + n.risk);
+  if (n.governance_role) extras.push("role: " + n.governance_role);
+  extras.push(rels.length + " connected edge(s)");
+  meta.textContent = extras.join(" · ");
+  body.appendChild(meta);
+
+  rels.slice(0, 10).forEach((e) => {
+    const other = e.src === n ? e.dst : e.src;
+    const arrow = e.src === n ? " —[" + e.type + "]→ " : " ←[" + e.type + "]— ";
+    const row = document.createElement("div");
+    row.className = "item clickable";
+    row.style.padding = "4px 4px";
+    row.appendChild(makeTag(other.label, "muted"));
+    row.appendChild(document.createTextNode(arrow + other.title));
+    row.addEventListener("click", () => { selected = other; showDrawer(other); needsRedraw = true; });
+    body.appendChild(row);
+  });
+
+  drawer.classList.add("open");
 }
 
 function triggerPreflightFromInputs() {
@@ -960,21 +1352,16 @@ document.getElementById("run-btn").addEventListener("click", triggerPreflightFro
     if (ev.key === "Enter") { ev.preventDefault(); triggerPreflightFromInputs(); }
   });
 });
-
 document.getElementById("clear-btn").addEventListener("click", () => {
   document.getElementById("file-input").value = "";
   document.getElementById("issue-input").value = "";
   document.getElementById("query-input").value = "";
   loadOverview();
 });
-
-document.getElementById("author-btn").addEventListener("click", () => {
-  inspectContributor(document.getElementById("author-input").value);
-});
+document.getElementById("author-btn").addEventListener("click", () => inspectContributor(document.getElementById("author-input").value));
 document.getElementById("author-input").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") { ev.preventDefault(); inspectContributor(ev.target.value); }
 });
-
 document.getElementById("repo-select").addEventListener("change", (ev) => {
   activeDb = ev.target.value;
   document.getElementById("file-input").value = "";
@@ -982,6 +1369,22 @@ document.getElementById("repo-select").addEventListener("change", (ev) => {
   document.getElementById("query-input").value = "";
   loadAllForActiveDb();
 });
+
+document.getElementById("mode-layered").addEventListener("click", () => {
+  layoutMode = "layered";
+  document.getElementById("mode-layered").classList.add("active-mode");
+  document.getElementById("mode-force").classList.remove("active-mode");
+  applyLayeredLayout();
+});
+document.getElementById("mode-force").addEventListener("click", () => {
+  layoutMode = "force";
+  document.getElementById("mode-force").classList.add("active-mode");
+  document.getElementById("mode-layered").classList.remove("active-mode");
+  startForceLayout();
+});
+document.getElementById("btn-fit").addEventListener("click", fitToView);
+document.getElementById("btn-zoom-in").addEventListener("click", () => { scale = Math.min(2.5, scale * 1.18); needsRedraw = true; });
+document.getElementById("btn-zoom-out").addEventListener("click", () => { scale = Math.max(0.25, scale / 1.18); needsRedraw = true; });
 
 document.getElementById("cypher-btn").addEventListener("click", async () => {
   const cypher = document.getElementById("cypher-input").value;
@@ -1000,84 +1403,13 @@ document.getElementById("cypher-btn").addEventListener("click", async () => {
   }
 });
 
-function showInspector(n) {
-  switchTab("inspector");
-  const el = document.getElementById("inspector-box");
-  el.textContent = "";
-
-  const btnBar = document.createElement("div");
-  btnBar.style.marginBottom = "8px";
-  if (n.label === "File") {
-    const b = document.createElement("button");
-    b.className = "primary"; b.textContent = "Run Preflight on This File";
-    b.addEventListener("click", () => {
-      document.getElementById("file-input").value = n.title;
-      document.getElementById("issue-input").value = "";
-      runPreflightUI({ file: n.title });
-    });
-    btnBar.appendChild(b);
-  } else if (n.label === "Person") {
-    const login = n.title.replace(/^@/, "");
-    const b = document.createElement("button");
-    b.className = "primary"; b.textContent = "Open Contributor Graph (@" + login + ")";
-    b.addEventListener("click", () => inspectContributor(login));
-    btnBar.appendChild(b);
-  } else if (n.label === "PullRequest" || n.label === "Issue") {
-    const m = n.title.match(/#(\d+)/);
-    if (m) {
-      const b = document.createElement("button");
-      b.className = "primary"; b.textContent = "Run Preflight on #" + m[1];
-      b.addEventListener("click", () => {
-        document.getElementById("issue-input").value = "#" + m[1];
-        document.getElementById("file-input").value = "";
-        runPreflightUI({ issue: m[1] });
-      });
-      btnBar.appendChild(b);
-    }
-  }
-  if (btnBar.childNodes.length) el.appendChild(btnBar);
-
-  const addRow = (k, v, isLink) => {
-    const p = document.createElement("div");
-    p.className = "item";
-    const strong = document.createElement("strong");
-    strong.textContent = k + ": ";
-    p.appendChild(strong);
-    p.appendChild(isLink ? makeLink(String(v), String(v)) : document.createTextNode(String(v)));
-    el.appendChild(p);
-  };
-  addRow("Label", n.label);
-  addRow("Title", n.title);
-  Object.entries(n).forEach(([k, v]) => {
-    if (["id", "label", "title", "x", "y", "vx", "vy", "r"].includes(k)) return;
-    if (v !== "" && v !== false && v !== null && v !== undefined) addRow(k, v, k === "url");
-  });
-
-  const rels = edges.filter((e) => e.src === n || e.dst === n);
-  const relHdr = document.createElement("div");
-  relHdr.className = "item";
-  const st = document.createElement("strong");
-  st.textContent = "Connected Neighbors (" + rels.length + "):";
-  relHdr.appendChild(st);
-  el.appendChild(relHdr);
-
-  rels.slice(0, 20).forEach((e) => {
-    const other = e.src === n ? e.dst : e.src;
-    const dir = e.src === n ? " --[" + e.type + "]--> " : " <--[" + e.type + "]-- ";
-    const row = document.createElement("div");
-    row.className = "item clickable";
-    row.appendChild(makeTag(other.label));
-    row.appendChild(document.createTextNode(dir + other.title));
-    row.addEventListener("click", () => { selected = other; showInspector(other); });
-    el.appendChild(row);
-  });
-}
-
 function toWorld(cx, cy) { return { x: (cx - panX) / scale, y: (cy - panY) / scale }; }
 function pickNode(wx, wy) {
   for (let i = nodes.length - 1; i >= 0; i--) {
-    const n = nodes[i], dx = wx - n.x, dy = wy - n.y;
-    if (dx * dx + dy * dy <= (n.r + 5) * (n.r + 5)) return n;
+    const n = nodes[i];
+    if (wx >= n.x - CARD_W / 2 && wx <= n.x + CARD_W / 2 && wy >= n.y - CARD_H / 2 && wy <= n.y + CARD_H / 2) {
+      return n;
+    }
   }
   return null;
 }
@@ -1087,67 +1419,197 @@ canvas.addEventListener("mousedown", (ev) => {
   const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
   const hit = pickNode(w.x, w.y);
   lastX = ev.clientX; lastY = ev.clientY;
-  if (hit) { dragging = hit; selected = hit; showInspector(hit); }
+  if (hit) { dragging = hit; selected = hit; showDrawer(hit); needsRedraw = true; }
   else { panning = true; }
+});
+canvas.addEventListener("mousemove", (ev) => {
+  if (dragging || panning) return;
+  const rect = canvas.getBoundingClientRect();
+  const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+  const hit = pickNode(w.x, w.y);
+  if (hit !== hovered) {
+    hovered = hit;
+    canvas.style.cursor = hit ? "pointer" : "grab";
+    needsRedraw = true;
+  }
 });
 window.addEventListener("mousemove", (ev) => {
   if (dragging) {
     const rect = canvas.getBoundingClientRect();
     const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
     dragging.x = w.x; dragging.y = w.y; dragging.vx = 0; dragging.vy = 0;
+    needsRedraw = true;
   } else if (panning) {
     panX += ev.clientX - lastX; panY += ev.clientY - lastY;
     lastX = ev.clientX; lastY = ev.clientY;
+    needsRedraw = true;
   }
 });
 window.addEventListener("mouseup", () => { dragging = null; panning = false; });
 canvas.addEventListener("wheel", (ev) => {
   ev.preventDefault();
-  scale = Math.max(0.3, Math.min(3.5, scale * (ev.deltaY < 0 ? 1.1 : 0.9)));
+  const rect = canvas.getBoundingClientRect();
+  const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+  const factor = ev.deltaY < 0 ? 1.1 : 0.9;
+  const nextScale = Math.max(0.25, Math.min(2.5, scale * factor));
+  panX = mx - (mx - panX) * (nextScale / scale);
+  panY = my - (my - panY) * (nextScale / scale);
+  scale = nextScale;
+  needsRedraw = true;
 }, { passive: false });
 
-function tick() {
+function roundRectPath(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function stepForce() {
+  if (layoutMode !== "force" || forceAlpha < 0.015) return;
   for (let i = 0; i < nodes.length; i++) {
     for (let j = i + 1; j < nodes.length; j++) {
       const a = nodes[i], b = nodes[j];
-      const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy) || 1;
-      const rep = 4200 / (dist * dist);
-      const fx = (dx / dist) * rep, fy = (dy / dist) * rep;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const minD = 220;
+      const rep = (dist < minD ? 36000 : 12000) / (dist * dist);
+      const fx = (dx / dist) * rep * forceAlpha, fy = (dy / dist) * rep * forceAlpha;
       a.vx -= fx; a.vy -= fy; b.vx += fx; b.vy += fy;
     }
   }
   for (const e of edges) {
-    const dx = e.dst.x - e.src.x, dy = e.dst.y - e.src.y, dist = Math.hypot(dx, dy) || 1;
-    const force = (dist - 125) * 0.02;
+    const dx = e.dst.x - e.src.x, dy = e.dst.y - e.src.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const force = (dist - 240) * 0.025 * forceAlpha;
     const fx = (dx / dist) * force, fy = (dy / dist) * force;
     e.src.vx += fx; e.src.vy += fy; e.dst.vx -= fx; e.dst.vy -= fy;
   }
   for (const n of nodes) {
     if (n === dragging) continue;
-    n.vx += (width / 2 - n.x) * 0.004; n.vy += (height / 2 - n.y) * 0.004;
-    n.vx *= 0.85; n.vy *= 0.85; n.x += n.vx; n.y += n.vy;
+    n.vx += (0 - n.x) * 0.006 * forceAlpha;
+    n.vy += (0 - n.y) * 0.006 * forceAlpha;
+    n.vx *= 0.78; n.vy *= 0.78;
+    n.x += n.vx; n.y += n.vy;
   }
+  forceAlpha *= 0.965;
+  needsRedraw = true;
+  if (forceAlpha < 0.015) fitToView();
+}
+
+function draw() {
+  if (layoutMode === "force" && forceAlpha >= 0.015) stepForce();
+  if (!needsRedraw) { requestAnimationFrame(draw); return; }
+  needsRedraw = false;
+
+  const spotlight = hovered || selected;
+  const litIds = new Set();
+  if (spotlight) {
+    litIds.add(spotlight.id);
+    edges.forEach((e) => {
+      if (e.src === spotlight) litIds.add(e.dst.id);
+      if (e.dst === spotlight) litIds.add(e.src.id);
+    });
+  }
+
   ctx.clearRect(0, 0, width, height);
-  ctx.save(); ctx.translate(panX, panY); ctx.scale(scale, scale);
-  ctx.font = "10px -apple-system, sans-serif";
+  ctx.save();
+  ctx.translate(panX, panY);
+  ctx.scale(scale, scale);
+
+  // Curved Bezier edges with directional arrowheads
   for (const e of edges) {
-    ctx.beginPath(); ctx.moveTo(e.src.x, e.src.y); ctx.lineTo(e.dst.x, e.dst.y);
-    ctx.strokeStyle = e.type === "TOUCHES" ? "rgba(248,81,73,0.55)" : (e.type === "TESTS" ? "rgba(45,212,191,0.55)" : "rgba(139,148,158,0.38)");
-    ctx.lineWidth = e.type === "TOUCHES" ? 1.8 : 1.1; ctx.stroke();
-    ctx.fillStyle = "rgba(139,148,158,0.78)";
-    ctx.fillText(e.type, (e.src.x + e.dst.x) / 2 + 3, (e.src.y + e.dst.y) / 2 - 3);
+    const isLit = !spotlight || e.src === spotlight || e.dst === spotlight;
+    ctx.globalAlpha = isLit ? 0.92 : 0.14;
+    const sx = e.src.x + (e.dst.x >= e.src.x ? CARD_W / 2 : -CARD_W / 2);
+    const sy = e.src.y;
+    const tx = e.dst.x + (e.dst.x >= e.src.x ? -CARD_W / 2 : CARD_W / 2);
+    const ty = e.dst.y;
+    const midX = (sx + tx) / 2;
+
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.bezierCurveTo(midX, sy, midX, ty, tx, ty);
+    const isConflictEdge = e.src.collision || e.dst.collision || e.type.startsWith("+");
+    ctx.strokeStyle = isConflictEdge ? "#f85149" : (e.type === "TESTS" ? "#2dd4bf" : "#4b6187");
+    ctx.lineWidth = isLit && spotlight ? 2.1 : 1.35;
+    ctx.stroke();
+
+    // Arrowhead
+    const angle = Math.atan2(ty - sy, tx - midX);
+    const ah = 6.5;
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(tx - ah * Math.cos(angle - 0.45), ty - ah * Math.sin(angle - 0.45));
+    ctx.lineTo(tx - ah * Math.cos(angle + 0.45), ty - ah * Math.sin(angle + 0.45));
+    ctx.closePath();
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.fill();
+
+    // Edge pill label when highlighted or small graph
+    if ((spotlight && isLit) || edges.length <= 22) {
+      const lx = (sx + tx) / 2, ly = (sy + ty) / 2;
+      ctx.font = "600 9.5px -apple-system, sans-serif";
+      const tw = ctx.measureText(e.type).width + 8;
+      roundRectPath(lx - tw / 2, ly - 8, tw, 16, 4);
+      ctx.fillStyle = "#0f1521";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(75,97,135,0.6)";
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+      ctx.fillStyle = isConflictEdge ? "#ff9b95" : "#a9bad6";
+      ctx.textAlign = "center";
+      ctx.fillText(e.type, lx, ly + 3.2);
+      ctx.textAlign = "left";
+    }
   }
+
+  // Crisp Rounded Card Nodes
   for (const n of nodes) {
-    ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
-    const fill = n.collision ? "#f85149" : (n.category === "test" ? "#2dd4bf" : (COLORS[n.label] || "#58a6ff"));
-    ctx.fillStyle = fill; ctx.fill();
-    if (n.focus || n === selected) { ctx.lineWidth = 2.4; ctx.strokeStyle = "#fff"; ctx.stroke(); }
-    ctx.fillStyle = "#e6edf3"; ctx.font = "11px -apple-system, sans-serif";
-    const label = n.title.length > 34 ? n.title.slice(0, 31) + "..." : n.title;
-    ctx.fillText(label, n.x + n.r + 5, n.y + 4);
+    const isLit = !spotlight || litIds.has(n.id);
+    ctx.globalAlpha = isLit ? 1.0 : 0.18;
+    const x = n.x - CARD_W / 2, y = n.y - CARD_H / 2;
+    const accent = n.collision ? "#f85149" : (n.category === "test" ? "#2dd4bf" : (COLORS[n.label] || "#58a6ff"));
+
+    roundRectPath(x, y, CARD_W, CARD_H, 8);
+    ctx.fillStyle = (n === selected || n === hovered) ? "#1b263b" : "#131b2a";
+    ctx.fill();
+    ctx.lineWidth = (n.focus || n === selected || n === hovered) ? 2.0 : 1.0;
+    ctx.strokeStyle = (n === selected || n === hovered) ? "#ffffff" : (n.focus ? accent : "#2a3954");
+    ctx.stroke();
+
+    // Left colored stripe
+    roundRectPath(x, y, 5, CARD_H, 3);
+    ctx.fillStyle = accent;
+    ctx.fill();
+
+    // Top micro-meta line
+    ctx.font = "700 9.5px -apple-system, sans-serif";
+    ctx.fillStyle = accent;
+    const badgeParts = [n.label.toUpperCase()];
+    if (n.state) badgeParts.push(String(n.state).toUpperCase());
+    if (n.risk) badgeParts.push(n.risk + " RISK");
+    if (n.governance_role) badgeParts.push(String(n.governance_role).toUpperCase());
+    ctx.fillText(badgeParts.join(" · ").slice(0, 28), x + 13, y + 16);
+
+    // Main title
+    ctx.font = "600 11.5px -apple-system, sans-serif";
+    ctx.fillStyle = "#eef2f8";
+    const cleanTitle = String(n.title || "");
+    const shown = cleanTitle.length > 26 ? cleanTitle.slice(0, 24) + "…" : cleanTitle;
+    ctx.fillText(shown, x + 13, y + 34);
   }
+
+  ctx.globalAlpha = 1.0;
   ctx.restore();
-  requestAnimationFrame(tick);
+  requestAnimationFrame(draw);
 }
 
 function loadAllForActiveDb() {
@@ -1157,7 +1619,7 @@ function loadAllForActiveDb() {
   loadTriage();
 }
 
-tick();
+draw();
 loadAllForActiveDb();
 </script>
 </body>
@@ -1204,12 +1666,25 @@ def _detect_presets(graph: ContriberossGraph) -> list[dict[str, Any]]:
     if blast:
         presets.append({"label": f"Blast + Gov: {Path(blast[0]['fp']).name}", "file": blast[0]["fp"]})
 
-    # 4. Top PR author in this snapshot (1-click "My PRs / Contributor" preset)
+    # 4. Highlight an open PR that has live file conflicts (1-click Conflict Focus!)
+    conf_pr = graph.execute(
+        """
+        MATCH (p:PullRequest {state: 'open'})-[:TOUCHES]->(f:File)<-[:TOUCHES]-(other:PullRequest {state: 'open'})
+        WHERE p.key <> other.key AND NOT coalesce(p.draft, false)
+        RETURN p.number AS num LIMIT 1
+        """
+    )
+    if conf_pr:
+        presets.append({"label": f"Conflicts on PR #{conf_pr[0]['num']}", "conflict_pr": int(conf_pr[0]["num"])})
+
+    # 5. Top PR author (prefer contributor with open PRs)
     top_author = graph.execute(
         """
         MATCH (u:Person)-[:AUTHORED]->(p:PullRequest)
-        WITH u.login AS login, count(DISTINCT p) AS c
-        ORDER BY c DESC, login ASC
+        WITH u.login AS login,
+             sum(CASE WHEN p.state = 'open' AND NOT coalesce(p.draft, false) THEN 1 ELSE 0 END) AS ready_open,
+             count(DISTINCT p) AS total
+        ORDER BY ready_open DESC, total DESC, login ASC
         RETURN login LIMIT 1
         """
     )
@@ -1275,6 +1750,13 @@ def dispatch_ui_request(
             )
             return _json_resp(report.model_dump())
 
+        if parsed.path == "/api/conflict-focus":
+            qs = parse_qs(parsed.query)
+            pr_num = parse_item_number(qs.get("pr", [""])[0])
+            if pr_num is None:
+                return _json_resp({"error": "Missing PR number"}, status=HTTPStatus.BAD_REQUEST)
+            return _json_resp(conflict_focus(graph, pr_num))
+
         if parsed.path == "/api/contributor":
             qs = parse_qs(parsed.query)
             login = qs.get("login", [""])[0].strip()
@@ -1329,11 +1811,7 @@ def _expand_db_paths(db_paths: str | Path | list[str | Path]) -> list[Path]:
 
 
 class RelateUIHTTPServer(HTTPServer):
-    """Single-threaded HTTPServer that opens Relate lazily on the serving thread.
-
-    Supports one or multiple `.rl` databases with a live top-bar repo switcher while
-    honoring Relate's thread-affinity invariant (`threadsafety = 1`) and `read_only=True`.
-    """
+    """Single-threaded HTTPServer that opens Relate lazily on the serving thread."""
 
     def __init__(
         self,
