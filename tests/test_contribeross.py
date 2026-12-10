@@ -1109,3 +1109,7 @@ def test_portfolio_data_contract_invariants(tmp_path: Path) -> None:
         assert "--reviewer: #e2e8f0;" in html_doc
         assert "function computeLineage(" in html_doc
         assert "function lineagePathToOrigin(" in html_doc
+
+    # Verify single-repo Web UI also exposes full shortest-path lineage highlighting
+    from contribeross.web_ui import _WEB_UI_HTML
+    assert "function computeFocusLineage(" in _WEB_UI_HTML

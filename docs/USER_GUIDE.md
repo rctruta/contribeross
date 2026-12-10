@@ -41,7 +41,7 @@ Open **`http://127.0.0.1:8765`** in your browser. Use the **top-left dropdown** 
 ### Canvas Tips
 - **Layered mode (default):** Organizes nodes left-to-right into semantic columns (`Person → Issue / Your PR → Files → Conflicting PRs / Workflows / Tests → Authors`) so labels never overlap and nothing wobbles.
 - **Force mode:** Click **`Force`** (top-right of canvas) for an organic layout that smoothly cools to rest; click **`Fit`** to re-center at any time.
-- **Hover Spotlight:** Move your mouse over any card to dim unrelated nodes and highlight only its direct connections and edge labels (`TOUCHES`, `+71/-6`, `CALLS_FILE`, `FOUND_IN`).
+- **Full-Path Hover Spotlight:** Move your mouse over (or click) any card to highlight its direct neighbors **plus every shortest path connecting it back to the focused target node** (e.g., all parallel shared files between a conflicting PR and your PR, or the full chain from a hidden Committer back to the target file).
 - **Click any card:** Opens the inline **Node Drawer** at the top of the right panel with clickable neighbor links and a 1-click **`Run Preflight`** / **`Focus Conflicts`** / **`Open on GitHub ↗`** button.
 
 ---
@@ -107,15 +107,30 @@ uv run contribeross ui datafusion.rl duckdb.rl
 
 ---
 
-## 5. Connecting AI Coding Agents (MCP)
+## 5. Cross-Repo Contributor Graph Portfolio (`contribeross profile`)
 
-`contribeross` exposes **11 read-only MCP tools** over embedded `relate-db`, and the exact same `.rl` file also works natively with Relate's own CLI & MCP server:
+Build a zero-CDN, shareable interactive HTML graph portfolio for any GitHub handle backed by a single Relate `.rl` database:
 
 ```bash
-# Option A: contribeross domain MCP server (11 tools incl. preflight_work, security_triage, get_contributor_profile)
+uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html
+```
+
+- All queries and searches run 100% locally inside the captured `.rl` context graph (zero live GitHub calls after ingest).
+- Filter buttons (`All`, `Upstream OSS`, `Merged PRs + Reviewers`, `Own Projects`, `Packages & MCPs`) and search update both the graph canvas and right-hand narrative panel in lockstep.
+- Clicking or hovering any Reviewer, Issue, or PR highlights **every parallel lineage path back to origin (`@author`)** plus its downstream branch.
+
+---
+
+## 6. Connecting AI Coding Agents (MCP)
+
+`contribeross` exposes **13 read-only MCP tools** over embedded `relate-db`, and the exact same `.rl` file also works natively with Relate's own CLI & MCP server:
+
+```bash
+# Option A: contribeross domain MCP server (13 tools incl. preflight_work, security_triage, get_contributor_profile, get_portfolio_profile)
 uv run contribeross mcp --db examples/apache-datafusion-demo.rl
 
 # Option B: official Relate CLI / Bolt / MCP server on the exact same .rl file
 relate query -d examples/apache-datafusion-demo.rl
 relate serve --database examples/apache-datafusion-demo.rl --mcp 7475 --bolt 7687
+```
 ```

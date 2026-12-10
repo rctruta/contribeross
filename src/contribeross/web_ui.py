@@ -1696,20 +1696,72 @@ function stepForce() {
   if (forceAlpha < 0.015) fitToView();
 }
 
+function computeFocusLineage(spotlight, nodeList, edgeList) {
+  const litIds = new Set();
+  const litEdges = new Set();
+  if (!spotlight) return { litIds, litEdges };
+  litIds.add(spotlight.id);
+
+  // Always include immediate 1-hop neighbors
+  edgeList.forEach((e) => {
+    if (e.src === spotlight) { litIds.add(e.dst.id); litEdges.add(e); }
+    else if (e.dst === spotlight) { litIds.add(e.src.id); litEdges.add(e); }
+  });
+
+  // Also trace ALL shortest paths back to every focus anchor node (zero cycle explosion)
+  const anchors = nodeList.filter((n) => n.focus && n.id !== spotlight.id);
+  if (!anchors.length) return { litIds, litEdges };
+
+  const dist = new Map([[spotlight.id, 0]]);
+  const queue = [spotlight];
+  while (queue.length) {
+    const cur = queue.shift();
+    const d = dist.get(cur.id);
+    edgeList.forEach((e) => {
+      const nxt = e.src === cur ? e.dst : (e.dst === cur ? e.src : null);
+      if (nxt && !dist.has(nxt.id)) {
+        dist.set(nxt.id, d + 1);
+        queue.push(nxt);
+      }
+    });
+  }
+
+  const backVisited = new Set();
+  const backQueue = [];
+  anchors.forEach((a) => {
+    if (dist.has(a.id)) {
+      litIds.add(a.id);
+      backVisited.add(a.id);
+      backQueue.push(a);
+    }
+  });
+  while (backQueue.length) {
+    const cur = backQueue.shift();
+    const d = dist.get(cur.id);
+    if (!d) continue;
+    edgeList.forEach((e) => {
+      const prev = e.src === cur ? e.dst : (e.dst === cur ? e.src : null);
+      if (prev && dist.get(prev.id) === d - 1) {
+        litEdges.add(e);
+        litIds.add(prev.id);
+        if (!backVisited.has(prev.id)) {
+          backVisited.add(prev.id);
+          backQueue.push(prev);
+        }
+      }
+    });
+  }
+
+  return { litIds, litEdges };
+}
+
 function draw() {
   if (layoutMode === "force" && forceAlpha >= 0.015) stepForce();
   if (!needsRedraw) { requestAnimationFrame(draw); return; }
   needsRedraw = false;
 
   const spotlight = hovered || selected;
-  const litIds = new Set();
-  if (spotlight) {
-    litIds.add(spotlight.id);
-    edges.forEach((e) => {
-      if (e.src === spotlight) litIds.add(e.dst.id);
-      if (e.dst === spotlight) litIds.add(e.src.id);
-    });
-  }
+  const { litIds, litEdges } = computeFocusLineage(spotlight, nodes, edges);
 
   ctx.clearRect(0, 0, width, height);
   ctx.save();
@@ -1718,7 +1770,7 @@ function draw() {
 
   // Curved Bezier edges with directional arrowheads
   for (const e of edges) {
-    const isLit = !spotlight || e.src === spotlight || e.dst === spotlight;
+    const isLit = !spotlight || litEdges.has(e);
     ctx.globalAlpha = isLit ? 0.92 : 0.14;
     const sx = e.src.x + (e.dst.x >= e.src.x ? CARD_W / 2 : -CARD_W / 2);
     const sy = e.src.y;

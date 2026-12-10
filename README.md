@@ -9,11 +9,13 @@
 [![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
 [![Powered by Relate](https://img.shields.io/badge/Graph-Relate_by_Neo4j-018bff.svg)](https://github.com/relatedb/relate)
 
-**Embedded graph preflight for open-source contributors and AI coding agents — powered by [Relate by Neo4j](https://github.com/relatedb/relate).**
+**Embedded OSS context graph for open-source preflight, conflict radar, and verifiable contributor portfolios — powered by [Relate by Neo4j](https://github.com/relatedb/relate).**
 
 Contributing to real open-source repositories fails in predictable ways when humans or coding agents treat a repo as flat files plus ad-hoc keyword search: you accidentally duplicate an already-open PR, submit a fix on dead code whose CI workflow was deleted years ago, miss a Sphinx/CI blast radius, or trust GitHub's `authorAssociation: "CONTRIBUTOR"` when a reviewer is actually an official Committer/PMC member with private org membership.
 
-`contribeross` models a repository's **issues, PRs, reviews, governance docs (`GOVERNANCE.md`, `CODEOWNERS`), GitHub Actions workflows, Python/Rust imports, and git co-change history** inside a **single portable Relate `.rl` graph file** — zero database server, zero Docker, zero external API keys required for querying.
+`contribeross` connects both halves of the open-source lifecycle inside **portable Relate `.rl` context graphs** — zero database server, zero Docker, zero external API keys required for querying:
+1. **Before you contribute (Single-Repo Preflight):** Models a repo's issues, PRs, hunk line ranges, comment claims, reviews, governance docs (`GOVERNANCE.md`, `CODEOWNERS`), GitHub Actions workflows, Python/Rust imports, git co-change history, and `ai-sec-gate`/SARIF security findings.
+2. **After you contribute (Cross-Repo Contributor Graph Portfolio):** Models any GitHub contributor's upstream merged/open PRs, governance-verified reviewers, exact GitHub GraphQL population metrics, and canonical verified PyPI/npm/MCP `(:Artifact)` packages — exported as a zero-CDN interactive HTML graph (live example: [`ramonactruta.com/graph/`](https://ramonactruta.com/graph/)).
 
 ---
 
@@ -39,7 +41,7 @@ uv tool install contribeross
 
 ## 30-Second Offline Quickstart (Zero API Keys, Zero Server)
 
-Three real, prebuilt Relate `.rl` snapshots are included in [`examples/`](examples/) (`apache/datafusion`, `datafusion-contrib/datafusion-variant`, and `rctruta/contribeross`):
+Four real, prebuilt Relate `.rl` snapshots are included in [`examples/`](examples/) (`apache/datafusion`, `datafusion-contrib/datafusion-variant`, `rctruta/contribeross`, and cross-repo contributor graph `rctruta-portfolio.rl`):
 
 ```bash
 git clone https://github.com/rctruta/contribeross.git
@@ -92,13 +94,16 @@ Or open `/tmp/collision.html` in any browser for a **zero-CDN, standalone intera
 ```mermaid
 flowchart LR
     Person["Person\n(login, github_association)"]
-    Repo["Repo\n(full_name)"]
+    Repo["Repo\n(full_name, tier, exact GraphQL totals)"]
+    Artifact["Artifact\n(pypi | npm | mcp | crate | site)"]
     Issue["Issue\n(number, state, fulltext + 256d vector)"]
     PR["PullRequest\n(number, state, fulltext + 256d vector)"]
     File["File\n(path, category, missing_workflow_ref)"]
     Workflow["Workflow\n(name, path, triggers)"]
 
     Person -- "GOVERNS (PMC / Committer)" --> Repo
+    Person -- "CONTRIBUTED_TO" --> Repo
+    Repo -- "SHIPS (canonical <=1/kind)" --> Artifact
     Person -- "OWNS_PATH (CODEOWNERS)" --> File
     Person -- "AUTHORED / REVIEWED" --> PR
     Person -- "AUTHORED" --> Issue
@@ -123,6 +128,25 @@ flowchart LR
 | **4. Cross-Issue Lineage & SOTA Web Explorer** | Cypher 25 `SHORTEST 1` + Layered-Card / Cooled-Force Web UI (`contribeross ui`) | Zero-overlap semantic columns, hover spotlight, multi-repo switcher, contributor ego-graph (`My PRs`), and live read-only Cypher console. |
 | **5. Safe-to-Pick Open Issue Triage** | Multi-hop open-issue scoring (`triage`) across `CLOSES`/`MENTIONS`/`TOUCHES`/dead-code edges (`~2 ms`) | Ranks unclaimed, actionable open issues above already-claimed issues (`#26648` → PR `#28183`, `#27941` → PR `#28004`) and umbrella epics. |
 | **6. Security Finding Graph Overlay (`ai-sec-gate` / SARIF)** | `(:SecurityFinding)-[:FOUND_IN]->(:File)` joined with open PRs, dead-code flags & workflows (`~3 ms`) | Auto-eliminates **14 of 17** overlaid `apache/datafusion` findings (5 already fixed by open PR `#27560` + 9 in dead/orphan scripts), surfacing only reachable, unclaimed security fixes. |
+| **7. Cross-Repo Contributor Graph Portfolio (`profile`)** | `(:Person)-[:CONTRIBUTED_TO]->(:Repo)-[:SHIPS]->(:Artifact)` + batched GitHub GraphQL exact totals + full DAG lineage highlighting | Replaces flat link lists with a 100% verifiable zero-CDN interactive graph tracing every upstream PR, governance-verified reviewer, and PyPI/npm/MCP package back to origin ([live example](https://ramonactruta.com/graph/)). |
+
+---
+
+## Cross-Repo Contributor Graph Portfolio (`contribeross profile`)
+
+Generate a self-contained, zero-CDN interactive graph portfolio for any GitHub handle from a single portable Relate `.rl` database:
+
+```bash
+# Ingest upstream PRs/issues, GOVERNANCE.md reviewers, exact GraphQL totals, and verified packages/MCPs
+uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html
+
+# Optional: pass local checkouts for exact git root commit dates, or --policy all to include coursework/exercises
+uvx contribeross profile <github-handle> --local-repos ~/Projects --policy curated --out portfolio.rl --html portfolio-graph.html
+```
+
+- **Population Metrics ≠ Sampled Highlights:** Fetches exact own-repo totals (`total_merged_prs`, `total_open_prs`, `total_commits`, `latest_tag`) via batched GitHub GraphQL and explicitly labels sampled PR bullet lists.
+- **Canonical Verified Artifacts:** Strictly `<= 1` artifact per `(repo, kind)` verified from repo manifests (`server.json`, `pyproject.toml`, `package.json`) + live PyPI/npm `200 OK` checks, every pill clickable.
+- **Full DAG Lineage Highlighting:** Clicking or hovering any Reviewer, Issue, or PR highlights **all parallel paths back to origin (`@author`)** plus its downstream branch.
 
 ---
 
@@ -146,7 +170,7 @@ uv run contribeross ingest apache/datafusion \
 
 Because `contribeross` persists a standard **Relate `.rl` database**, AI coding agents (Claude Code, Cursor, Antigravity, etc.) can query it in two ways:
 
-1. **Domain Preflight MCP (`contribeross-mcp`)** — 12 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `security_triage`, `generate_agent_brief`, `graph_stats`, `run_cypher`):
+1. **Domain Preflight & Portfolio MCP (`contribeross-mcp`)** — 13 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `security_triage`, `generate_agent_brief`, `get_portfolio_profile`, `graph_stats`, `run_cypher`):
    ```bash
    uv run contribeross mcp --db examples/apache-datafusion-demo.rl
    ```
