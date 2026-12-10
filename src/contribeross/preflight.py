@@ -48,8 +48,16 @@ class CollisionHit(BaseModel):
     number: int
     title: str
     state: str
+    draft: bool = False
+    updated_at: str = ""
     url: str = ""
+    files_url: str = ""
     author: str = ""
+    risk: str = "MEDIUM"  # "HIGH" | "MEDIUM" | "LOW"
+    recommendation: str = ""
+    diff_command: str = ""
+    pr_comment_template: str = ""
+    overlap_details: list[dict[str, Any]] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
     score: float = 0.0
 
@@ -236,6 +244,78 @@ def _resolve_issue_context(
     return None, [], "", None
 
 
+def _classify_conflict_action(
+    *,
+    repo: str,
+    other_num: int,
+    other_title: str,
+    other_state: str,
+    other_draft: bool,
+    other_author: str,
+    overlap_files: list[str],
+    other_churn: int,
+    has_approval: bool = False,
+    my_pr_num: int | None = None,
+) -> tuple[str, str, str, str]:
+    """Return (risk, recommendation, diff_command, pr_comment_template) for a PR conflict."""
+    low_title = other_title.lower()
+    is_dnm = "do not merge" in low_title or "[wip]" in low_title or low_title.startswith("wip")
+    is_proto = "prototype" in low_title or "experiment" in low_title
+    file_preview = ", ".join(f"`{f}`" for f in overlap_files[:3])
+    repo_flag = f" --repo {repo}" if repo else ""
+    diff_cmd = f"gh pr diff {other_num}{repo_flag}"
+
+    if other_state.lower() != "open":
+        risk = "LOW"
+        rec = (
+            f"PR #{other_num} is already {other_state}. Rebase onto latest main before branching "
+            f"so you build cleanly on top of its changes to {file_preview}."
+        )
+        comment = ""
+        return risk, rec, diff_cmd, comment
+
+    if is_dnm:
+        risk = "LOW"
+        rec = (
+            f"Safe to proceed — PR #{other_num} (@{other_author or 'author'}) is explicitly marked "
+            f"DO NOT MERGE / WIP (draft={other_draft}). No coordination needed."
+        )
+        comment = ""
+    elif other_draft:
+        if other_churn >= 25 or len(overlap_files) >= 2:
+            risk = "MEDIUM"
+            rec = (
+                f"Draft PR #{other_num} by @{other_author or 'author'} modifies {other_churn} lines across "
+                f"{file_preview}. Safe to keep progressing while it's a draft, but watch for merge order "
+                "and plan to rebase if it lands first."
+            )
+        else:
+            risk = "LOW"
+            rec = (
+                f"Low-risk draft{' prototype' if is_proto else ''} PR #{other_num} (@{other_author or 'author'}) "
+                f"with tiny overlap ({other_churn} lines on {file_preview}). Safe to proceed; rebase trivially if needed."
+            )
+        ref_mine = f"PR #{my_pr_num}" if my_pr_num else "this branch"
+        comment = (
+            f"Heads up for reviewers: {ref_mine} also touches {file_preview} alongside draft PR #{other_num}. "
+            f"Happy to rebase once #{other_num} is ready/merged (or vice versa)."
+        )
+    else:
+        risk = "HIGH"
+        appr_note = " and already has an APPROVED review" if has_approval else ""
+        rec = (
+            f"Active ready-for-review PR #{other_num} by @{other_author or 'author'} touches {file_preview} "
+            f"({other_churn} lines{appr_note}). Inspect its diff first — avoid duplicating work or coordinate merge order."
+        )
+        ref_mine = f"PR #{my_pr_num}" if my_pr_num else "a follow-up PR"
+        comment = (
+            f"Hi @{other_author or 'there'} — noticed #{other_num} already touches {file_preview}. "
+            f"I'm working on {ref_mine}; would you prefer I wait for #{other_num} to land and rebase, or coordinate changes?"
+        )
+
+    return risk, rec, diff_cmd, comment
+
+
 def check_collisions(
     graph: ContriberossGraph,
     target_files: list[str] | None = None,
@@ -245,19 +325,24 @@ def check_collisions(
 ) -> list[CollisionHit]:
     """Detect colliding PRs (direct + 2-hop file overlap) and hybrid full-text/vector matches."""
     files = [normalize_repo_path(f) for f in (target_files or []) if f.strip()]
+    repo = _resolve_repo_name(graph)
     hits: list[CollisionHit] = []
     seen_pr_keys: set[str] = set()
 
-    # 1. Direct file overlap via TOUCHES edges
+    # 1. Direct file overlap via TOUCHES edges (with draft, churn, updated_at & review status)
     if files:
         rows = graph.execute(
             """
-            MATCH (p:PullRequest)-[:TOUCHES]->(f:File)
+            MATCH (p:PullRequest)-[t:TOUCHES]->(f:File)
             WHERE f.path IN $files
             OPTIONAL MATCH (u:Person)-[:AUTHORED]->(p)
+            OPTIONAL MATCH (:Person)-[rev:REVIEWED]->(p)
             RETURN p.key AS key, p.number AS number, p.title AS title, p.state AS state,
-                   p.url AS url, coalesce(u.login, '') AS author,
-                   collect(DISTINCT f.path) AS overlap
+                   coalesce(p.draft, false) AS draft,
+                   coalesce(p.updated_at, '') AS updated_at,
+                   coalesce(p.url, '') AS url, coalesce(u.login, '') AS author,
+                   collect(DISTINCT rev.state) AS rev_states,
+                   collect(DISTINCT {path: f.path, additions: coalesce(t.additions, 0), deletions: coalesce(t.deletions, 0)}) AS overlap_details
             ORDER BY CASE WHEN p.state = 'open' THEN 0 ELSE 1 END, p.number DESC
             LIMIT 20
             """,
@@ -269,6 +354,24 @@ def check_collisions(
             key = str(row["key"])
             seen_pr_keys.add(key)
             is_open = str(row["state"]).lower() == "open"
+            is_draft = bool(row["draft"])
+            details = sorted(row["overlap_details"] or [], key=lambda d: str(d.get("path", "")))
+            overlap_paths = [str(d["path"]) for d in details]
+            other_churn = sum(int(d.get("additions", 0)) + int(d.get("deletions", 0)) for d in details)
+            has_approval = "APPROVED" in (row["rev_states"] or [])
+            risk, rec, diff_cmd, comment = _classify_conflict_action(
+                repo=repo,
+                other_num=int(row["number"]),
+                other_title=str(row["title"]),
+                other_state=str(row["state"]),
+                other_draft=is_draft,
+                other_author=str(row["author"] or ""),
+                overlap_files=overlap_paths,
+                other_churn=other_churn,
+                has_approval=has_approval,
+                my_pr_num=exclude_pr,
+            )
+            pr_url = str(row["url"] or "")
             hits.append(
                 CollisionHit(
                     kind="open_pr_file_overlap" if is_open else "recent_pr_file_overlap",
@@ -276,10 +379,21 @@ def check_collisions(
                     number=int(row["number"]),
                     title=str(row["title"]),
                     state=str(row["state"]),
-                    url=str(row["url"] or ""),
+                    draft=is_draft,
+                    updated_at=str(row["updated_at"] or ""),
+                    url=pr_url,
+                    files_url=f"{pr_url}/files" if pr_url else "",
                     author=str(row["author"] or ""),
-                    evidence=[f"Directly touches: {', '.join(sorted(row['overlap']))}"],
-                    score=1.0 if is_open else 0.7,
+                    risk=risk,
+                    recommendation=rec,
+                    diff_command=diff_cmd,
+                    pr_comment_template=comment,
+                    overlap_details=details,
+                    evidence=[
+                        f"Directly touches {', '.join(overlap_paths)} "
+                        f"({'draft, ' if is_draft else ''}{other_churn} lines changed)"
+                    ],
+                    score=1.0 if (is_open and not is_draft) else (0.85 if is_open else 0.65),
                 )
             )
 
@@ -1189,28 +1303,69 @@ def contributor_profile(graph: ContriberossGraph, login: str) -> ContributorRepo
             if not _is_bot_login(str(rr["login"]))
         ]
 
-        # Live conflict radar: OTHER open PRs touching the same files as this PR
+        # Live conflict radar: OTHER open PRs touching the same files as this PR (with full actionable playbook)
         conf_rows = graph.execute(
             """
-            MATCH (p:PullRequest {key: $pk})-[:TOUCHES]->(f:File)<-[:TOUCHES]-(other:PullRequest {state: 'open'})
+            MATCH (p:PullRequest {key: $pk})-[my_t:TOUCHES]->(f:File)<-[oth_t:TOUCHES]-(other:PullRequest {state: 'open'})
             WHERE other.key <> $pk
+            OPTIONAL MATCH (oth_u:Person)-[:AUTHORED]->(other)
+            OPTIONAL MATCH (:Person)-[rev:REVIEWED]->(other)
             RETURN other.number AS number, other.key AS key, other.title AS title,
-                   coalesce(other.url, '') AS url, collect(DISTINCT f.path) AS overlap
+                   coalesce(other.draft, false) AS draft,
+                   coalesce(other.updated_at, '') AS updated_at,
+                   coalesce(other.url, '') AS url,
+                   coalesce(oth_u.login, '') AS author,
+                   collect(DISTINCT rev.state) AS rev_states,
+                   collect(DISTINCT {
+                       path: f.path,
+                       your_adds: coalesce(my_t.additions, 0),
+                       your_dels: coalesce(my_t.deletions, 0),
+                       other_adds: coalesce(oth_t.additions, 0),
+                       other_dels: coalesce(oth_t.deletions, 0)
+                   }) AS overlap_details
             ORDER BY other.number DESC
             LIMIT 8
             """,
             {"pk": pr_key},
         )
-        conflicts = [
-            {
-                "number": int(cr["number"]),
-                "key": str(cr["key"]),
-                "title": str(cr["title"]),
-                "url": str(cr["url"]),
-                "overlap": sorted(cr["overlap"] or []),
-            }
-            for cr in conf_rows
-        ]
+        conflicts: list[dict[str, Any]] = []
+        for cr in conf_rows:
+            details = sorted(cr["overlap_details"] or [], key=lambda d: str(d.get("path", "")))
+            overlap_paths = [str(d["path"]) for d in details]
+            other_churn = sum(int(d.get("other_adds", 0)) + int(d.get("other_dels", 0)) for d in details)
+            has_approval = "APPROVED" in (cr["rev_states"] or [])
+            risk, rec, diff_cmd, comment = _classify_conflict_action(
+                repo=repo,
+                other_num=int(cr["number"]),
+                other_title=str(cr["title"]),
+                other_state="open",
+                other_draft=bool(cr["draft"]),
+                other_author=str(cr["author"] or ""),
+                overlap_files=overlap_paths,
+                other_churn=other_churn,
+                has_approval=has_approval,
+                my_pr_num=pr_num,
+            )
+            oth_url = str(cr["url"] or "")
+            conflicts.append(
+                {
+                    "number": int(cr["number"]),
+                    "key": str(cr["key"]),
+                    "title": str(cr["title"]),
+                    "draft": bool(cr["draft"]),
+                    "updated_at": str(cr["updated_at"] or ""),
+                    "author": str(cr["author"] or ""),
+                    "url": oth_url,
+                    "files_url": f"{oth_url}/files" if oth_url else "",
+                    "overlap": overlap_paths,
+                    "overlap_details": details,
+                    "risk": risk,
+                    "recommendation": rec,
+                    "diff_command": diff_cmd,
+                    "rebase_command": "git fetch upstream && git rebase upstream/main",
+                    "pr_comment_template": comment,
+                }
+            )
 
         authored_prs.append(
             ContributorPR(
@@ -1435,4 +1590,191 @@ def list_catalog(graph: ContriberossGraph) -> dict[str, Any]:
         "issues": issues,
         "contributors": contributors,
         "files": files,
+    }
+
+
+def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
+    """Return a clean, zero-noise conflict subgraph and actionable playbook for one PR."""
+    t0 = time.perf_counter()
+    repo = _resolve_repo_name(graph)
+    rows = graph.execute(
+        """
+        MATCH (p:PullRequest {number: $num})
+        OPTIONAL MATCH (u:Person)-[:AUTHORED]->(p)
+        RETURN p.key AS key, p.number AS number, p.title AS title, p.state AS state,
+               coalesce(p.draft, false) AS draft, coalesce(p.url, '') AS url,
+               coalesce(u.login, '') AS author
+        LIMIT 1
+        """,
+        {"num": int(pr_number)},
+    )
+    if not rows:
+        return {
+            "found": False,
+            "repo": repo,
+            "pr": None,
+            "conflicts": [],
+            "subgraph": {"nodes": [], "edges": []},
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    pr = rows[0]
+    pr_key = str(pr["key"])
+    pr_url = str(pr["url"] or "")
+    author = str(pr["author"] or "")
+
+    conf_rows = graph.execute(
+        """
+        MATCH (p:PullRequest {key: $pk})-[my_t:TOUCHES]->(f:File)<-[oth_t:TOUCHES]-(other:PullRequest {state: 'open'})
+        WHERE other.key <> $pk
+        OPTIONAL MATCH (oth_u:Person)-[:AUTHORED]->(other)
+        OPTIONAL MATCH (:Person)-[rev:REVIEWED]->(other)
+        RETURN other.number AS number, other.key AS key, other.title AS title,
+               coalesce(other.draft, false) AS draft,
+               coalesce(other.updated_at, '') AS updated_at,
+               coalesce(other.url, '') AS url,
+               coalesce(oth_u.login, '') AS author,
+               collect(DISTINCT rev.state) AS rev_states,
+               collect(DISTINCT {
+                   path: f.path,
+                   your_adds: coalesce(my_t.additions, 0),
+                   your_dels: coalesce(my_t.deletions, 0),
+                   other_adds: coalesce(oth_t.additions, 0),
+                   other_dels: coalesce(oth_t.deletions, 0)
+               }) AS overlap_details
+        ORDER BY CASE WHEN coalesce(other.draft, false) THEN 1 ELSE 0 END, other.number DESC
+        """,
+        {"pk": pr_key},
+    )
+
+    nodes: dict[str, dict[str, Any]] = {}
+    edges: list[dict[str, Any]] = []
+
+    my_id = f"PR:{pr_key}"
+    nodes[my_id] = {
+        "id": my_id,
+        "label": "PullRequest",
+        "title": f"PR #{pr['number']}: {pr['title']}",
+        "state": pr["state"],
+        "author": author,
+        "url": pr_url,
+        "files_url": f"{pr_url}/files" if pr_url else "",
+        "focus": True,
+        "column": 1,
+    }
+    if author:
+        me_id = f"Person:{author}"
+        nodes[me_id] = {
+            "id": me_id,
+            "label": "Person",
+            "title": f"@{author}",
+            "url": f"https://github.com/{author}",
+            "column": 0,
+        }
+        edges.append({"source": me_id, "target": my_id, "type": "AUTHORED"})
+
+    conflicts: list[dict[str, Any]] = []
+    for cr in conf_rows:
+        details = sorted(cr["overlap_details"] or [], key=lambda d: str(d.get("path", "")))
+        overlap_paths = [str(d["path"]) for d in details]
+        other_churn = sum(int(d.get("other_adds", 0)) + int(d.get("other_dels", 0)) for d in details)
+        has_approval = "APPROVED" in (cr["rev_states"] or [])
+        risk, rec, diff_cmd, comment = _classify_conflict_action(
+            repo=repo,
+            other_num=int(cr["number"]),
+            other_title=str(cr["title"]),
+            other_state="open",
+            other_draft=bool(cr["draft"]),
+            other_author=str(cr["author"] or ""),
+            overlap_files=overlap_paths,
+            other_churn=other_churn,
+            has_approval=has_approval,
+            my_pr_num=int(pr["number"]),
+        )
+        oth_url = str(cr["url"] or "")
+        oth_id = f"PR:{cr['key']}"
+        nodes[oth_id] = {
+            "id": oth_id,
+            "label": "PullRequest",
+            "title": f"PR #{cr['number']}: {cr['title']}",
+            "state": "draft" if cr["draft"] else "open",
+            "draft": bool(cr["draft"]),
+            "risk": risk,
+            "author": str(cr["author"] or ""),
+            "url": oth_url,
+            "files_url": f"{oth_url}/files" if oth_url else "",
+            "collision": True,
+            "column": 3,
+        }
+        for d in details:
+            fp = str(d["path"])
+            fid = f"File:{fp}"
+            if fid not in nodes:
+                nodes[fid] = {
+                    "id": fid,
+                    "label": "File",
+                    "title": fp,
+                    "column": 2,
+                }
+                edges.append(
+                    {
+                        "source": my_id,
+                        "target": fid,
+                        "type": f"+{d['your_adds']}/-{d['your_dels']}",
+                    }
+                )
+            edges.append(
+                {
+                    "source": oth_id,
+                    "target": fid,
+                    "type": f"+{d['other_adds']}/-{d['other_dels']}",
+                }
+            )
+        if cr["author"]:
+            au_id = f"Person:{cr['author']}"
+            if au_id not in nodes:
+                nodes[au_id] = {
+                    "id": au_id,
+                    "label": "Person",
+                    "title": f"@{cr['author']}",
+                    "url": f"https://github.com/{cr['author']}",
+                    "column": 4,
+                }
+            edges.append({"source": au_id, "target": oth_id, "type": "AUTHORED"})
+
+        conflicts.append(
+            {
+                "number": int(cr["number"]),
+                "key": str(cr["key"]),
+                "title": str(cr["title"]),
+                "draft": bool(cr["draft"]),
+                "updated_at": str(cr["updated_at"] or ""),
+                "author": str(cr["author"] or ""),
+                "url": oth_url,
+                "files_url": f"{oth_url}/files" if oth_url else "",
+                "overlap": overlap_paths,
+                "overlap_details": details,
+                "risk": risk,
+                "recommendation": rec,
+                "diff_command": diff_cmd,
+                "rebase_command": "git fetch upstream && git rebase upstream/main",
+                "pr_comment_template": comment,
+            }
+        )
+
+    return {
+        "found": True,
+        "repo": repo,
+        "pr": {
+            "number": int(pr["number"]),
+            "title": str(pr["title"]),
+            "state": str(pr["state"]),
+            "draft": bool(pr["draft"]),
+            "author": author,
+            "url": pr_url,
+            "files_url": f"{pr_url}/files" if pr_url else "",
+        },
+        "conflicts": conflicts,
+        "subgraph": {"nodes": list(nodes.values()), "edges": edges},
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }

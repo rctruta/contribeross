@@ -340,7 +340,7 @@ def test_live_web_ui_endpoints(tmp_path: Path) -> None:
 
         st, ctype, body = dispatch_ui_request(g, "GET", "/")
         assert st == 200 and "text/html" in ctype
-        assert b"Live Relate Preflight Explorer" in body
+        assert b"Relate Graph Preflight Explorer" in body
 
         st, _, body = dispatch_ui_request(g, "GET", "/api/overview")
         assert st == 200
@@ -440,6 +440,33 @@ def test_pr_number_parsing_contributor_and_hotspots(tmp_path: Path) -> None:
         assert st == 200 and len(json.loads(raw)["dead_code_files"]) >= 1
         st, _, raw = dispatch_ui_request(g, "GET", "/api/preflight?issue=%2328008")
         assert st == 200 and json.loads(raw)["target_issue"]["kind"] == "pr"
+
+        # Actionable conflict focus route
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/conflict-focus?pr=27560")
+        assert st == 200
+        cf = json.loads(raw)
+        assert cf["found"] is True
+        assert cf["pr"]["number"] == 27560
+
+
+def test_real_datafusion_variant_conflict_playbook() -> None:
+    """Verify real PR #227 and #226 conflict risk classification & actionable playbooks."""
+    dfv_rl = Path(__file__).resolve().parent.parent / "examples" / "datafusion-variant.rl"
+    with ContriberossGraph(dfv_rl, read_only=True) as g:
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/conflict-focus?pr=227")
+        assert st == 200
+        cf227 = json.loads(raw)
+        assert cf227["found"] is True
+        by_num = {c["number"]: c for c in cf227["conflicts"]}
+        assert 211 in by_num and by_num[211]["draft"] is True and by_num[211]["risk"] == "MEDIUM"
+        assert 225 in by_num and by_num[225]["draft"] is True and by_num[225]["risk"] == "LOW"
+        assert "gh pr diff 211" in by_num[211]["diff_command"]
+        assert by_num[211]["pr_comment_template"]
+
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/conflict-focus?pr=226")
+        assert st == 200
+        cf226 = json.loads(raw)
+        assert any(c["number"] == 194 and c["risk"] == "LOW" for c in cf226["conflicts"])
 
 
 def test_mcp_server_tools_live(tmp_path: Path) -> None:
