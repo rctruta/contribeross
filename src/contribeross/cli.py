@@ -15,7 +15,13 @@ from contribeross import __version__
 from contribeross.github_ingest import ingest_repository
 from contribeross.graph import ContriberossGraph
 from contribeross.mcp_server import create_mcp_server
-from contribeross.preflight import PreflightReport, run_preflight, triage_open_issues
+from contribeross.preflight import (
+    PreflightReport,
+    contributor_profile,
+    repo_hotspots,
+    run_preflight,
+    triage_open_issues,
+)
 from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
 from contribeross.web_ui import create_ui_server
 
@@ -293,13 +299,80 @@ def _cmd_triage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_contributor(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {db_path}")
+        return 1
+    with ContriberossGraph(db_path, read_only=True) as g:
+        report = contributor_profile(g, args.login)
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 0
+    if not report.found:
+        console.print(f"[yellow]Contributor @{report.login} not found in {db_path}.[/yellow]")
+        return 1
+    role_str = f" [{report.governance_role}]" if report.governance_role else ""
+    console.print(
+        Panel(
+            f"[bold]@{report.login}[/bold]{role_str} on [cyan]{report.repo}[/cyan] ({report.elapsed_ms} ms)\n"
+            f"Authored PRs: {len(report.authored_prs)} | Reviewed PRs: {len(report.reviewed_prs)} | "
+            f"Adjacent open issues: {len(report.adjacent_open_issues)}",
+            title="Contributor Ego-Graph",
+            border_style="cyan",
+        )
+    )
+    if report.authored_prs:
+        t = Table(title=f"Authored PRs by @{report.login} (with Live Conflict Radar)")
+        t.add_column("PR", style="bold")
+        t.add_column("State")
+        t.add_column("Title")
+        t.add_column("Conflicts")
+        t.add_column("Reviewers")
+        for pr in report.authored_prs:
+            conf_str = (
+                ", ".join(f"#{c['number']}" for c in pr.conflicting_open_prs)
+                if pr.conflicting_open_prs
+                else "-"
+            )
+            rev_str = ", ".join(f"@{r['login']}" for r in pr.reviewers[:3]) or "-"
+            t.add_row(f"#{pr.number}", pr.state, pr.title[:48], conf_str, rev_str)
+        console.print(t)
+    return 0
+
+
+def _cmd_hotspots(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {db_path}")
+        return 1
+    with ContriberossGraph(db_path, read_only=True) as g:
+        report = repo_hotspots(g)
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 0
+    console.print(
+        Panel(
+            f"[bold]{report.repo}[/bold] ({report.elapsed_ms} ms)\n"
+            f"Merge-conflict files (>=2 open PRs): {len(report.conflict_files)} | "
+            f"Dead-code candidates: {len(report.dead_code_files)} | "
+            f"Hidden governance maintainers: {len(report.hidden_maintainers)} | "
+            f"Coupled file pairs: {len(report.coupled_pairs)}",
+            title="Relate Repo Hotspots",
+            border_style="yellow",
+        )
+    )
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     server = create_ui_server(args.db, port=args.port)
     url = f"http://127.0.0.1:{server.server_port}"
+    db_list = ", ".join(server.db_map.keys())
     console.print(
         Panel(
             f"Serving live Relate Preflight Explorer at [bold cyan]{url}[/bold cyan]\n"
-            f"Database: [dim]{Path(args.db).resolve()}[/dim] (read-only)\n"
+            f"Loaded snapshot(s): [dim]{db_list}[/dim] (read-only)\n"
             "Press Ctrl+C to stop.",
             title="contribeross ui",
             border_style="blue",
@@ -311,7 +384,6 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         pass
     finally:
         server.server_close()
-        server.close_graph()
     return 0
 
 
@@ -375,8 +447,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--json", action="store_true", help="Output JSON")
     p_tr.set_defaults(func=_cmd_triage)
 
+    p_co = sub.add_parser("contributor", help="Inspect a contributor's PRs, live conflict radar, reviewers, and adjacent issues.")
+    p_co.add_argument("db", help="Path to a Relate .rl graph file")
+    p_co.add_argument("login", help="GitHub handle (e.g. rctruta or @rctruta)")
+    p_co.add_argument("--json", action="store_true", help="Output JSON")
+    p_co.set_defaults(func=_cmd_contributor)
+
+    p_hs = sub.add_parser("hotspots", help="Surface repo-wide merge-conflict files, dead code, hidden committers, and coupled pairs.")
+    p_hs.add_argument("db", help="Path to a Relate .rl graph file")
+    p_hs.add_argument("--json", action="store_true", help="Output JSON")
+    p_hs.set_defaults(func=_cmd_hotspots)
+
     p_ui = sub.add_parser("ui", help="Launch live loopback-only interactive Relate web explorer.")
-    p_ui.add_argument("db", help="Path to a Relate .rl graph file")
+    p_ui.add_argument("db", nargs="+", help="Path(s) to Relate .rl file(s) or a directory containing .rl files")
     p_ui.add_argument("--port", type=int, default=8765, help="Local port on 127.0.0.1 (default: 8765)")
     p_ui.set_defaults(func=_cmd_ui)
 

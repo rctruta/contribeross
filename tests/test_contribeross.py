@@ -22,12 +22,14 @@ from contribeross.mcp_server import create_mcp_server
 from contribeross.preflight import (
     check_blast_radius,
     check_collisions,
+    contributor_profile,
     find_reviewers,
+    repo_hotspots,
     run_preflight,
     triage_open_issues,
 )
 from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
-from contribeross.web_ui import create_ui_server, dispatch_ui_request
+from contribeross.web_ui import create_ui_server, dispatch_ui_request, parse_item_number
 
 
 def _seed_realistic_graph(graph: ContriberossGraph) -> None:
@@ -381,7 +383,7 @@ def test_live_web_ui_endpoints(tmp_path: Path) -> None:
 
     def _serving_thread() -> None:
         try:
-            g_srv = server.get_graph()
+            _, g_srv = server.get_graph()
             st_code, _, raw = dispatch_ui_request(g_srv, "GET", "/api/overview")
             worker_result["status"] = st_code
             worker_result["repo"] = json.loads(raw)["repo"]
@@ -393,6 +395,51 @@ def test_live_web_ui_endpoints(tmp_path: Path) -> None:
     t.join(timeout=5.0)
     server.server_close()
     assert worker_result == {"status": 200, "repo": "apache/datafusion"}
+
+
+def test_pr_number_parsing_contributor_and_hotspots(tmp_path: Path) -> None:
+    assert parse_item_number("28008") == 28008
+    assert parse_item_number("#28008") == 28008
+    assert parse_item_number("#28008 — fix(docs)") == 28008
+    assert parse_item_number("https://github.com/apache/datafusion/pull/27560") == 27560
+    assert parse_item_number("") is None
+
+    rl_path = tmp_path / "contrib.rl"
+    with ContriberossGraph(rl_path) as g:
+        _seed_realistic_graph(g)
+
+        # Preflight accepts PR number directly (and excludes itself from collisions)
+        pr_rep = run_preflight(g, issue_number=28008)
+        assert pr_rep.target_issue is not None
+        assert pr_rep.target_issue["kind"] == "pr"
+        assert "docs/rustdoc_trim.py" in pr_rep.target_files
+        assert not any(c.number == 28008 for c in pr_rep.collisions)
+
+        # Missing number returns explicit NOT FOUND instead of silent empty clear
+        miss = run_preflight(g, issue_number=999999)
+        assert miss.verdict == "NOT FOUND IN SNAPSHOT"
+
+        # Contributor ego-graph finds @rctruta case-insensitively with reviewers
+        cp = contributor_profile(g, "@RCTRUTA")
+        assert cp.found is True
+        assert len(cp.authored_prs) == 1
+        assert cp.authored_prs[0].number == 28008
+        assert any(r["login"] == "kumarUjjawal" for r in cp.authored_prs[0].reviewers)
+
+        # Hotspots surfaces dead code & hidden maintainers
+        hs = repo_hotspots(g)
+        assert any(d["path"] == "dev/release/download-python-wheels.py" for d in hs.dead_code_files)
+        assert any(m["login"] == "kumarUjjawal" for m in hs.hidden_maintainers)
+
+        # Web UI routes for /api/catalog, /api/contributor, /api/hotspots, and #28008
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/catalog")
+        assert st == 200 and len(json.loads(raw)["prs"]) == 2
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/contributor?login=rctruta")
+        assert st == 200 and json.loads(raw)["authored_prs"][0]["number"] == 28008
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/hotspots")
+        assert st == 200 and len(json.loads(raw)["dead_code_files"]) >= 1
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/preflight?issue=%2328008")
+        assert st == 200 and json.loads(raw)["target_issue"]["kind"] == "pr"
 
 
 def test_mcp_server_tools_live(tmp_path: Path) -> None:

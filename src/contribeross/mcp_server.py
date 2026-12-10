@@ -13,7 +13,9 @@ from contribeross.graph import ContriberossGraph
 from contribeross.preflight import (
     check_blast_radius,
     check_collisions,
+    contributor_profile,
     find_reviewers,
+    repo_hotspots,
     run_preflight,
     trace_lineage,
     triage_open_issues,
@@ -131,6 +133,25 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
         path = _resolve_db_path(db_path or default_db)
         with ContriberossGraph(path, read_only=True) as g:
             return triage_open_issues(g, limit=limit).model_dump()
+
+    @mcp.tool()
+    def get_contributor_profile(
+        login: str,
+        db_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect a contributor's PRs, live conflict radar on open PRs, reviewers, and adjacent open issues."""
+        path = _resolve_db_path(db_path or default_db)
+        with ContriberossGraph(path, read_only=True) as g:
+            return contributor_profile(g, login).model_dump(exclude={"subgraph"})
+
+    @mcp.tool()
+    def get_repo_hotspots(
+        db_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Surface repo-wide merge-conflict files, dead code, hidden governance maintainers, and co-changed pairs."""
+        path = _resolve_db_path(db_path or default_db)
+        with ContriberossGraph(path, read_only=True) as g:
+            return repo_hotspots(g).model_dump()
 
     @mcp.tool()
     def run_cypher(
