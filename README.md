@@ -52,7 +52,10 @@ uv run contribeross hotspots examples/apache-datafusion-demo.rl
 #    (auto-eliminates findings already fixed by open PR #27560 or living in dead code!)
 uv run contribeross security-triage examples/apache-datafusion-demo.rl
 
-# 9. Live Interactive Web Explorer -> loads ALL .rl snapshots in examples/ (apache/datafusion, datafusion-variant, contribeross)
+# 9. Agent Context Brief -> export a compact Markdown handoff ready to paste into any coding agent
+uv run contribeross handoff examples/datafusion-variant.rl --contributor @rctruta
+
+# 10. Live Interactive Web Explorer -> loads ALL .rl snapshots in examples/ (with 1-click "Copy Agent Brief" buttons)
 uv run contribeross ui examples/
 # Open http://127.0.0.1:8765 — see docs/USER_GUIDE.md for the 5-minute walkthrough
 ```
@@ -120,7 +123,7 @@ uv run contribeross ingest apache/datafusion \
 
 Because `contribeross` persists a standard **Relate `.rl` database**, AI coding agents (Claude Code, Cursor, Antigravity, etc.) can query it in two ways:
 
-1. **Domain Preflight MCP (`contribeross-mcp`)** — 11 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `security_triage`, `graph_stats`, `run_cypher`):
+1. **Domain Preflight MCP (`contribeross-mcp`)** — 12 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `security_triage`, `generate_agent_brief`, `graph_stats`, `run_cypher`):
    ```bash
    uv run contribeross mcp --db examples/apache-datafusion-demo.rl
    ```

@@ -12,6 +12,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from contribeross.graph import ContriberossGraph
+from contribeross.handoff import (
+    build_contributor_handoff,
+    build_pr_handoff,
+    build_preflight_handoff,
+    build_security_handoff,
+)
 from contribeross.preflight import (
     conflict_focus,
     contributor_profile,
@@ -414,6 +420,7 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
       <div class="action-row" style="margin-top:4px;">
         <button class="sm primary" id="sec-graph-btn">Show Security Overlay on Graph</button>
         <button class="sm" id="sec-clear-rule">All Rules</button>
+        <button class="sm" id="sec-handoff-btn">Copy Agent Brief</button>
       </div>
     </div>
     <div class="card">
@@ -630,6 +637,35 @@ function makeCopyButton(label, textToCopy) {
   return btn;
 }
 
+function makeAgentBriefButton(label, paramsObj) {
+  const btn = document.createElement("button");
+  btn.className = "sm";
+  btn.textContent = label;
+  btn.title = "Copy compact Markdown context brief ready to paste into any coding agent";
+  btn.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    const prev = btn.textContent;
+    btn.textContent = "Building…";
+    try {
+      const resp = await fetch(apiUrl("/api/handoff", paramsObj));
+      const data = await resp.json();
+      const md = data.markdown || "";
+      try {
+        await navigator.clipboard.writeText(md);
+        btn.textContent = "Copied Brief!";
+      } catch (_) {
+        window.prompt("Copy Agent Brief (Cmd+C):", md);
+        btn.textContent = prev;
+      }
+      setTimeout(() => { btn.textContent = prev; }, 1600);
+    } catch (_) {
+      btn.textContent = "Error";
+      setTimeout(() => { btn.textContent = prev; }, 1400);
+    }
+  });
+  return btn;
+}
+
 function makeFileChip(fp) {
   const btn = document.createElement("span");
   btn.className = "chip-btn";
@@ -760,6 +796,7 @@ async function openConflictFocus(prNumber) {
       lnk.style.fontSize = "12px";
       sp.appendChild(lnk);
       sp.appendChild(makeCopyButton("Copy Rebase Command", "git fetch upstream && git rebase upstream/main"));
+      sp.appendChild(makeAgentBriefButton("Copy Agent Brief", { mode: "pr", pr: data.pr.number }));
       head.appendChild(sp);
     }
     rBox.appendChild(head);
@@ -828,6 +865,15 @@ function renderPreflightReport(rep) {
     d.textContent = r;
     rBox.appendChild(d);
   });
+  const briefRow = document.createElement("div");
+  briefRow.className = "action-row";
+  briefRow.appendChild(makeAgentBriefButton("Copy Agent Brief for This Preflight", {
+    mode: "preflight",
+    issue: rep.target_issue ? rep.target_issue.number : "",
+    file: (rep.target_files && rep.target_files.length) ? rep.target_files[0] : "",
+    query: rep.query_text || "",
+  }));
+  rBox.appendChild(briefRow);
 
   const cBox = document.getElementById("collisions-box");
   cBox.textContent = "";
@@ -976,6 +1022,10 @@ async function inspectContributor(login) {
     meta.className = "muted";
     meta.textContent = data.authored_prs.length + " PR(s) authored · " + data.reviewed_prs.length + " reviewed · " + data.elapsed_ms + " ms";
     hdr.appendChild(meta);
+    const hdrAct = document.createElement("div");
+    hdrAct.className = "action-row";
+    hdrAct.appendChild(makeAgentBriefButton("Copy Agent Brief (All Open PRs)", { mode: "contributor", login: data.login }));
+    hdr.appendChild(hdrAct);
 
     setVerdict("@" + data.login.toUpperCase(), data.elapsed_ms);
     loadSubgraph(
@@ -1026,6 +1076,7 @@ async function inspectContributor(login) {
           cfBtn.addEventListener("click", () => openConflictFocus(p.number));
           prAct.appendChild(cfBtn);
         }
+        prAct.appendChild(makeAgentBriefButton("Copy Agent Brief", { mode: "pr", pr: p.number }));
         d.appendChild(prAct);
 
         if (p.conflicting_open_prs && p.conflicting_open_prs.length) {
@@ -1453,6 +1504,19 @@ document.getElementById("sec-graph-btn").addEventListener("click", () => {
   }
 });
 document.getElementById("sec-clear-rule").addEventListener("click", () => loadSecurity("", true));
+document.getElementById("sec-handoff-btn").addEventListener("click", async () => {
+  const btn = document.getElementById("sec-handoff-btn");
+  const rule = (lastSecurityData && lastSecurityData.filter_rule) || "";
+  const resp = await fetch(apiUrl("/api/handoff", { mode: "security", rule }));
+  const data = await resp.json();
+  try {
+    await navigator.clipboard.writeText(data.markdown || "");
+    btn.textContent = "Copied Brief!";
+    setTimeout(() => { btn.textContent = "Copy Agent Brief"; }, 1500);
+  } catch (_) {
+    window.prompt("Copy Agent Brief:", data.markdown || "");
+  }
+});
 
 function resetPanelsToCleanState() {
   closeDrawer();
@@ -1890,6 +1954,30 @@ def dispatch_ui_request(
             sev = qs.get("severity", [""])[0].strip()
             report = triage_security_findings(graph, rule_id=rule, severity=sev)
             return _json_resp(report.model_dump())
+
+        if parsed.path == "/api/handoff":
+            qs = parse_qs(parsed.query)
+            mode = qs.get("mode", ["preflight"])[0].strip().lower()
+            if mode == "pr":
+                pr_num = parse_item_number(qs.get("pr", [""])[0])
+                if pr_num is None:
+                    return _json_resp({"error": "Missing PR number"}, status=HTTPStatus.BAD_REQUEST)
+                md = build_pr_handoff(graph, pr_num)
+            elif mode == "contributor":
+                login = qs.get("login", [""])[0].strip()
+                md = build_contributor_handoff(graph, login, open_only=True)
+            elif mode == "security":
+                rule = qs.get("rule", [""])[0].strip()
+                sev = qs.get("severity", [""])[0].strip()
+                md = build_security_handoff(graph, rule_id=rule, severity=sev)
+            else:
+                raw_files = [f.strip() for f in qs.get("file", []) if f.strip()]
+                issue_num = parse_item_number(qs.get("issue", [""])[0])
+                query_text = qs.get("query", [""])[0].strip()
+                md = build_preflight_handoff(
+                    graph, issue_number=issue_num, target_files=raw_files, query_text=query_text
+                )
+            return _json_resp({"mode": mode, "markdown": md})
 
         if parsed.path == "/api/triage":
             report = triage_open_issues(graph)

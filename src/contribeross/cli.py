@@ -14,6 +14,12 @@ from rich.table import Table
 from contribeross import __version__
 from contribeross.github_ingest import ingest_repository
 from contribeross.graph import ContriberossGraph
+from contribeross.handoff import (
+    build_contributor_handoff,
+    build_pr_handoff,
+    build_preflight_handoff,
+    build_security_handoff,
+)
 from contribeross.mcp_server import create_mcp_server
 from contribeross.preflight import (
     PreflightReport,
@@ -429,6 +435,35 @@ def _cmd_security_triage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {db_path}")
+        return 1
+    with ContriberossGraph(db_path, read_only=True) as g:
+        if args.pr is not None:
+            md = build_pr_handoff(g, args.pr)
+        elif args.contributor:
+            md = build_contributor_handoff(g, args.contributor, open_only=not args.include_merged)
+        elif args.security:
+            md = build_security_handoff(g, rule_id=args.rule or "", severity=args.severity or "")
+        else:
+            md = build_preflight_handoff(
+                g,
+                issue_number=args.issue,
+                target_files=args.file or [],
+                query_text=args.query or "",
+            )
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(md, encoding="utf-8")
+        console.print(f"[green]Agent Context Brief written to:[/green] {out_path}")
+    else:
+        print(md)
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     server = create_ui_server(args.db, port=args.port)
     url = f"http://127.0.0.1:{server.server_port}"
@@ -537,6 +572,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_st2.add_argument("--severity", default="", help="Filter by severity (CRITICAL/HIGH/MEDIUM/LOW)")
     p_st2.add_argument("--json", action="store_true", help="Output JSON")
     p_st2.set_defaults(func=_cmd_security_triage)
+
+    p_ho = sub.add_parser("handoff", help="Generate a compact Markdown Agent Context Brief ready to paste into any coding agent.")
+    p_ho.add_argument("db", help="Path to a Relate .rl graph file")
+    p_ho.add_argument("--pr", type=int, default=None, help="Generate a conflict + review brief for a specific PR number")
+    p_ho.add_argument("--contributor", default="", help="Generate a brief for a contributor's open PRs (e.g. @rctruta)")
+    p_ho.add_argument("--include-merged", action="store_true", help="Include merged/closed PRs with --contributor")
+    p_ho.add_argument("--issue", type=int, default=None, help="Generate a preflight brief for an issue number")
+    p_ho.add_argument("--file", "-f", action="append", default=[], help="Target file path(s) for preflight brief")
+    p_ho.add_argument("--query", "-q", default="", help="Topic query for preflight brief")
+    p_ho.add_argument("--security", action="store_true", help="Generate a graph-triaged security finding brief")
+    p_ho.add_argument("--rule", default="", help="Optional rule ID filter with --security")
+    p_ho.add_argument("--severity", default="", help="Optional severity filter with --security")
+    p_ho.add_argument("--out", "-o", default=None, help="Write Markdown brief to a file instead of stdout")
+    p_ho.set_defaults(func=_cmd_handoff)
 
     p_ui = sub.add_parser("ui", help="Launch live loopback-only interactive Relate web explorer.")
     p_ui.add_argument("db", nargs="+", help="Path(s) to Relate .rl file(s) or a directory containing .rl files")

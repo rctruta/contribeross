@@ -10,6 +10,12 @@ from typing import Any
 from fastmcp import FastMCP
 
 from contribeross.graph import ContriberossGraph
+from contribeross.handoff import (
+    build_contributor_handoff,
+    build_pr_handoff,
+    build_preflight_handoff,
+    build_security_handoff,
+)
 from contribeross.preflight import (
     check_blast_radius,
     check_collisions,
@@ -165,6 +171,31 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
         with ContriberossGraph(path, read_only=True) as g:
             return triage_security_findings(g, rule_id=rule_id, severity=severity).model_dump(
                 exclude={"subgraph"}
+            )
+
+    @mcp.tool()
+    def generate_agent_brief(
+        mode: str = "preflight",
+        pr_number: int | None = None,
+        contributor: str = "",
+        issue_number: int | None = None,
+        files: list[str] | None = None,
+        query: str = "",
+        rule_id: str = "",
+        db_path: str | None = None,
+    ) -> str:
+        """Generate a compact Markdown Agent Context Brief (mode: pr | contributor | preflight | security)."""
+        path = _resolve_db_path(db_path or default_db)
+        with ContriberossGraph(path, read_only=True) as g:
+            m = mode.strip().lower()
+            if m == "pr" and pr_number is not None:
+                return build_pr_handoff(g, pr_number)
+            if m == "contributor" and contributor:
+                return build_contributor_handoff(g, contributor, open_only=True)
+            if m == "security":
+                return build_security_handoff(g, rule_id=rule_id)
+            return build_preflight_handoff(
+                g, issue_number=issue_number, target_files=files or [], query_text=query
             )
 
     @mcp.tool()
