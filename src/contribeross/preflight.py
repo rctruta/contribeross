@@ -129,6 +129,42 @@ class TriageReport(BaseModel):
     candidates: list[TriageCandidate] = Field(default_factory=list)
 
 
+class ContributorPR(BaseModel):
+    number: int
+    key: str
+    title: str
+    state: str
+    url: str = ""
+    files: list[str] = Field(default_factory=list)
+    reviewers: list[dict[str, Any]] = Field(default_factory=list)
+    conflicting_open_prs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ContributorReport(BaseModel):
+    repo: str = ""
+    login: str
+    found: bool = True
+    name: str = ""
+    github_association: str = ""
+    governance_role: str = ""
+    hidden_governance_role: bool = False
+    elapsed_ms: float = 0.0
+    authored_prs: list[ContributorPR] = Field(default_factory=list)
+    authored_issues: list[dict[str, Any]] = Field(default_factory=list)
+    reviewed_prs: list[dict[str, Any]] = Field(default_factory=list)
+    adjacent_open_issues: list[dict[str, Any]] = Field(default_factory=list)
+    subgraph: SubgraphPayload = Field(default_factory=SubgraphPayload)
+
+
+class RepoHotspotsReport(BaseModel):
+    repo: str = ""
+    elapsed_ms: float = 0.0
+    conflict_files: list[dict[str, Any]] = Field(default_factory=list)
+    dead_code_files: list[dict[str, Any]] = Field(default_factory=list)
+    hidden_maintainers: list[dict[str, Any]] = Field(default_factory=list)
+    coupled_pairs: list[dict[str, Any]] = Field(default_factory=list)
+
+
 def _resolve_repo_name(graph: ContriberossGraph) -> str:
     rows = graph.execute("MATCH (r:Repo) RETURN r.full_name AS name LIMIT 1")
     return str(rows[0]["name"]) if rows else ""
@@ -136,7 +172,8 @@ def _resolve_repo_name(graph: ContriberossGraph) -> str:
 
 def _resolve_issue_context(
     graph: ContriberossGraph, issue_number: int
-) -> tuple[dict[str, Any] | None, list[str], str]:
+) -> tuple[dict[str, Any] | None, list[str], str, int | None]:
+    """Resolve an Issue OR PullRequest number into (meta, files, title, auto_exclude_pr)."""
     rows = graph.execute(
         """
         MATCH (i:Issue {number: $num})
@@ -151,20 +188,52 @@ def _resolve_issue_context(
         """,
         {"num": int(issue_number)},
     )
-    if not rows:
-        return None, [], ""
-    row = rows[0]
-    files = sorted({p for p in (row["mentioned_files"] + row["linked_pr_files"]) if p})
-    issue_meta = {
-        "key": row["key"],
-        "repo": row["repo"],
-        "number": row["number"],
-        "title": row["title"],
-        "state": row["state"],
-        "url": row["url"],
-        "labels": row["labels"] or [],
-    }
-    return issue_meta, files, str(row["title"] or "")
+    if rows:
+        row = rows[0]
+        files = sorted({p for p in (row["mentioned_files"] + row["linked_pr_files"]) if p})
+        issue_meta = {
+            "kind": "issue",
+            "key": row["key"],
+            "repo": row["repo"],
+            "number": row["number"],
+            "title": row["title"],
+            "state": row["state"],
+            "url": row["url"],
+            "labels": row["labels"] or [],
+        }
+        return issue_meta, files, str(row["title"] or ""), None
+
+    # Fallback: user entered a Pull Request number (e.g. #28008 or #226)
+    pr_rows = graph.execute(
+        """
+        MATCH (p:PullRequest {number: $num})
+        OPTIONAL MATCH (u:Person)-[:AUTHORED]->(p)
+        OPTIONAL MATCH (p)-[:TOUCHES]->(f:File)
+        RETURN p.key AS key, p.repo AS repo, p.number AS number, p.title AS title,
+               p.state AS state, p.url AS url, p.labels AS labels,
+               coalesce(u.login, '') AS author,
+               collect(DISTINCT f.path) AS touched_files
+        LIMIT 1
+        """,
+        {"num": int(issue_number)},
+    )
+    if pr_rows:
+        row = pr_rows[0]
+        files = sorted({p for p in (row["touched_files"] or []) if p})
+        pr_meta = {
+            "kind": "pr",
+            "key": row["key"],
+            "repo": row["repo"],
+            "number": row["number"],
+            "title": row["title"],
+            "state": row["state"],
+            "url": row["url"],
+            "author": row["author"],
+            "labels": row["labels"] or [],
+        }
+        return pr_meta, files, str(row["title"] or ""), int(issue_number)
+
+    return None, [], "", None
 
 
 def check_collisions(
@@ -795,30 +864,68 @@ def run_preflight(
     effective_query = query_text.strip()
     issue_meta: dict[str, Any] | None = None
 
+    effective_exclude_pr = exclude_pr
+    not_found_msg = ""
+
     if issue_number is not None:
-        issue_meta, issue_files, issue_title = _resolve_issue_context(graph, issue_number)
-        for fp in issue_files:
-            if fp not in files:
-                files.append(fp)
-        if not effective_query and issue_title:
-            effective_query = issue_title
+        issue_meta, issue_files, issue_title, auto_exclude = _resolve_issue_context(graph, issue_number)
+        if issue_meta is None:
+            not_found_msg = (
+                f"Issue or PR #{issue_number} is not in this .rl snapshot. "
+                "Pick an ingested Issue/PR from the dropdown or re-ingest with `--prs` / `--issues`."
+            )
+        else:
+            if effective_exclude_pr is None and auto_exclude is not None:
+                effective_exclude_pr = auto_exclude
+            for fp in issue_files:
+                if fp not in files:
+                    files.append(fp)
+            if not effective_query and issue_title:
+                effective_query = issue_title
+
+    if not_found_msg and not files and not effective_query:
+        return PreflightReport(
+            repo=repo,
+            verdict="NOT FOUND IN SNAPSHOT",
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            reasons=[not_found_msg],
+        )
 
     collisions = check_collisions(
         graph,
         target_files=files,
         query_text=effective_query,
-        exclude_pr=exclude_pr,
-        exclude_issue=issue_number,
+        exclude_pr=effective_exclude_pr,
+        exclude_issue=issue_number if (issue_meta and issue_meta.get("kind") == "issue") else None,
     )
     reviewers = find_reviewers(graph, target_files=files)
     blast = check_blast_radius(graph, target_files=files)
     lineage_paths, subgraph = trace_lineage(
         graph,
-        issue_number=issue_number,
+        issue_number=issue_number if (issue_meta and issue_meta.get("kind") == "issue") else None,
         target_files=files,
         collisions=collisions,
         reviewers=reviewers,
     )
+    if issue_meta and issue_meta.get("kind") == "pr":
+        pr_node_id = f"PR:{issue_meta['key']}"
+        if not any(n["id"] == pr_node_id for n in subgraph.nodes):
+            subgraph.nodes.insert(
+                0,
+                {
+                    "id": pr_node_id,
+                    "label": "PullRequest",
+                    "title": f"PR #{issue_meta['number']}: {issue_meta['title']}",
+                    "state": issue_meta["state"],
+                    "url": issue_meta["url"],
+                    "author": issue_meta.get("author", ""),
+                    "focus": True,
+                },
+            )
+            for fp in files[:10]:
+                fid = f"File:{fp}"
+                if any(n["id"] == fid for n in subgraph.nodes):
+                    subgraph.edges.append({"source": pr_node_id, "target": fid, "type": "TOUCHES"})
 
     reasons: list[str] = []
     open_direct = [c for c in collisions if c.kind == "open_pr_file_overlap"]
@@ -978,3 +1085,354 @@ def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageRepor
         total_open_issues=len(rows),
         candidates=candidates[:limit],
     )
+
+
+def contributor_profile(graph: ContriberossGraph, login: str) -> ContributorReport:
+    """Build a contributor ego-graph: authored PRs, live conflict radar, reviewers, & adjacent issues."""
+    t0 = time.perf_counter()
+    repo = _resolve_repo_name(graph)
+    norm_login = login.strip().lstrip("@")
+    if not norm_login:
+        return ContributorReport(repo=repo, login="", found=False, elapsed_ms=0.0)
+
+    person_rows = graph.execute(
+        """
+        MATCH (u:Person)
+        WHERE toLower(u.login) = toLower($login)
+        OPTIONAL MATCH (u)-[g:GOVERNS]->(:Repo)
+        RETURN u.login AS login, coalesce(u.name, '') AS name,
+               coalesce(u.github_association, '') AS assoc,
+               coalesce(g.role, '') AS gov_role
+        LIMIT 1
+        """,
+        {"login": norm_login},
+    )
+    if not person_rows:
+        return ContributorReport(
+            repo=repo,
+            login=norm_login,
+            found=False,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        )
+
+    prow = person_rows[0]
+    exact_login = str(prow["login"])
+    gov_role = str(prow["gov_role"] or "")
+    assoc = str(prow["assoc"] or "")
+
+    pr_rows = graph.execute(
+        """
+        MATCH (u:Person {login: $login})-[:AUTHORED]->(p:PullRequest)
+        OPTIONAL MATCH (p)-[:TOUCHES]->(f:File)
+        RETURN p.number AS number, p.key AS key, p.title AS title, p.state AS state,
+               coalesce(p.url, '') AS url, collect(DISTINCT f.path) AS files
+        ORDER BY CASE WHEN p.state = 'open' THEN 0 WHEN p.state = 'merged' THEN 1 ELSE 2 END, p.number DESC
+        """,
+        {"login": exact_login},
+    )
+
+    nodes_map: dict[str, dict[str, Any]] = {}
+    edges_seen: set[tuple[str, str, str]] = set()
+    edges: list[dict[str, Any]] = []
+
+    def add_node(nid: str, label: str, title: str, **props: Any) -> None:
+        if nid not in nodes_map:
+            nodes_map[nid] = {"id": nid, "label": label, "title": title, **props}
+
+    def add_edge(src: str, dst: str, rel: str) -> None:
+        key = (src, dst, rel)
+        if key not in edges_seen:
+            edges_seen.add(key)
+            edges.append({"source": src, "target": dst, "type": rel})
+
+    me_id = f"Person:{exact_login}"
+    add_node(
+        me_id,
+        "Person",
+        f"@{exact_login}",
+        focus=True,
+        governance_role=gov_role,
+        github_association=assoc,
+        url=f"https://github.com/{exact_login}",
+    )
+    if repo and gov_role:
+        add_node(f"Repo:{repo}", "Repo", repo)
+        add_edge(me_id, f"Repo:{repo}", "GOVERNS")
+
+    authored_prs: list[ContributorPR] = []
+    for row in pr_rows:
+        pr_key = str(row["key"])
+        pr_num = int(row["number"])
+        pr_state = str(row["state"])
+        pr_files = sorted({str(fp) for fp in (row["files"] or []) if fp})
+
+        rev_rows = graph.execute(
+            """
+            MATCH (r_u:Person)-[r:REVIEWED]->(p:PullRequest {key: $pk})
+            OPTIONAL MATCH (r_u)-[g:GOVERNS]->(:Repo)
+            RETURN r_u.login AS login, r.state AS state,
+                   coalesce(r_u.github_association, '') AS assoc,
+                   coalesce(g.role, '') AS gov_role
+            """,
+            {"pk": pr_key},
+        )
+        reviewers_list = [
+            {
+                "login": str(rr["login"]),
+                "state": str(rr["state"]),
+                "governance_role": str(rr["gov_role"] or ""),
+                "hidden_governance_role": bool(
+                    rr["gov_role"] and str(rr["assoc"] or "").upper() in ("", "NONE", "CONTRIBUTOR")
+                ),
+            }
+            for rr in rev_rows
+            if not _is_bot_login(str(rr["login"]))
+        ]
+
+        # Live conflict radar: OTHER open PRs touching the same files as this PR
+        conf_rows = graph.execute(
+            """
+            MATCH (p:PullRequest {key: $pk})-[:TOUCHES]->(f:File)<-[:TOUCHES]-(other:PullRequest {state: 'open'})
+            WHERE other.key <> $pk
+            RETURN other.number AS number, other.key AS key, other.title AS title,
+                   coalesce(other.url, '') AS url, collect(DISTINCT f.path) AS overlap
+            ORDER BY other.number DESC
+            LIMIT 8
+            """,
+            {"pk": pr_key},
+        )
+        conflicts = [
+            {
+                "number": int(cr["number"]),
+                "key": str(cr["key"]),
+                "title": str(cr["title"]),
+                "url": str(cr["url"]),
+                "overlap": sorted(cr["overlap"] or []),
+            }
+            for cr in conf_rows
+        ]
+
+        authored_prs.append(
+            ContributorPR(
+                number=pr_num,
+                key=pr_key,
+                title=str(row["title"]),
+                state=pr_state,
+                url=str(row["url"]),
+                files=pr_files,
+                reviewers=reviewers_list,
+                conflicting_open_prs=conflicts,
+            )
+        )
+
+        # Populate ego-subgraph
+        pid = f"PR:{pr_key}"
+        add_node(
+            pid,
+            "PullRequest",
+            f"PR #{pr_num}: {row['title']}",
+            state=pr_state,
+            url=row["url"],
+            collision=bool(conflicts and pr_state == "open"),
+        )
+        add_edge(me_id, pid, "AUTHORED")
+        for fp in pr_files[:6]:
+            fid = f"File:{fp}"
+            add_node(fid, "File", fp)
+            add_edge(pid, fid, "TOUCHES")
+        for rev in reviewers_list[:5]:
+            rid = f"Person:{rev['login']}"
+            add_node(
+                rid,
+                "Person",
+                f"@{rev['login']}",
+                governance_role=rev["governance_role"],
+                hidden_governance=rev["hidden_governance_role"],
+                url=f"https://github.com/{rev['login']}",
+            )
+            add_edge(rid, pid, "REVIEWED")
+        for conf in conflicts[:4]:
+            cid = f"PR:{conf['key']}"
+            add_node(
+                cid,
+                "PullRequest",
+                f"PR #{conf['number']}: {conf['title']}",
+                state="open",
+                url=conf["url"],
+                collision=True,
+            )
+            for fp in conf["overlap"][:3]:
+                fid = f"File:{fp}"
+                add_node(fid, "File", fp)
+                add_edge(cid, fid, "TOUCHES")
+
+    issue_rows = graph.execute(
+        """
+        MATCH (u:Person {login: $login})-[:AUTHORED]->(i:Issue)
+        RETURN i.number AS number, i.key AS key, i.title AS title, i.state AS state, coalesce(i.url, '') AS url
+        ORDER BY i.number DESC
+        LIMIT 15
+        """,
+        {"login": exact_login},
+    )
+    for ir in issue_rows:
+        iid = f"Issue:{ir['key']}"
+        add_node(iid, "Issue", f"#{ir['number']}: {ir['title']}", state=ir["state"], url=ir["url"])
+        add_edge(me_id, iid, "AUTHORED")
+
+    reviewed_rows = graph.execute(
+        """
+        MATCH (u:Person {login: $login})-[r:REVIEWED]->(p:PullRequest)
+        RETURN p.number AS number, p.title AS title, p.state AS state,
+               coalesce(p.url, '') AS url, r.state AS review_state
+        ORDER BY p.number DESC
+        LIMIT 15
+        """,
+        {"login": exact_login},
+    )
+
+    # Adjacent open issues: files touched by this contributor -> 0..1 hop coupled files -> open issues
+    adj_rows = graph.execute(
+        """
+        MATCH (u:Person {login: $login})-[:AUTHORED]->(:PullRequest)-[:TOUCHES]->(f:File)
+        OPTIONAL MATCH (f)-[:REFERENCES|CO_CHANGED_WITH]-(nb:File)
+        WITH collect(DISTINCT f) + collect(DISTINCT nb) AS area_files
+        UNWIND area_files AS af
+        MATCH (i:Issue {state: 'open'})-[:MENTIONS_FILE]->(af)
+        RETURN DISTINCT i.number AS number, i.title AS title, coalesce(i.url, '') AS url,
+               collect(DISTINCT af.path) AS via_files
+        ORDER BY i.number DESC
+        LIMIT 8
+        """,
+        {"login": exact_login},
+    )
+
+    return ContributorReport(
+        repo=repo,
+        login=exact_login,
+        found=True,
+        name=str(prow["name"] or ""),
+        github_association=assoc,
+        governance_role=gov_role,
+        hidden_governance_role=bool(gov_role and assoc.upper() in ("", "NONE", "CONTRIBUTOR")),
+        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        authored_prs=authored_prs,
+        authored_issues=issue_rows,
+        reviewed_prs=reviewed_rows,
+        adjacent_open_issues=adj_rows,
+        subgraph=SubgraphPayload(nodes=list(nodes_map.values()), edges=edges),
+    )
+
+
+def repo_hotspots(graph: ContriberossGraph) -> RepoHotspotsReport:
+    """Surface graph-only repo-wide hotspots GitHub search cannot compute."""
+    t0 = time.perf_counter()
+    repo = _resolve_repo_name(graph)
+
+    conflict_files = graph.execute(
+        """
+        MATCH (p:PullRequest {state: 'open'})-[:TOUCHES]->(f:File)
+        WITH f.path AS path, collect(DISTINCT {number: p.number, title: p.title, url: coalesce(p.url, '')}) AS prs
+        WHERE size(prs) >= 2
+        RETURN path, size(prs) AS open_pr_count, prs
+        ORDER BY open_pr_count DESC, path ASC
+        LIMIT 12
+        """
+    )
+
+    dead_code_files = graph.execute(
+        """
+        MATCH (f:File)
+        WHERE (f.missing_workflow_ref IS NOT NULL AND f.missing_workflow_ref <> '')
+           OR (f.category = 'script' AND NOT (:Workflow)-[:CALLS_FILE]->(f) AND NOT (:File)-[:REFERENCES]->(f))
+        RETURN f.path AS path,
+               coalesce(f.missing_workflow_ref, '') AS missing_workflow_ref,
+               coalesce(f.category, '') AS category
+        ORDER BY CASE WHEN f.missing_workflow_ref IS NOT NULL AND f.missing_workflow_ref <> '' THEN 0 ELSE 1 END, f.path
+        LIMIT 15
+        """
+    )
+
+    hidden_maintainers = graph.execute(
+        """
+        MATCH (u:Person)-[g:GOVERNS]->(:Repo)
+        WHERE coalesce(u.github_association, '') IN ['', 'NONE', 'CONTRIBUTOR']
+        OPTIONAL MATCH (u)-[:REVIEWED]->(p:PullRequest)
+        RETURN u.login AS login, coalesce(u.name, '') AS name,
+               g.role AS role, coalesce(u.github_association, '') AS github_association,
+               count(DISTINCT p) AS prs_reviewed
+        ORDER BY prs_reviewed DESC, u.login ASC
+        LIMIT 15
+        """
+    )
+
+    coupled_pairs = graph.execute(
+        """
+        MATCH (a:File)-[c:CO_CHANGED_WITH]->(b:File)
+        RETURN a.path AS file_a, b.path AS file_b, c.count AS count
+        ORDER BY c.count DESC, a.path ASC
+        LIMIT 12
+        """
+    )
+
+    return RepoHotspotsReport(
+        repo=repo,
+        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        conflict_files=conflict_files,
+        dead_code_files=dead_code_files,
+        hidden_maintainers=hidden_maintainers,
+        coupled_pairs=coupled_pairs,
+    )
+
+
+def list_catalog(graph: ContriberossGraph) -> dict[str, Any]:
+    """Return lightweight autocomplete catalog of ingested PRs, issues, contributors, and files."""
+    prs = graph.execute(
+        """
+        MATCH (p:PullRequest)
+        OPTIONAL MATCH (u:Person)-[:AUTHORED]->(p)
+        RETURN p.number AS number, p.state AS state, p.title AS title, coalesce(u.login, '') AS author
+        ORDER BY CASE WHEN p.state = 'open' THEN 0 ELSE 1 END, p.number DESC
+        LIMIT 100
+        """
+    )
+    issues = graph.execute(
+        """
+        MATCH (i:Issue)
+        RETURN i.number AS number, i.state AS state, i.title AS title
+        ORDER BY CASE WHEN i.state = 'open' THEN 0 ELSE 1 END, i.number DESC
+        LIMIT 100
+        """
+    )
+    contributors = graph.execute(
+        """
+        MATCH (u:Person)
+        OPTIONAL MATCH (u)-[:AUTHORED]->(p:PullRequest)
+        OPTIONAL MATCH (u)-[:REVIEWED]->(rp:PullRequest)
+        OPTIONAL MATCH (u)-[g:GOVERNS]->(:Repo)
+        WITH u, count(DISTINCT p) AS authored_prs, count(DISTINCT rp) AS reviewed_prs, coalesce(g.role, '') AS role
+        WHERE authored_prs > 0 OR reviewed_prs > 0
+        RETURN u.login AS login, authored_prs, reviewed_prs, role
+        ORDER BY authored_prs DESC, reviewed_prs DESC, u.login ASC
+        LIMIT 60
+        """
+    )
+    contributors = [c for c in contributors if not _is_bot_login(str(c["login"]))]
+    files = [
+        str(r["path"])
+        for r in graph.execute(
+            """
+            MATCH (f:File)
+            OPTIONAL MATCH (p:PullRequest)-[:TOUCHES]->(f)
+            WITH f.path AS path, count(DISTINCT p) AS touches
+            ORDER BY touches DESC, path ASC
+            RETURN path LIMIT 250
+            """
+        )
+    ]
+    return {
+        "prs": prs,
+        "issues": issues,
+        "contributors": contributors,
+        "files": files,
+    }

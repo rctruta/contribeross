@@ -42,8 +42,14 @@ uv run contribeross preflight examples/datafusion-variant.rl --issue 175
 # 5. Safe-to-Pick Open Issue Triage -> ranks all open issues in ~2 ms using multi-hop collision & dead-code signals
 uv run contribeross triage examples/apache-datafusion-demo.rl
 
-# 6. Live Interactive Web Explorer -> loopback-only Relate graph explorer with 1-click presets, triage board & live Cypher
-uv run contribeross ui examples/apache-datafusion-demo.rl
+# 6. Contributor Ego-Graph ("My PRs") -> live conflict radar on your open PRs, reviewers & adjacent issues
+uv run contribeross contributor examples/datafusion-variant.rl @rctruta
+
+# 7. Repo-Wide Graph Hotspots -> merge-conflict magnets, dead code, hidden committers & coupled files
+uv run contribeross hotspots examples/apache-datafusion-demo.rl
+
+# 8. Live Interactive Web Explorer -> loads ALL .rl snapshots in examples/ with repo switcher, autocomplete, My PRs, Hotspots, Triage & Cypher
+uv run contribeross ui examples/
 # Open http://127.0.0.1:8765
 ```
 
@@ -105,7 +111,7 @@ uv run contribeross ingest apache/datafusion \
 
 Because `contribeross` persists a standard **Relate `.rl` database**, AI coding agents (Claude Code, Cursor, Antigravity, etc.) can query it in two ways:
 
-1. **Domain Preflight MCP (`contribeross-mcp`)** — 8 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `graph_stats`, `run_cypher`):
+1. **Domain Preflight MCP (`contribeross-mcp`)** — 10 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `graph_stats`, `run_cypher`):
    ```bash
    uv run contribeross mcp --db examples/apache-datafusion-demo.rl
    ```
