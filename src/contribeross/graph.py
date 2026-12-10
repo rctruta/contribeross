@@ -190,6 +190,7 @@ class ContriberossGraph:
             "CREATE INDEX workflow_name IF NOT EXISTS FOR (w:Workflow) ON (w.name)",
             "CREATE INDEX finding_key IF NOT EXISTS FOR (sf:SecurityFinding) ON (sf.key)",
             "CREATE INDEX finding_rule IF NOT EXISTS FOR (sf:SecurityFinding) ON (sf.rule_id)",
+            "CREATE INDEX artifact_key IF NOT EXISTS FOR (a:Artifact) ON (a.key)",
             "CREATE FULLTEXT INDEX issue_ft IF NOT EXISTS FOR (i:Issue) ON EACH [i.search_text]",
             "CREATE FULLTEXT INDEX pr_ft IF NOT EXISTS FOR (p:PullRequest) ON EACH [p.search_text]",
             "CREATE FULLTEXT INDEX file_ft IF NOT EXISTS FOR (f:File) ON EACH [f.search_text]",
@@ -213,33 +214,43 @@ class ContriberossGraph:
         stars: int = 0,
         created_at: str = "",
         topics: list[str] | None = None,
+        homepage: str = "",
+        tier: str = "",
+        inclusion_reason: str = "",
     ) -> None:
         safe_url = sanitize_http_url(url) or (f"https://github.com/{full_name}" if is_valid_repo_slug(full_name) else "")
-        topic_list = [str(t).strip() for t in (topics or []) if str(t).strip()][:12]
+        safe_home = sanitize_http_url(homepage) if homepage else ""
+        topic_list = [str(t).strip() for t in (topics or []) if str(t).strip()][:16]
         self._db.execute(
             """
             MERGE (r:Repo {full_name: $full_name})
             SET r.description = CASE WHEN $description <> '' THEN $description ELSE coalesce(r.description, '') END,
                 r.default_branch = CASE WHEN $default_branch <> '' THEN $default_branch ELSE coalesce(r.default_branch, 'main') END,
                 r.url = CASE WHEN $url <> '' THEN $url ELSE coalesce(r.url, '') END,
+                r.homepage = CASE WHEN $homepage <> '' THEN $homepage ELSE coalesce(r.homepage, '') END,
                 r.ingested_at = CASE WHEN $ingested_at <> '' THEN $ingested_at ELSE coalesce(r.ingested_at, '') END,
                 r.open_prs_truncated = CASE WHEN $open_prs_truncated THEN true ELSE coalesce(r.open_prs_truncated, false) END,
                 r.language = CASE WHEN $language <> '' THEN $language ELSE coalesce(r.language, '') END,
                 r.stars = CASE WHEN $stars > 0 THEN $stars ELSE coalesce(r.stars, 0) END,
                 r.created_at = CASE WHEN $created_at <> '' THEN $created_at ELSE coalesce(r.created_at, '') END,
-                r.topics = CASE WHEN size($topics) > 0 THEN $topics ELSE coalesce(r.topics, []) END
+                r.topics = CASE WHEN size($topics) > 0 THEN $topics ELSE coalesce(r.topics, []) END,
+                r.tier = CASE WHEN $tier <> '' THEN $tier ELSE coalesce(r.tier, '') END,
+                r.inclusion_reason = CASE WHEN $inclusion_reason <> '' THEN $inclusion_reason ELSE coalesce(r.inclusion_reason, '') END
             """,
             {
                 "full_name": full_name,
                 "description": description,
                 "default_branch": default_branch,
                 "url": safe_url,
+                "homepage": safe_home,
                 "ingested_at": ingested_at,
                 "open_prs_truncated": bool(open_prs_truncated),
                 "language": language.strip(),
                 "stars": int(stars),
                 "created_at": created_at.strip(),
                 "topics": topic_list,
+                "tier": tier.strip(),
+                "inclusion_reason": inclusion_reason.strip(),
             },
         )
 
@@ -574,6 +585,44 @@ class ContriberossGraph:
             MERGE (i)-[:IN_REPO]->(r)
             """,
             {"issue_key": issue_key, "repo": repo},
+        )
+
+    def upsert_repo_artifact(
+        self,
+        repo: str,
+        *,
+        kind: str,
+        name: str,
+        registry_url: str = "",
+        verified: bool = True,
+    ) -> None:
+        """Create a typed (:Artifact) node (pypi|npm|mcp|crate|site) and link (:Repo)-[:SHIPS]->(:Artifact)."""
+        clean_kind = kind.strip().lower()
+        clean_name = name.strip()
+        if not repo or not clean_kind or not clean_name:
+            return
+        self.upsert_repo(repo)
+        key = f"{repo}:{clean_kind}:{clean_name}"
+        safe_url = sanitize_http_url(registry_url)
+        self._db.execute(
+            """
+            MERGE (a:Artifact {key: $key})
+            SET a.kind = $kind,
+                a.name = $name,
+                a.registry_url = $url,
+                a.verified = $verified
+            WITH a
+            MATCH (r:Repo {full_name: $repo})
+            MERGE (r)-[:SHIPS]->(a)
+            """,
+            {
+                "key": key,
+                "kind": clean_kind,
+                "name": clean_name,
+                "url": safe_url,
+                "verified": bool(verified),
+                "repo": repo,
+            },
         )
 
     def link_contributed_to(

@@ -883,3 +883,89 @@ def test_cross_repo_portfolio_profile_and_html_export(tmp_path: Path) -> None:
 
         out_html = write_portfolio_html(rep, tmp_path / "out.html")
         assert out_html.exists() and out_html.stat().st_size > 4000
+
+
+def test_portfolio_typed_schema_artifacts_exclusion_and_root_commit_date(tmp_path: Path) -> None:
+    """Verify deterministic tier classification, coursework exclusion, Artifact SHIPS, and true root commit date."""
+    from contribeross.profile import (
+        PortfolioManifest,
+        RepoArtifact,
+        build_portfolio_report,
+        classify_portfolio_repo,
+    )
+
+    m = PortfolioManifest(policy="curated")
+
+    # 1. Verified PyPI/MCP artifact -> published_package
+    inc, tier, reason = classify_portfolio_repo(
+        full_name="rctruta/sql-benchmarks-dagster",
+        external=False,
+        topics=["portfolio"],
+        artifacts=[RepoArtifact(kind="pypi", name="sqlbenchdag", registry_url="https://pypi.org/project/sqlbenchdag/")],
+        merged_prs=0,
+        open_prs=0,
+        issues_authored=0,
+        stars=3,
+        manifest=m,
+        user_uses_portfolio_topic=True,
+    )
+    assert inc and tier == "published_package" and "pypi (sqlbenchdag)" in reason
+
+    # 2. Research repo tagged ai-security + portfolio with NO verified artifact -> portfolio_project (NOT package!)
+    inc2, tier2, _ = classify_portfolio_repo(
+        full_name="rctruta/adversarial-judgement-research",
+        external=False,
+        topics=["ai-security", "portfolio"],
+        artifacts=[],
+        merged_prs=0,
+        open_prs=0,
+        issues_authored=0,
+        stars=1,
+        manifest=m,
+        user_uses_portfolio_topic=True,
+    )
+    assert inc2 and tier2 == "portfolio_project"
+
+    # 3. Untagged course repo -> excluded in curated mode
+    inc3, tier3, _ = classify_portfolio_repo(
+        full_name="rctruta/full-stack-ml-metaflow-corise-week-4",
+        external=False,
+        topics=[],
+        artifacts=[],
+        merged_prs=0,
+        open_prs=0,
+        issues_authored=0,
+        stars=0,
+        manifest=m,
+        user_uses_portfolio_topic=True,
+    )
+    assert not inc3 and tier3 == "excluded"
+
+    # 4. Graph query respects curated exclusion, Artifact SHIPS, and never leaks external repo founding date into span
+    rl_path = tmp_path / "schema.rl"
+    with ContriberossGraph(rl_path) as g:
+        g.ensure_schema()
+        g.upsert_person("alice")
+        g.upsert_repo(
+            "duckdb/duckdb",
+            created_at="2018-06-26T00:00:00Z",
+            tier="upstream_oss",
+            inclusion_reason="upstream: 1 issue(s)",
+        )
+        g.link_contributed_to("alice", "duckdb/duckdb", external=True, first_activity="2026-12-08T00:00:00Z")
+        g.upsert_repo(
+            "alice/sbd",
+            created_at="2025-11-25T06:27:09Z",
+            tier="published_package",
+            inclusion_reason="verified artifact: pypi (sqlbenchdag)",
+        )
+        g.upsert_repo_artifact("alice/sbd", kind="pypi", name="sqlbenchdag", registry_url="https://pypi.org/project/sqlbenchdag/")
+        g.link_contributed_to("alice", "alice/sbd", external=False, first_commit_at="2025-11-25T01:28:05-05:00")
+        g.upsert_repo("alice/corise-week-1", tier="excluded", inclusion_reason="course/exercise repo")
+        g.link_contributed_to("alice", "alice/corise-week-1", external=False, first_activity="2023-10-22T00:00:00Z")
+
+        rep = build_portfolio_report(g, "alice", policy="curated")
+        assert rep.earliest_activity == "2025-11-25"  # NOT DuckDB's 2018-06-26 and NOT excluded course 2023-10-22!
+        assert len(rep.own_repos) == 1 and rep.own_repos[0].started_at.startswith("2025-11-25")
+        assert rep.own_repos[0].artifacts[0].kind == "pypi"
+        assert len(rep.excluded_repos) == 1 and rep.excluded_repos[0]["full_name"] == "alice/corise-week-1"

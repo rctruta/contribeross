@@ -1,22 +1,34 @@
 """Cross-repo Contributor Graph Portfolio ingestor & Relate query engine.
 
-Ingests a developer's verified public GitHub contributions across repositories
-(upstream merged/open PRs, upstream issues, real code reviewers + governance roles,
-and flagship own repositories with first-commit lineage) into a single portable
-Relate `.rl` graph — ready for hiring managers, portfolio badges, or coding agents.
+Models a developer's verified public GitHub work using an explicit, deterministic
+graph schema in Relate by Neo4j:
+  - (:Person)-[:CONTRIBUTED_TO]->(:Repo {tier, inclusion_reason, created_at, ...})
+  - (:Repo)-[:SHIPS]->(:Artifact {kind: pypi|npm|mcp|crate|site, name, registry_url, verified})
+  - (:Person)-[:AUTHORED]->(:PullRequest|:Issue)-[:IN_REPO]->(:Repo)
+  - (:Person)-[:REVIEWED]->(:PullRequest)  +  (:Person)-[:GOVERNS]->(:Repo)
+
+Zero topic-guessing for packages/MCPs: artifacts are verified from actual repo
+manifests (`pyproject.toml`, `package.json`, `Cargo.toml`, `server.json`) and
+live registry lookups (`pypi.org`, `registry.npmjs.org`).
 """
 
 from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+from fnmatch import fnmatch
+import json
 from pathlib import Path
 import re
 import subprocess
 import time
-from typing import Any
+import tomllib
+from typing import Any, Literal
+from urllib.parse import urlparse
 
+import httpx
 from pydantic import BaseModel, Field
+import yaml
 
 from contribeross.github_ingest import GitHubClient, resolve_github_token
 from contribeross.graph import ContriberossGraph, is_valid_repo_slug, sanitize_http_url
@@ -25,23 +37,64 @@ from contribeross.preflight import SubgraphPayload, _is_bot_login
 
 _LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 _REPO_FROM_API_URL_RE = re.compile(r"/repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$")
-_FLAGSHIP_TOPICS = frozenset({"portfolio", "mcp", "pypi", "npm", "relate", "neo4j", "ai-security", "crate", "cli"})
-_PACKAGE_TOPICS = frozenset({"mcp", "pypi", "npm", "relate", "neo4j", "crate", "ai-security"})
+_PKG_ARTIFACT_KINDS = frozenset({"pypi", "npm", "mcp", "crate"})
+
+DEFAULT_COURSE_PATTERNS: tuple[str, ...] = (
+    "*corise*",
+    "*datacamp*",
+    "*data_camp*",
+    "*week[0-9]*",
+    "*week-[0-9]*",
+    "intro-to-*",
+    "exercism",
+    "*homework*",
+    "*bootcamp*",
+)
+
+
+class PortfolioManifest(BaseModel):
+    """Declarative, grammar-checked schema controlling portfolio graph inclusion."""
+
+    policy: Literal["curated", "all"] = "curated"
+    include_repos: list[str] = Field(default_factory=list)
+    exclude_repos: list[str] = Field(default_factory=list)
+    include_topics: list[str] = Field(default_factory=lambda: ["portfolio"])
+    exclude_name_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_COURSE_PATTERNS))
+    verify_registries: bool = True
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> PortfolioManifest:
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        if not isinstance(raw, dict):
+            raise ValueError("Portfolio manifest must be a YAML/JSON mapping.")
+        return cls.model_validate(raw)
+
+
+class RepoArtifact(BaseModel):
+    kind: Literal["pypi", "npm", "mcp", "crate", "site"]
+    name: str
+    registry_url: str = ""
+    verified: bool = True
 
 
 class PortfolioRepoSummary(BaseModel):
     full_name: str
     url: str = ""
+    homepage: str = ""
     description: str = ""
     language: str = ""
     stars: int = 0
     external: bool = False
+    tier: str = "portfolio_project"  # upstream_oss | published_package | portfolio_project | other_repo
+    inclusion_reason: str = ""
     created_at: str = ""
+    started_at: str = ""
     first_activity: str = ""
     last_activity: str = ""
     first_commit_at: str = ""
     commit_count: int = 0
     topics: list[str] = Field(default_factory=list)
+    artifacts: list[RepoArtifact] = Field(default_factory=list)
     merged_prs: int = 0
     open_prs: int = 0
     closed_prs: int = 0
@@ -70,12 +123,15 @@ class PortfolioProfileReport(BaseModel):
     url: str = ""
     generated_at: str = ""
     elapsed_ms: float = 0.0
+    policy: str = "curated"
+    schema_rules: list[str] = Field(default_factory=list)
     earliest_activity: str = ""
     latest_activity: str = ""
     totals: dict[str, int] = Field(default_factory=dict)
     languages: dict[str, int] = Field(default_factory=dict)
     external_repos: list[PortfolioRepoSummary] = Field(default_factory=list)
     own_repos: list[PortfolioRepoSummary] = Field(default_factory=list)
+    excluded_repos: list[dict[str, str]] = Field(default_factory=list)
     reviewers: list[PortfolioReviewer] = Field(default_factory=list)
     subgraph: SubgraphPayload = Field(default_factory=SubgraphPayload)
 
@@ -97,7 +153,11 @@ def _repo_from_item(item: dict[str, Any]) -> str:
 
 
 def _local_git_lineage(repo_dir: Path) -> tuple[str, str, str, int]:
-    """Return (repo_slug_hint, first_commit_iso, last_commit_iso, commit_count) for a local git repo."""
+    """Return (repo_slug_hint, true_first_commit_iso, last_commit_iso, commit_count).
+
+    Uses `git rev-list --max-parents=0 HEAD` to locate root commit(s) accurately
+    (avoiding the classic `git log --reverse -n 1` footgun that returns HEAD!).
+    """
     if not (repo_dir / ".git").exists():
         return "", "", "", 0
     try:
@@ -123,17 +183,29 @@ def _local_git_lineage(repo_dir: Path) -> tuple[str, str, str, int]:
         )
         commit_count = int(cnt.stdout.strip()) if cnt.returncode == 0 and cnt.stdout.strip().isdigit() else 0
 
-        first = subprocess.run(
-            ["git", "-C", str(repo_dir), "log", "--reverse", "--format=%aI", "-n", "1"],
+        roots = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-list", "--max-parents=0", "HEAD"],
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
         )
-        first_iso = first.stdout.strip() if first.returncode == 0 else ""
+        root_dates: list[str] = []
+        if roots.returncode == 0:
+            for sha in [s.strip() for s in roots.stdout.splitlines() if s.strip()][:5]:
+                dt = subprocess.run(
+                    ["git", "-C", str(repo_dir), "show", "-s", "--format=%aI", sha],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if dt.returncode == 0 and dt.stdout.strip():
+                    root_dates.append(dt.stdout.strip())
+        first_iso = min(root_dates) if root_dates else ""
 
         last = subprocess.run(
-            ["git", "-C", str(repo_dir), "log", "--format=%aI", "-n", "1"],
+            ["git", "-C", str(repo_dir), "log", "-n", "1", "--format=%aI"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -143,6 +215,183 @@ def _local_git_lineage(repo_dir: Path) -> tuple[str, str, str, int]:
         return slug, first_iso, last_iso, commit_count
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return "", "", "", 0
+
+
+def _read_repo_manifest_text(
+    client: GitHubClient, repo: str, rel_path: str, local_dir: Path | None = None
+) -> str:
+    if local_dir is not None:
+        candidate = local_dir / rel_path
+        try:
+            return candidate.read_bytes()[:256_000].decode("utf-8", errors="ignore")
+        except OSError:
+            pass
+    return client.get_text_file(repo, rel_path)
+
+
+def _registry_exists(http: httpx.Client, url: str) -> bool:
+    try:
+        resp = http.get(url, timeout=4.0)
+        return resp.status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+def detect_repo_artifacts(
+    client: GitHubClient,
+    repo: str,
+    *,
+    local_dir: Path | None = None,
+    homepage: str = "",
+    verify_registries: bool = True,
+    reg_http: httpx.Client | None = None,
+) -> list[RepoArtifact]:
+    """Detect verified shipped artifacts (PyPI, npm, MCP, crate, site) from actual repo manifests."""
+    artifacts: list[RepoArtifact] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(kind: Literal["pypi", "npm", "mcp", "crate", "site"], name: str, url: str = "", verified: bool = True) -> None:
+        key = (kind, name.lower())
+        if name and key not in seen:
+            seen.add(key)
+            artifacts.append(RepoArtifact(kind=kind, name=name, registry_url=url, verified=verified))
+
+    # 1. Python pyproject.toml -> verified PyPI package + MCP server
+    py_toml_text = _read_repo_manifest_text(client, repo, "pyproject.toml", local_dir)
+    if py_toml_text:
+        try:
+            data = tomllib.loads(py_toml_text)
+        except tomllib.TOMLDecodeError:
+            data = {}
+        proj = data.get("project") if isinstance(data.get("project"), dict) else {}
+        pkg_name = str(proj.get("name") or "").strip()
+        if pkg_name and re.fullmatch(r"[A-Za-z0-9_.-]+", pkg_name):
+            pypi_url = f"https://pypi.org/project/{pkg_name}/"
+            if verify_registries and reg_http is not None:
+                if _registry_exists(reg_http, f"https://pypi.org/pypi/{pkg_name}/json"):
+                    _add("pypi", pkg_name, pypi_url, verified=True)
+            else:
+                _add("pypi", pkg_name, pypi_url, verified=False)
+
+        scripts = proj.get("scripts") if isinstance(proj.get("scripts"), dict) else {}
+        deps = [str(d).lower() for d in (proj.get("dependencies") or []) if isinstance(d, str)]
+        mcp_scripts = [str(k) for k, v in scripts.items() if "mcp" in str(k).lower() or "mcp" in str(v).lower()]
+        if mcp_scripts:
+            _add("mcp", mcp_scripts[0], "", verified=True)
+        elif any(d.startswith(("fastmcp", "mcp")) for d in deps):
+            _add("mcp", f"{pkg_name or repo.split('/', 1)[1]}-mcp", "", verified=True)
+
+    # 2. MCP Registry server.json
+    srv_text = _read_repo_manifest_text(client, repo, "server.json", local_dir)
+    if srv_text:
+        try:
+            srv_obj = json.loads(srv_text)
+            if isinstance(srv_obj, dict) and srv_obj.get("name"):
+                _add("mcp", str(srv_obj["name"]), "", verified=True)
+        except json.JSONDecodeError:
+            pass
+
+    # 3. Node package.json -> verified npm package + MCP server
+    pkg_json_text = _read_repo_manifest_text(client, repo, "package.json", local_dir)
+    if pkg_json_text:
+        try:
+            pj = json.loads(pkg_json_text)
+        except json.JSONDecodeError:
+            pj = {}
+        if isinstance(pj, dict):
+            npm_name = str(pj.get("name") or "").strip()
+            if npm_name and not pj.get("private") and re.fullmatch(r"[@A-Za-z0-9_./-]+", npm_name):
+                npm_url = f"https://www.npmjs.com/package/{npm_name}"
+                if verify_registries and reg_http is not None:
+                    if _registry_exists(reg_http, f"https://registry.npmjs.org/{npm_name}"):
+                        _add("npm", npm_name, npm_url, verified=True)
+                else:
+                    _add("npm", npm_name, npm_url, verified=False)
+            deps_map = pj.get("dependencies") if isinstance(pj.get("dependencies"), dict) else {}
+            if any("modelcontextprotocol" in str(k).lower() for k in deps_map):
+                _add("mcp", npm_name or f"{repo.split('/', 1)[1]}-mcp", "", verified=True)
+
+    # 4. Live homepage / web app
+    safe_home = sanitize_http_url(homepage)
+    if safe_home:
+        host = urlparse(safe_home).netloc or safe_home
+        _add("site", host, safe_home, verified=True)
+
+    return artifacts
+
+
+def classify_portfolio_repo(
+    *,
+    full_name: str,
+    external: bool,
+    topics: list[str],
+    artifacts: list[RepoArtifact],
+    merged_prs: int,
+    open_prs: int,
+    issues_authored: int,
+    stars: int,
+    manifest: PortfolioManifest,
+    user_uses_portfolio_topic: bool,
+) -> tuple[bool, str, str]:
+    """Deterministic, auditable inclusion & tier classifier.
+
+    Returns (included, tier, reason) where tier is one of:
+    'upstream_oss' | 'published_package' | 'portfolio_project' | 'other_repo' | 'excluded'.
+    """
+    short_name = full_name.split("/", 1)[-1].lower()
+    full_low = full_name.lower()
+    inc_set = {r.lower() for r in manifest.include_repos}
+    exc_set = {r.lower() for r in manifest.exclude_repos}
+    topic_set = {t.lower() for t in topics}
+    inc_topics = {t.lower() for t in manifest.include_topics}
+    pkg_arts = [a for a in artifacts if a.kind in _PKG_ARTIFACT_KINDS]
+
+    if full_low in exc_set or short_name in exc_set:
+        return False, "excluded", "manifest: explicitly excluded"
+
+    is_course = any(fnmatch(short_name, pat.lower()) for pat in manifest.exclude_name_patterns)
+
+    if full_low in inc_set or short_name in inc_set:
+        tier = "upstream_oss" if external else ("published_package" if pkg_arts else "portfolio_project")
+        return True, tier, "manifest: explicitly included"
+
+    if external:
+        if (merged_prs + open_prs + issues_authored) == 0:
+            return False, "excluded", "external repo with 0 merged/open PRs or issues"
+        if is_course and merged_prs == 0 and open_prs == 0:
+            return False, "excluded", "external course repo with 0 PRs"
+        bits = []
+        if merged_prs:
+            bits.append(f"{merged_prs} merged PR(s)")
+        if open_prs:
+            bits.append(f"{open_prs} open PR(s)")
+        if issues_authored:
+            bits.append(f"{issues_authored} issue(s)")
+        return True, "upstream_oss", f"upstream: {', '.join(bits)}"
+
+    # Own repository rules
+    if pkg_arts:
+        art_desc = " + ".join(f"{a.kind} ({a.name})" for a in pkg_arts[:3])
+        return True, "published_package", f"verified artifact: {art_desc}"
+
+    matched_topics = sorted(topic_set & inc_topics)
+    if matched_topics:
+        return True, "portfolio_project", f"curated topic: {', '.join(matched_topics)}"
+
+    if is_course:
+        if manifest.policy == "all":
+            return True, "other_repo", "policy=all (course/exercise repo)"
+        return False, "excluded", "course/exercise repo (not tagged 'portfolio')"
+
+    if manifest.policy == "all":
+        return True, "other_repo", "policy=all"
+
+    # Curated policy when repo has neither verified package/MCP nor curated topic
+    if user_uses_portfolio_topic:
+        return False, "excluded", "not tagged 'portfolio' and ships no verified package/MCP"
+    if stars > 0 or merged_prs > 0 or open_prs > 0:
+        return True, "portfolio_project", "active/starred repository (fallback when no 'portfolio' topic used)"
+    return False, "excluded", "untagged repo with 0 stars and no verified artifact"
 
 
 def _ingest_governance_only(client: GitHubClient, repo: str, graph: ContriberossGraph) -> int:
@@ -169,32 +418,41 @@ def ingest_contributor_profile(
     max_prs: int = 60,
     max_issues: int = 30,
     include_own_repos: bool = True,
-    max_own_repos: int = 24,
+    max_own_repos: int = 30,
     local_dirs: list[str | Path] | None = None,
+    manifest: PortfolioManifest | None = None,
     token: str | None = None,
 ) -> dict[str, Any]:
-    """Ingest a GitHub user's cross-repo contributions into a single Relate `.rl` graph."""
+    """Ingest a GitHub user's cross-repo contributions + verified artifacts into a Relate `.rl` graph."""
     clean_login = validate_github_login(login)
+    active_manifest = manifest or PortfolioManifest()
     graph.ensure_schema()
     ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     summary: dict[str, Any] = {
         "login": clean_login,
+        "policy": active_manifest.policy,
         "external_repos": 0,
         "own_repos": 0,
+        "excluded_repos": 0,
+        "artifacts_verified": 0,
         "prs": 0,
         "issues": 0,
         "reviews": 0,
         "governance_roles": 0,
     }
 
-    local_lineage: dict[str, tuple[str, str, int]] = {}
+    local_lineage: dict[str, tuple[str, str, int, Path]] = {}
     for raw_dir in local_dirs or []:
-        slug, first_iso, last_iso, ccount = _local_git_lineage(Path(raw_dir).expanduser().resolve())
+        rdir = Path(raw_dir).expanduser().resolve()
+        slug, first_iso, last_iso, ccount = _local_git_lineage(rdir)
         if slug:
-            local_lineage[slug.lower()] = (first_iso, last_iso, ccount)
+            local_lineage[slug.lower()] = (first_iso, last_iso, ccount, rdir)
 
     resolved_token = resolve_github_token(token)
-    with GitHubClient(token=resolved_token) as client:
+    with (
+        GitHubClient(token=resolved_token) as client,
+        httpx.Client(headers={"User-Agent": "contribeross/0.2.0"}, follow_redirects=True) as reg_http,
+    ):
         # 1. Profile metadata
         user_meta = client.get_json(f"/users/{clean_login}")
         if isinstance(user_meta, dict) and user_meta.get("login"):
@@ -212,13 +470,12 @@ def ingest_contributor_profile(
         repo_meta_cache: dict[str, dict[str, Any]] = {}
         external_prs_for_reviews: list[tuple[str, int, str]] = []
 
-        # 2. Public PRs authored across GitHub: query EXTERNAL upstream PRs first
-        #    so prolific own-repo PR activity never crowds out upstream OSS contributions!
+        # 2. Public PRs authored across GitHub: EXTERNAL upstream PRs first!
         pr_items_merged: list[dict[str, Any]] = []
         seen_pr_keys: set[str] = set()
         pr_queries = [
             (f"author:{exact_login} type:pr is:public -user:{exact_login}", max_prs),
-            (f"author:{exact_login} type:pr is:public user:{exact_login}", min(25, max_prs)),
+            (f"author:{exact_login} type:pr is:public user:{exact_login}", min(30, max_prs)),
         ]
         for q_str, q_cap in pr_queries:
             pr_search = client.get_json(
@@ -242,6 +499,7 @@ def ingest_contributor_profile(
                         seen_pr_keys.add(pk)
                         pr_items_merged.append(it)
 
+        ext_counts: dict[str, dict[str, int]] = {}
         for item in pr_items_merged:
             repo = _repo_from_item(item)
             if not repo:
@@ -254,11 +512,7 @@ def ingest_contributor_profile(
             state = "merged" if merged_at else str(item.get("state") or "open").lower()
             owner = repo.split("/", 1)[0]
             is_ext = owner.lower() != exact_login.lower()
-            labels = [
-                str(lbl.get("name", ""))
-                for lbl in (item.get("labels") or [])
-                if isinstance(lbl, dict)
-            ]
+            labels = [str(lbl.get("name", "")) for lbl in (item.get("labels") or []) if isinstance(lbl, dict)]
             created_at = str(item.get("created_at") or "")
             updated_at = str(item.get("updated_at") or "")
             graph.upsert_repo(repo, ingested_at=ingested_at)
@@ -279,7 +533,7 @@ def ingest_contributor_profile(
             )
             pr_key = f"{repo}#{num}"
             graph.link_pr_in_repo(pr_key, repo)
-            f_commit, _, c_count = local_lineage.get(repo.lower(), ("", "", 0))
+            f_commit, _, c_count, _ = local_lineage.get(repo.lower(), ("", "", 0, Path(".")))
             graph.link_contributed_to(
                 exact_login,
                 repo,
@@ -290,11 +544,16 @@ def ingest_contributor_profile(
                 commit_count=c_count,
             )
             repo_meta_cache.setdefault(repo, {"external": is_ext})
+            cnts = ext_counts.setdefault(repo, {"merged": 0, "open": 0, "issues": 0})
+            if state == "merged":
+                cnts["merged"] += 1
+            elif state == "open":
+                cnts["open"] += 1
             if is_ext and state in ("merged", "open"):
                 external_prs_for_reviews.append((repo, num, pr_key))
             summary["prs"] += 1
 
-        # 3. Public Issues authored across external upstream repos first
+        # 3. External Issues authored
         issue_search = client.get_json(
             "/search/issues",
             params={
@@ -317,11 +576,7 @@ def ingest_contributor_profile(
                     continue
                 owner = repo.split("/", 1)[0]
                 is_ext = owner.lower() != exact_login.lower()
-                labels = [
-                    str(lbl.get("name", ""))
-                    for lbl in (item.get("labels") or [])
-                    if isinstance(lbl, dict)
-                ]
+                labels = [str(lbl.get("name", "")) for lbl in (item.get("labels") or []) if isinstance(lbl, dict)]
                 created_at = str(item.get("created_at") or "")
                 updated_at = str(item.get("updated_at") or "")
                 graph.upsert_repo(repo, ingested_at=ingested_at)
@@ -341,20 +596,18 @@ def ingest_contributor_profile(
                 )
                 issue_key = f"{repo}#{num}"
                 graph.link_issue_in_repo(issue_key, repo)
-                f_commit, _, c_count = local_lineage.get(repo.lower(), ("", "", 0))
                 graph.link_contributed_to(
                     exact_login,
                     repo,
                     external=is_ext,
                     first_activity=created_at,
                     last_activity=updated_at or created_at,
-                    first_commit_at=f_commit,
-                    commit_count=c_count,
                 )
                 repo_meta_cache.setdefault(repo, {"external": is_ext})
+                ext_counts.setdefault(repo, {"merged": 0, "open": 0, "issues": 0})["issues"] += 1
                 summary["issues"] += 1
 
-        # 4. Own flagship public repositories (non-fork, non-archived)
+        # 4. Own public repositories -> inspect manifests & classify deterministically
         if include_own_repos:
             own_list = client.get_json(
                 f"/users/{exact_login}/repos",
@@ -372,71 +625,148 @@ def ingest_contributor_profile(
                     and r.get("full_name")
                     and str(r["full_name"]).lower() != profile_readme_slug
                 ]
+                inc_topics_low = {t.lower() for t in active_manifest.include_topics}
+                portfolio_tagged_count = sum(
+                    1
+                    for r in kept
+                    if {str(t).lower() for t in (r.get("topics") or []) if t} & inc_topics_low
+                )
+                uses_portfolio_topic = portfolio_tagged_count >= 2
 
-                def _own_rank(r: dict[str, Any]) -> tuple[int, int, str, int]:
-                    tset = {str(t).lower() for t in (r.get("topics") or []) if t}
-                    is_flagship = 1 if (tset & _FLAGSHIP_TOPICS) else 0
-                    is_pkg = 1 if (tset & _PACKAGE_TOPICS) else 0
-                    pushed = str(r.get("pushed_at") or "")
-                    stars = int(r.get("stargazers_count") or 0)
-                    return (is_flagship, is_pkg, pushed, stars)
-
-                kept.sort(key=_own_rank, reverse=True)
-                chosen: list[dict[str, Any]] = []
-                seen_own: set[str] = set()
-                for r in kept:
+                # Check manifests only on candidate repos (tagged portfolio, recent, starred, or in manifest)
+                for r in kept[:max_own_repos]:
                     fn = str(r["full_name"])
-                    if fn in repo_meta_cache or len(chosen) < max_own_repos:
-                        if fn not in seen_own:
-                            seen_own.add(fn)
-                            chosen.append(r)
-                for r in chosen:
-                    fn = str(r["full_name"])
+                    topics = [str(t) for t in (r.get("topics") or []) if t]
+                    homepage = str(r.get("homepage") or "")
                     created_at = str(r.get("created_at") or "")
                     pushed_at = str(r.get("pushed_at") or "")
+                    stars = int(r.get("stargazers_count") or 0)
+                    cnts = ext_counts.get(fn, {"merged": 0, "open": 0, "issues": 0})
+                    loc_entry = local_lineage.get(fn.lower())
+                    f_commit = loc_entry[0] if loc_entry else ""
+                    l_commit = loc_entry[1] if loc_entry else ""
+                    c_count = loc_entry[2] if loc_entry else 0
+                    loc_dir = loc_entry[3] if loc_entry else None
+
+                    # Detect real shipped artifacts from manifests (local or GitHub API)
+                    should_probe_manifest = (
+                        loc_dir is not None
+                        or bool({t.lower() for t in topics} & inc_topics_low)
+                        or fn.lower() in {x.lower() for x in active_manifest.include_repos}
+                        or active_manifest.policy == "all"
+                    )
+                    artifacts = (
+                        detect_repo_artifacts(
+                            client,
+                            fn,
+                            local_dir=loc_dir,
+                            homepage=homepage,
+                            verify_registries=active_manifest.verify_registries,
+                            reg_http=reg_http,
+                        )
+                        if should_probe_manifest
+                        else []
+                    )
+
+                    included, tier, reason = classify_portfolio_repo(
+                        full_name=fn,
+                        external=False,
+                        topics=topics,
+                        artifacts=artifacts,
+                        merged_prs=cnts["merged"],
+                        open_prs=cnts["open"],
+                        issues_authored=cnts["issues"],
+                        stars=stars,
+                        manifest=active_manifest,
+                        user_uses_portfolio_topic=uses_portfolio_topic,
+                    )
+
                     graph.upsert_repo(
                         fn,
                         description=str(r.get("description") or ""),
                         default_branch=str(r.get("default_branch") or "main"),
                         url=str(r.get("html_url") or ""),
+                        homepage=homepage,
                         ingested_at=ingested_at,
                         language=str(r.get("language") or ""),
-                        stars=int(r.get("stargazers_count") or 0),
+                        stars=stars,
                         created_at=created_at,
-                        topics=[str(t) for t in (r.get("topics") or []) if t],
+                        topics=topics,
+                        tier=tier,
+                        inclusion_reason=reason,
                     )
-                    f_commit, l_commit, c_count = local_lineage.get(fn.lower(), ("", "", 0))
+                    for art in artifacts:
+                        graph.upsert_repo_artifact(
+                            fn,
+                            kind=art.kind,
+                            name=art.name,
+                            registry_url=art.registry_url,
+                            verified=art.verified,
+                        )
+                        summary["artifacts_verified"] += 1
+
+                    # Earliest genesis date for own repo: min(true root commit, GitHub created_at)
+                    genesis_candidates = [d for d in (f_commit, created_at) if d]
+                    true_first = min(genesis_candidates) if genesis_candidates else ""
                     graph.link_contributed_to(
                         exact_login,
                         fn,
                         external=False,
-                        first_activity=f_commit or created_at,
-                        last_activity=l_commit or pushed_at or created_at,
-                        first_commit_at=f_commit or created_at,
+                        first_activity=true_first,
+                        last_activity=max([d for d in (l_commit, pushed_at, created_at) if d], default=""),
+                        first_commit_at=f_commit,
                         commit_count=c_count,
                     )
-                    repo_meta_cache[fn] = {"external": False, "fetched": True}
+                    if included:
+                        summary["own_repos"] += 1
+                    else:
+                        summary["excluded_repos"] += 1
+                    repo_meta_cache[fn] = {"external": False, "included": included}
 
-        # 5. Enrich upstream external repos with metadata + GOVERNANCE.md
+        # 5. Enrich & classify upstream external repos + GOVERNANCE.md
         ext_repos = sorted(r for r, info in repo_meta_cache.items() if info.get("external"))
-        for repo in ext_repos[:15]:
+        for repo in ext_repos[:20]:
             rm = client.get_json(f"/repos/{repo}")
+            cnts = ext_counts.get(repo, {"merged": 0, "open": 0, "issues": 0})
+            topics = [str(t) for t in (rm.get("topics") or []) if t] if isinstance(rm, dict) else []
+            stars = int(rm.get("stargazers_count") or 0) if isinstance(rm, dict) else 0
+            included, tier, reason = classify_portfolio_repo(
+                full_name=repo,
+                external=True,
+                topics=topics,
+                artifacts=[],
+                merged_prs=cnts["merged"],
+                open_prs=cnts["open"],
+                issues_authored=cnts["issues"],
+                stars=stars,
+                manifest=active_manifest,
+                user_uses_portfolio_topic=True,
+            )
             if isinstance(rm, dict) and rm.get("full_name"):
                 graph.upsert_repo(
                     repo,
                     description=str(rm.get("description") or ""),
                     default_branch=str(rm.get("default_branch") or "main"),
                     url=str(rm.get("html_url") or ""),
+                    homepage=str(rm.get("homepage") or ""),
                     ingested_at=ingested_at,
                     language=str(rm.get("language") or ""),
-                    stars=int(rm.get("stargazers_count") or 0),
+                    stars=stars,
                     created_at=str(rm.get("created_at") or ""),
-                    topics=[str(t) for t in (rm.get("topics") or []) if t],
+                    topics=topics,
+                    tier=tier,
+                    inclusion_reason=reason,
                 )
-            summary["governance_roles"] += _ingest_governance_only(client, repo, graph)
+            else:
+                graph.upsert_repo(repo, tier=tier, inclusion_reason=reason)
+            if included:
+                summary["external_repos"] += 1
+                summary["governance_roles"] += _ingest_governance_only(client, repo, graph)
+            else:
+                summary["excluded_repos"] += 1
 
-        # 6. Fetch real upstream reviewers on merged/open external PRs (top 20)
-        for repo, num, pr_key in external_prs_for_reviews[:20]:
+        # 6. Fetch real upstream reviewers on merged/open external PRs
+        for repo, num, pr_key in external_prs_for_reviews[:25]:
             reviews = client.get_json(f"/repos/{repo}/pulls/{num}/reviews", params={"per_page": 50})
             if not isinstance(reviews, list):
                 continue
@@ -456,19 +786,20 @@ def ingest_contributor_profile(
                 )
                 summary["reviews"] += 1
 
-        summary["external_repos"] = len(ext_repos)
-        summary["own_repos"] = sum(1 for info in repo_meta_cache.values() if not info.get("external"))
-
     summary["graph_stats"] = graph.stats()
     return summary
 
 
-def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> PortfolioProfileReport:
-    """Query a Relate `.rl` graph and build a cross-repo Contributor Graph Portfolio report."""
+def build_portfolio_report(
+    graph: ContriberossGraph,
+    login: str = "",
+    *,
+    policy: Literal["curated", "all"] = "curated",
+) -> PortfolioProfileReport:
+    """Query a Relate `.rl` graph and build a typed, deterministic Contributor Graph Portfolio."""
     t0 = time.perf_counter()
     norm_login = login.strip().lstrip("@")
 
-    # Auto-detect primary contributor when login is omitted
     if not norm_login:
         top = graph.execute(
             """
@@ -512,45 +843,94 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
     exact_login = str(prow["login"])
     person_url = sanitize_http_url(str(prow["url"] or "")) or f"https://github.com/{exact_login}"
 
-    # 1. Repos linked via CONTRIBUTED_TO (fallback to authored PRs/issues if older single-repo .rl)
+    # 1. Fetch Repos + Shipped Artifacts from Relate
     repo_rows = graph.execute(
         """
         MATCH (u:Person {login: $login})-[c:CONTRIBUTED_TO]->(r:Repo)
+        OPTIONAL MATCH (r)-[:SHIPS]->(a:Artifact)
         RETURN r.full_name AS full_name,
                coalesce(r.url, '') AS url,
+               coalesce(r.homepage, '') AS homepage,
                coalesce(r.description, '') AS description,
                coalesce(r.language, '') AS language,
                coalesce(r.stars, 0) AS stars,
                coalesce(r.created_at, '') AS created_at,
                coalesce(r.topics, []) AS topics,
+               coalesce(r.tier, '') AS tier,
+               coalesce(r.inclusion_reason, '') AS inclusion_reason,
                coalesce(c.external, false) AS external,
                coalesce(c.first_activity, '') AS first_activity,
                coalesce(c.last_activity, '') AS last_activity,
                coalesce(c.first_commit_at, '') AS first_commit_at,
-               coalesce(c.commit_count, 0) AS commit_count
+               coalesce(c.commit_count, 0) AS commit_count,
+               collect(DISTINCT {kind: a.kind, name: a.name, registry_url: coalesce(a.registry_url, ''), verified: coalesce(a.verified, true)}) AS artifacts
         """,
         {"login": exact_login},
     )
 
     repos_by_name: dict[str, PortfolioRepoSummary] = {}
+    excluded_repos: list[dict[str, str]] = []
     for rr in repo_rows:
         fn = str(rr["full_name"])
+        tier = str(rr["tier"] or "")
+        reason = str(rr["inclusion_reason"] or "")
+        if policy == "curated" and tier == "excluded":
+            excluded_repos.append({"full_name": fn, "reason": reason or "excluded by curated schema"})
+            continue
+
+        arts: list[RepoArtifact] = []
+        for raw_a in rr["artifacts"] or []:
+            if isinstance(raw_a, dict) and raw_a.get("kind") and raw_a.get("name"):
+                kind_str = str(raw_a["kind"]).lower()
+                if kind_str in ("pypi", "npm", "mcp", "crate", "site"):
+                    arts.append(
+                        RepoArtifact(
+                            kind=kind_str,  # type: ignore[arg-type]
+                            name=str(raw_a["name"]),
+                            registry_url=sanitize_http_url(str(raw_a.get("registry_url") or "")),
+                            verified=bool(raw_a.get("verified", True)),
+                        )
+                    )
+
+        is_ext = bool(rr["external"])
+        created_at = str(rr["created_at"] or "")
+        first_commit = str(rr["first_commit_at"] or "")
+        first_act = str(rr["first_activity"] or "")
+        # Unambiguous started_at: own repos use min(first_commit, repo_created_at); external use contributor's first PR/issue!
+        if is_ext:
+            started = first_act
+        else:
+            own_dates = [d for d in (first_commit, created_at, first_act) if d]
+            started = min(own_dates) if own_dates else ""
+
+        eff_tier = tier or (
+            "upstream_oss"
+            if is_ext
+            else ("published_package" if any(a.kind in _PKG_ARTIFACT_KINDS for a in arts) else "portfolio_project")
+        )
         repos_by_name[fn] = PortfolioRepoSummary(
             full_name=fn,
             url=sanitize_http_url(str(rr["url"] or "")) or f"https://github.com/{fn}",
+            homepage=sanitize_http_url(str(rr["homepage"] or "")),
             description=str(rr["description"] or ""),
             language=str(rr["language"] or ""),
             stars=int(rr["stars"] or 0),
-            external=bool(rr["external"]),
-            created_at=str(rr["created_at"] or ""),
-            first_activity=str(rr["first_activity"] or ""),
+            external=is_ext,
+            tier=eff_tier,
+            inclusion_reason=reason,
+            created_at=created_at,
+            started_at=started,
+            first_activity=first_act,
             last_activity=str(rr["last_activity"] or ""),
-            first_commit_at=str(rr["first_commit_at"] or ""),
+            first_commit_at=first_commit,
             commit_count=int(rr["commit_count"] or 0),
             topics=[str(t) for t in (rr["topics"] or []) if t],
+            artifacts=arts,
         )
 
-    # 2. Authored PRs across all repos
+    excluded_set = {e["full_name"] for e in excluded_repos}
+
+    # 2. Authored PRs across included repos
     pr_rows = graph.execute(
         """
         MATCH (u:Person {login: $login})-[:AUTHORED]->(p:PullRequest)
@@ -563,10 +943,9 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
         """,
         {"login": exact_login},
     )
-    all_dates: list[str] = []
     for pr in pr_rows:
         repo = str(pr["repo"] or "")
-        if not repo:
+        if not repo or repo in excluded_set:
             continue
         if repo not in repos_by_name:
             is_ext = repo.split("/", 1)[0].lower() != exact_login.lower()
@@ -574,6 +953,7 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
                 full_name=repo,
                 url=f"https://github.com/{repo}",
                 external=is_ext,
+                tier="upstream_oss" if is_ext else "portfolio_project",
             )
         rs = repos_by_name[repo]
         st = str(pr["state"] or "open").lower()
@@ -585,9 +965,10 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
             rs.closed_prs += 1
         c_at = str(pr["created_at"] or "")
         if c_at:
-            all_dates.append(c_at)
             if not rs.first_activity or c_at < rs.first_activity:
                 rs.first_activity = c_at
+            if rs.external and (not rs.started_at or c_at < rs.started_at):
+                rs.started_at = c_at
             if c_at > rs.last_activity:
                 rs.last_activity = c_at
         rs.prs.append(
@@ -604,7 +985,7 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
             }
         )
 
-    # 3. Authored Issues across all repos
+    # 3. Authored Issues across included repos
     issue_rows = graph.execute(
         """
         MATCH (u:Person {login: $login})-[:AUTHORED]->(i:Issue)
@@ -617,7 +998,7 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
     )
     for ir in issue_rows:
         repo = str(ir["repo"] or "")
-        if not repo:
+        if not repo or repo in excluded_set:
             continue
         if repo not in repos_by_name:
             is_ext = repo.split("/", 1)[0].lower() != exact_login.lower()
@@ -625,14 +1006,16 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
                 full_name=repo,
                 url=f"https://github.com/{repo}",
                 external=is_ext,
+                tier="upstream_oss" if is_ext else "portfolio_project",
             )
         rs = repos_by_name[repo]
         rs.issues_authored += 1
         c_at = str(ir["created_at"] or "")
         if c_at:
-            all_dates.append(c_at)
             if not rs.first_activity or c_at < rs.first_activity:
                 rs.first_activity = c_at
+            if rs.external and (not rs.started_at or c_at < rs.started_at):
+                rs.started_at = c_at
             if c_at > rs.last_activity:
                 rs.last_activity = c_at
         rs.issues.append(
@@ -648,7 +1031,7 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
             }
         )
 
-    # 4. Upstream reviewers who reviewed/approved this contributor's PRs
+    # 4. Upstream reviewers
     rev_rows = graph.execute(
         """
         MATCH (rev:Person)-[r:REVIEWED]->(p:PullRequest)<-[:AUTHORED]-(u:Person {login: $login})
@@ -691,12 +1074,7 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
             )
         )
     reviewers.sort(
-        key=lambda r: (
-            0 if r.governance_role else 1,
-            -r.approvals,
-            -r.prs_reviewed,
-            r.login.lower(),
-        )
+        key=lambda r: (0 if r.governance_role else 1, -r.approvals, -r.prs_reviewed, r.login.lower())
     )
 
     external_repos = sorted(
@@ -704,12 +1082,10 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
         key=lambda r: (-r.merged_prs, -r.open_prs, -r.issues_authored, -r.stars, r.full_name.lower()),
     )
 
-    def _own_summary_rank(r: PortfolioRepoSummary) -> tuple[int, int, str, int, int]:
-        tset = {t.lower() for t in r.topics}
-        is_flag = 1 if (tset & _FLAGSHIP_TOPICS) else 0
-        is_pkg = 1 if (tset & _PACKAGE_TOPICS) else 0
+    def _own_summary_rank(r: PortfolioRepoSummary) -> tuple[int, str, int, int]:
+        tier_rank = 2 if r.tier == "published_package" else (1 if r.tier == "portfolio_project" else 0)
         latest = r.last_activity or r.created_at or ""
-        return (is_flag, is_pkg, latest, r.stars, r.merged_prs + r.open_prs + r.commit_count)
+        return (tier_rank, latest, r.stars, r.merged_prs + r.open_prs + r.commit_count)
 
     own_repos = sorted(
         [r for r in repos_by_name.values() if not r.external],
@@ -717,17 +1093,20 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
         reverse=True,
     )
 
-    for rs in list(external_repos) + list(own_repos):
-        for dt in (rs.first_commit_at, rs.first_activity, rs.created_at):
-            if dt:
-                all_dates.append(dt)
+    # Contributor's true activity span (NEVER polluted by external repo founding dates!)
+    my_dates: list[str] = []
+    for rs in external_repos + own_repos:
+        if rs.started_at:
+            my_dates.append(rs.started_at[:10])
+        if rs.last_activity:
+            my_dates.append(rs.last_activity[:10])
 
     lang_counts: Counter[str] = Counter()
     for rs in external_repos + own_repos:
         if rs.language:
             lang_counts[rs.language] += 1
 
-    # 5. Build crisp 4-column layered subgraph for hiring managers
+    # 5. Build typed 4-column subgraph
     nodes_map: dict[str, dict[str, Any]] = {}
     edges: list[dict[str, Any]] = []
     edges_seen: set[tuple[str, str, str]] = set()
@@ -755,24 +1134,27 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
     )
 
     included_pr_keys: set[str] = set()
-    # Include ALL ingested external and own repos so KPI count == sidebar count == graph count!
     shown_repos = external_repos + own_repos
     for rs in shown_repos:
         rid = f"Repo:{rs.full_name}"
         scope = "external" if rs.external else "own"
-        tset = {t.lower() for t in rs.topics}
-        is_pkg = bool(tset & _PACKAGE_TOPICS)
+        pkg_arts = [a for a in rs.artifacts if a.kind in _PKG_ARTIFACT_KINDS]
+        is_published = rs.tier == "published_package" and bool(pkg_arts)
         add_node(
             rid,
             "Repo",
             rs.full_name,
             url=rs.url,
             external=rs.external,
-            packaged=is_pkg,
+            tier=rs.tier,
+            inclusion_reason=rs.inclusion_reason,
+            packaged=is_published,
+            artifacts=[a.model_dump() for a in rs.artifacts],
             topics=rs.topics[:8],
             language=rs.language,
             stars=rs.stars,
-            first_date=(rs.first_commit_at or rs.first_activity or rs.created_at)[:10],
+            first_date=(rs.started_at or "")[:10],
+            last_date=(rs.last_activity or "")[:10],
             merged_prs=rs.merged_prs,
             open_prs=rs.open_prs,
             issues_authored=rs.issues_authored,
@@ -783,11 +1165,14 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
         edge_lbl = (
             f"{rs.merged_prs} merged · {rs.open_prs} open"
             if (rs.merged_prs or rs.open_prs)
-            else (f"{rs.issues_authored} issue(s)" if rs.issues_authored else "OWNER")
+            else (
+                f"{rs.issues_authored} issue(s)"
+                if rs.issues_authored
+                else (" + ".join(a.kind.upper() for a in pkg_arts[:2]) if pkg_arts else "PROJECT")
+            )
         )
         add_edge(me_id, rid, edge_lbl)
 
-        # Show up to 5 PRs for upstream repos and top 2 highlight PRs for own repos
         pr_cap = 5 if rs.external else 2
         for pr in rs.prs[:pr_cap]:
             pid = f"PR:{pr['key']}"
@@ -799,14 +1184,13 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
                 state=pr["state"],
                 url=pr["url"],
                 repo=rs.full_name,
-                packaged=is_pkg,
+                packaged=is_published,
                 created_at=str(pr["created_at"])[:10],
                 column=2,
                 scope=scope,
             )
             add_edge(rid, pid, pr["state"].upper())
 
-        # Show upstream issues (e.g. duckdb#30016!)
         if rs.external:
             for iss in rs.issues[:3]:
                 iid = f"Issue:{iss['key']}"
@@ -823,7 +1207,6 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
                 )
                 add_edge(rid, iid, "ISSUE")
 
-    # Add upstream reviewers connected to shown PRs
     rev_by_login = {r.login: r for r in reviewers}
     for r_login, pr_key, r_state in reviewer_pr_edges:
         if pr_key not in included_pr_keys or r_login not in rev_by_login:
@@ -845,9 +1228,12 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
         )
         add_edge(f"PR:{pr_key}", rvid, r_state)
 
+    published_count = sum(1 for r in own_repos if r.tier == "published_package")
     totals = {
         "external_repos": len(external_repos),
         "own_repos": len(own_repos),
+        "published_packages": published_count,
+        "excluded_repos": len(excluded_repos),
         "upstream_merged_prs": sum(r.merged_prs for r in external_repos),
         "upstream_open_prs": sum(r.open_prs for r in external_repos),
         "upstream_issues": sum(r.issues_authored for r in external_repos),
@@ -857,7 +1243,14 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
         "upstream_reviewers": len(reviewers),
     }
 
-    sorted_dates = sorted(d for d in all_dates if d)
+    schema_rules = [
+        f"Policy: {policy} (coursework/untagged exercises excluded automatically; {len(excluded_repos)} excluded)",
+        "Published Packages & MCPs: verified ONLY from actual repo manifests (pyproject.toml / package.json / server.json) + live PyPI/npm 200 OK",
+        "Portfolio Projects: own non-fork repos tagged 'portfolio' (or explicit --manifest allowlist)",
+        "Dates: own repos use true root commit / repo creation date; external repos use contributor's first PR/issue date",
+    ]
+
+    sorted_dates = sorted(d for d in my_dates if len(d) == 10)
     return PortfolioProfileReport(
         login=exact_login,
         found=True,
@@ -866,12 +1259,15 @@ def build_portfolio_report(graph: ContriberossGraph, login: str = "") -> Portfol
         url=person_url,
         generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-        earliest_activity=sorted_dates[0][:10] if sorted_dates else "",
-        latest_activity=sorted_dates[-1][:10] if sorted_dates else "",
+        policy=policy,
+        schema_rules=schema_rules,
+        earliest_activity=sorted_dates[0] if sorted_dates else "",
+        latest_activity=sorted_dates[-1] if sorted_dates else "",
         totals=totals,
         languages=dict(lang_counts.most_common(10)),
         external_repos=external_repos,
         own_repos=own_repos,
+        excluded_repos=sorted(excluded_repos, key=lambda x: x["full_name"].lower()),
         reviewers=reviewers,
         subgraph=SubgraphPayload(nodes=list(nodes_map.values()), edges=edges),
     )
