@@ -629,3 +629,29 @@ def test_mcp_server_tools_live(tmp_path: Path) -> None:
             assert tr_payload["total_open_issues"] == 1
 
     asyncio.run(_run())
+
+
+def test_sync_release_version_script(tmp_path: Path) -> None:
+    """Verify stdlib-only release version syncer updates both manifests and rejects bad tags."""
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "sync_release_version.py"
+    spec = importlib.util.spec_from_file_location("sync_release_version", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod.parse_version("v0.1.0") == "0.1.0"
+    assert mod.parse_version("1.2.3rc1") == "1.2.3rc1"
+    with pytest.raises(ValueError):
+        mod.parse_version("not-a-version")
+
+    (tmp_path / "src" / "contribeross").mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "contribeross"\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "src" / "contribeross" / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+
+    changes = mod.sync_versions("v0.2.0", root=tmp_path)
+    assert len(changes) == 2
+    assert 'version = "0.2.0"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
+    assert '__version__ = "0.2.0"' in (tmp_path / "src" / "contribeross" / "__init__.py").read_text(encoding="utf-8")
+    assert mod.sync_versions("0.2.0", root=tmp_path) == []
