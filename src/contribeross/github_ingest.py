@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from contribeross.graph import ContriberossGraph, normalize_repo_path
+from contribeross.graph import ContriberossGraph, is_valid_repo_slug, normalize_repo_path
 from contribeross.local_scanner import (
     classify_file,
     parse_codeowners,
@@ -27,6 +28,83 @@ _MENTION_NUM_RE = re.compile(r"(?<![A-Za-z0-9/])#(\d+)\b")
 _FILE_MENTION_RE = re.compile(
     r"""(?:^|[\s`(\["'])(\.?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:py|rs|yml|yaml|toml|md|sh|js|ts|sql))\b"""
 )
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d{1,7})(?:,(\d{1,7}))? \+\d{1,7}(?:,\d{1,7})? @@")
+_CLAIM_PHRASE_RE = re.compile(
+    r"\b(?:local patch|have a (?:fix|patch)|working on (?:this|a fix|a pr)|"
+    r"open(?:ing|ed)? a pr|like to open a pr|taking this|i['’]?ll (?:fix|work on|take) this)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_claim_signals(comments: list[dict[str, Any]]) -> list[str]:
+    """Detect informal contributor claim phrases in issue comments (e.g. 'have a local patch')."""
+    signals: list[str] = []
+    seen_authors: set[str] = set()
+    for cm in comments:
+        if not isinstance(cm, dict):
+            continue
+        body = str(cm.get("body") or "")
+        match = _CLAIM_PHRASE_RE.search(body)
+        if not match:
+            continue
+        user = cm.get("user") or {}
+        login = str(user.get("login") or "contributor").strip()
+        if login in seen_authors:
+            continue
+        seen_authors.add(login)
+        signals.append(f"@{login} commented: '{match.group(0)}'")
+        if len(signals) >= 5:
+            break
+    return signals
+
+
+def extract_patch_hunks(patch: str, max_hunks: int = 24) -> list[str]:
+    """Extract base-file edited line ranges (e.g. ['35', '371-385']) from a unified diff patch."""
+    if not patch:
+        return []
+    ranges: list[tuple[int, int]] = []
+    cur_old_line: int | None = None
+    cur_header_range: tuple[int, int] | None = None
+    cur_changed: list[int] = []
+
+    def _flush() -> None:
+        if cur_changed:
+            ranges.append((min(cur_changed), max(cur_changed)))
+        elif cur_header_range is not None:
+            ranges.append(cur_header_range)
+
+    for line in patch.splitlines():
+        m = _HUNK_HEADER_RE.match(line)
+        if m:
+            _flush()
+            if len(ranges) >= max_hunks:
+                break
+            old_start = int(m.group(1))
+            old_count = int(m.group(2)) if m.group(2) is not None else 1
+            cur_old_line = old_start
+            cur_header_range = (old_start, old_start + max(old_count - 1, 0))
+            cur_changed = []
+            continue
+        if cur_old_line is None or not line:
+            continue
+        prefix = line[0]
+        if prefix == " ":
+            cur_old_line += 1
+        elif prefix == "-":
+            cur_changed.append(cur_old_line)
+            cur_old_line += 1
+        elif prefix == "+":
+            cur_changed.append(cur_old_line)
+        elif prefix == "\\":
+            continue
+
+    if len(ranges) < max_hunks:
+        _flush()
+
+    out: list[str] = []
+    for lo, hi in ranges[:max_hunks]:
+        out.append(str(lo) if lo == hi else f"{lo}-{hi}")
+    return out
 
 
 def resolve_github_token(explicit_token: str | None = None) -> str:
@@ -171,8 +249,11 @@ def ingest_repository(
     token: str | None = None,
 ) -> dict[str, Any]:
     """Ingest a GitHub repository (plus optional local checkout) into a Relate `.rl` graph."""
+    if not is_valid_repo_slug(repo):
+        raise ValueError(f"Invalid GitHub repository slug {repo!r}; expected 'owner/repo'.")
     graph.ensure_schema()
     summary: dict[str, Any] = {"repo": repo, "prs": 0, "issues": 0, "reviews": 0}
+    ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     if local_repo is not None:
         summary["local"] = scan_local_repo(
@@ -185,15 +266,16 @@ def ingest_repository(
     resolved_token = resolve_github_token(token)
     with GitHubClient(token=resolved_token) as client:
         meta = client.get_json(f"/repos/{repo}")
-        if isinstance(meta, dict):
-            graph.upsert_repo(
-                repo,
-                description=str(meta.get("description") or ""),
-                default_branch=str(meta.get("default_branch") or "main"),
-                url=str(meta.get("html_url") or f"https://github.com/{repo}"),
-            )
-        else:
-            graph.upsert_repo(repo)
+        default_branch = str(meta.get("default_branch") or "main") if isinstance(meta, dict) else "main"
+        repo_desc = str(meta.get("description") or "") if isinstance(meta, dict) else ""
+        repo_url = str(meta.get("html_url") or f"https://github.com/{repo}") if isinstance(meta, dict) else ""
+        graph.upsert_repo(
+            repo,
+            description=repo_desc,
+            default_branch=default_branch,
+            url=repo_url,
+            ingested_at=ingested_at,
+        )
 
         # 1. Fetch Issues (excluding PRs)
         issues_by_num: dict[int, dict[str, Any]] = {}
@@ -215,34 +297,60 @@ def ingest_repository(
                     if len(issues_by_num) >= max_issues:
                         break
 
-        for num in extra_issues or []:
+        extra_issue_set = {int(n) for n in (extra_issues or [])}
+        for num in extra_issue_set:
             if num not in issues_by_num:
                 item = client.get_json(f"/repos/{repo}/issues/{num}")
                 if isinstance(item, dict) and "pull_request" not in item:
                     issues_by_num[num] = item
 
         issue_refs_pending: list[tuple[str, set[int]]] = []
+        comment_fetches = 0
         for num, item in issues_by_num.items():
             body = str(item.get("body") or "")
+            comment_count = int(item.get("comments") or 0)
+            comment_texts: list[str] = []
+            claim_signals: list[str] = []
+            should_fetch_comments = comment_count > 0 and (
+                num in extra_issue_set
+                or (str(item.get("state") or "").lower() == "open" and comment_fetches < 15)
+            )
+            if should_fetch_comments:
+                comments = client.get_json(f"/repos/{repo}/issues/{num}/comments", params={"per_page": 15})
+                comment_fetches += 1
+                if isinstance(comments, list):
+                    claim_signals = extract_claim_signals(comments)
+                    for cm in comments:
+                        if isinstance(cm, dict) and cm.get("body"):
+                            comment_texts.append(str(cm["body"]))
+            combined_text = "\n\n".join([body, *comment_texts]) if comment_texts else body
             user = item.get("user") or {}
             labels = [str(lbl.get("name", "")) for lbl in (item.get("labels") or []) if isinstance(lbl, dict)]
+            assignees = [
+                str(a.get("login") or "")
+                for a in (item.get("assignees") or [])
+                if isinstance(a, dict) and a.get("login")
+            ]
             graph.upsert_issue(
                 repo=repo,
                 number=num,
                 title=str(item.get("title") or ""),
                 state=str(item.get("state") or "open"),
-                body=body,
+                body=combined_text,
                 labels=labels,
                 url=str(item.get("html_url") or ""),
                 created_at=str(item.get("created_at") or ""),
                 updated_at=str(item.get("updated_at") or ""),
                 author=str(user.get("login") or ""),
                 author_association=str(item.get("author_association") or ""),
+                assignees=assignees,
+                comment_count=comment_count,
+                claim_signals=claim_signals,
             )
             issue_key = f"{repo}#{num}"
-            closed_refs, mention_refs = extract_issue_refs(body)
-            issue_refs_pending.append((issue_key, closed_refs | mention_refs))
-            for fp in extract_mentioned_files(body):
+            closed_refs, mention_refs = extract_issue_refs(combined_text)
+            issue_refs_pending.append((issue_key, (closed_refs | mention_refs) - {num}))
+            for fp in extract_mentioned_files(combined_text):
                 lang, cat = classify_file(fp)
                 graph.upsert_file(fp, language=lang, category=cat)
                 graph.link_issue_mentions_file(issue_key, fp)
@@ -250,16 +358,28 @@ def ingest_repository(
 
         # 2. Fetch Pull Requests (open prioritized, then recent merged/closed)
         prs_by_num: dict[int, dict[str, Any]] = {}
+        open_prs_truncated = False
         if max_prs > 0:
             open_prs = client.get_json(
                 f"/repos/{repo}/pulls",
                 params={"state": "open", "sort": "updated", "direction": "desc", "per_page": min(100, max_prs)},
             )
             if isinstance(open_prs, list):
+                if len(open_prs) >= max_prs:
+                    open_prs_truncated = True
                 for pr in open_prs:
                     prs_by_num[int(pr["number"])] = pr
                     if len(prs_by_num) >= max_prs:
                         break
+        if open_prs_truncated:
+            graph.upsert_repo(
+                repo,
+                description=repo_desc,
+                default_branch=default_branch,
+                url=repo_url,
+                ingested_at=ingested_at,
+                open_prs_truncated=True,
+            )
             if len(prs_by_num) < max_prs:
                 closed_prs = client.get_json(
                     f"/repos/{repo}/pulls",
@@ -296,6 +416,8 @@ def ingest_repository(
                         file_paths.append(str(f_item["filename"]))
                         file_entries.append(f_item)
 
+            base_obj = pr.get("base")
+            base_ref = str(base_obj.get("ref") or "") if isinstance(base_obj, dict) else ""
             graph.upsert_pr(
                 repo=repo,
                 number=num,
@@ -310,6 +432,7 @@ def ingest_repository(
                 author=str(user.get("login") or ""),
                 author_association=str(pr.get("author_association") or ""),
                 draft=bool(pr.get("draft", False)),
+                base_ref=base_ref,
                 files=file_paths,
             )
             pr_key = f"{repo}#{num}"
@@ -317,12 +440,14 @@ def ingest_repository(
                 fp = str(f_item["filename"])
                 lang, cat = classify_file(fp)
                 graph.upsert_file(fp, language=lang, category=cat)
+                hunks = extract_patch_hunks(str(f_item.get("patch") or ""))
                 graph.link_pr_touches(
                     pr_key,
                     fp,
                     additions=int(f_item.get("additions") or 0),
                     deletions=int(f_item.get("deletions") or 0),
                     status=str(f_item.get("status") or "modified"),
+                    hunks=hunks,
                 )
 
             reviews = client.get_json(f"/repos/{repo}/pulls/{num}/reviews", params={"per_page": 100})

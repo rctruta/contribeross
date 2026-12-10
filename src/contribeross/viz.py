@@ -94,7 +94,12 @@ def render_subgraph_html(
         "verdict": verdict,
         "reasons": reasons or [],
     }
-    safe_json = json.dumps(payload, ensure_ascii=True).replace("</", "<\\/")
+    safe_json = (
+        json.dumps(payload, ensure_ascii=True)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
     safe_title = html.escape(title)
     safe_verdict = html.escape(verdict)
 

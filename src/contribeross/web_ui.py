@@ -718,6 +718,13 @@ function renderActionableConflictCard(c, myPrNum) {
       const tr = document.createElement("tr");
       const tdPath = document.createElement("td");
       tdPath.appendChild(makeFileChip(d.path));
+      if (d.hunk_summary) {
+        const hCls = d.hunk_status === "OVERLAPPING" ? "danger" : (d.hunk_status === "NEARBY" ? "warn" : "ok");
+        const hWrap = document.createElement("div");
+        hWrap.style.marginTop = "3px";
+        hWrap.appendChild(makeTag(d.hunk_summary, hCls));
+        tdPath.appendChild(hWrap);
+      }
       tr.appendChild(tdPath);
 
       const tdCh = document.createElement("td");
@@ -754,12 +761,13 @@ function renderActionableConflictCard(c, myPrNum) {
     actions.appendChild(fBtn);
   }
   if (c.files_url) {
-    const a = document.createElement("a");
-    a.href = c.files_url; a.target = "_blank"; a.rel = "noopener";
-    a.style.fontSize = "11.5px"; a.style.fontWeight = "600";
-    a.textContent = "View Diff on GitHub ↗";
-    a.addEventListener("click", (ev) => ev.stopPropagation());
-    actions.appendChild(a);
+    const a = makeLink("View Diff on GitHub ↗", c.files_url);
+    if (a.tagName === "A") {
+      a.style.fontSize = "11.5px";
+      a.style.fontWeight = "600";
+      a.addEventListener("click", (ev) => ev.stopPropagation());
+      actions.appendChild(a);
+    }
   }
   if (c.diff_command) {
     actions.appendChild(makeCopyButton("Copy gh pr diff", c.diff_command));
@@ -1098,7 +1106,11 @@ async function inspectContributor(login) {
         d.appendChild(makeLink(ai.title, ai.url));
         const via = document.createElement("div");
         via.className = "muted";
-        via.textContent = "Adjacent via: " + (ai.via_files || []).slice(0, 3).join(", ");
+        if (ai.match_type === "1-hop" && ai.source_files && ai.source_files.length) {
+          via.textContent = "1-hop via: " + (ai.via_files || []).slice(0, 3).join(", ") + " (coupled with " + ai.source_files.slice(0, 2).join(", ") + ")";
+        } else {
+          via.textContent = "Direct file match: " + (ai.via_files || []).slice(0, 3).join(", ");
+        }
         d.appendChild(via);
         d.addEventListener("click", () => runPreflightUI({ issue: ai.number }));
         adjBox.appendChild(d);
@@ -1316,7 +1328,7 @@ async function loadTriage() {
     data.candidates.forEach((c) => {
       const d = document.createElement("div");
       d.className = "item clickable";
-      const cls = c.status.startsWith("SAFE") ? "ok" : (c.status.startsWith("AVOID") ? "danger" : "warn");
+      const cls = (c.status.startsWith("SAFE") || c.status.startsWith("CANDIDATE")) ? "ok" : (c.status.startsWith("AVOID") ? "danger" : "warn");
       d.appendChild(makeTag(c.score + "/100", cls));
       d.appendChild(makeLink("#" + c.number + " " + c.title, c.url));
       const meta = document.createElement("div");
@@ -1875,6 +1887,10 @@ def _detect_presets(graph: ContriberossGraph) -> list[dict[str, Any]]:
     return presets
 
 
+def _json_resp(payload: Any, status: int = HTTPStatus.OK) -> tuple[int, str, bytes]:
+    return int(status), "application/json; charset=utf-8", json.dumps(payload, default=str).encode("utf-8")
+
+
 def dispatch_ui_request(
     graph: ContriberossGraph,
     method: str,
@@ -1887,9 +1903,6 @@ def dispatch_ui_request(
 ) -> tuple[int, str, bytes]:
     """Pure request router for the live Relate Web UI (testable in-process without sockets)."""
     parsed = urlparse(raw_path)
-
-    def _json_resp(payload: Any, status: int = HTTPStatus.OK) -> tuple[int, str, bytes]:
-        return int(status), "application/json; charset=utf-8", json.dumps(payload, default=str).encode("utf-8")
 
     if method == "GET":
         if parsed.path == "/":
@@ -1919,10 +1932,15 @@ def dispatch_ui_request(
 
         if parsed.path == "/api/preflight":
             qs = parse_qs(parsed.query)
-            raw_files = [f.strip() for f in qs.get("file", []) if f.strip()]
-            raw_issue = qs.get("issue", [""])[0]
+            raw_files = [f.strip() for f in qs.get("file", []) if f.strip()][:25]
+            raw_issue = qs.get("issue", [""])[0].strip()
             issue_num = parse_item_number(raw_issue)
-            query_text = qs.get("query", [""])[0].strip()
+            if raw_issue and issue_num is None:
+                return _json_resp(
+                    {"error": f"Invalid issue/PR number: {raw_issue!r}"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+            query_text = qs.get("query", [""])[0].strip()[:500]
             report = run_preflight(
                 graph,
                 issue_number=issue_num,
@@ -1935,12 +1953,12 @@ def dispatch_ui_request(
             qs = parse_qs(parsed.query)
             pr_num = parse_item_number(qs.get("pr", [""])[0])
             if pr_num is None:
-                return _json_resp({"error": "Missing PR number"}, status=HTTPStatus.BAD_REQUEST)
+                return _json_resp({"error": "Missing or invalid PR number"}, status=HTTPStatus.BAD_REQUEST)
             return _json_resp(conflict_focus(graph, pr_num))
 
         if parsed.path == "/api/contributor":
             qs = parse_qs(parsed.query)
-            login = qs.get("login", [""])[0].strip()
+            login = qs.get("login", [""])[0].strip()[:100]
             report = contributor_profile(graph, login)
             return _json_resp(report.model_dump())
 
@@ -1950,8 +1968,8 @@ def dispatch_ui_request(
 
         if parsed.path == "/api/security":
             qs = parse_qs(parsed.query)
-            rule = qs.get("rule", [""])[0].strip()
-            sev = qs.get("severity", [""])[0].strip()
+            rule = qs.get("rule", [""])[0].strip()[:64]
+            sev = qs.get("severity", [""])[0].strip()[:24]
             report = triage_security_findings(graph, rule_id=rule, severity=sev)
             return _json_resp(report.model_dump())
 
@@ -1961,19 +1979,25 @@ def dispatch_ui_request(
             if mode == "pr":
                 pr_num = parse_item_number(qs.get("pr", [""])[0])
                 if pr_num is None:
-                    return _json_resp({"error": "Missing PR number"}, status=HTTPStatus.BAD_REQUEST)
+                    return _json_resp({"error": "Missing or invalid PR number"}, status=HTTPStatus.BAD_REQUEST)
                 md = build_pr_handoff(graph, pr_num)
             elif mode == "contributor":
-                login = qs.get("login", [""])[0].strip()
+                login = qs.get("login", [""])[0].strip()[:100]
                 md = build_contributor_handoff(graph, login, open_only=True)
             elif mode == "security":
-                rule = qs.get("rule", [""])[0].strip()
-                sev = qs.get("severity", [""])[0].strip()
+                rule = qs.get("rule", [""])[0].strip()[:64]
+                sev = qs.get("severity", [""])[0].strip()[:24]
                 md = build_security_handoff(graph, rule_id=rule, severity=sev)
             else:
-                raw_files = [f.strip() for f in qs.get("file", []) if f.strip()]
-                issue_num = parse_item_number(qs.get("issue", [""])[0])
-                query_text = qs.get("query", [""])[0].strip()
+                raw_files = [f.strip() for f in qs.get("file", []) if f.strip()][:25]
+                raw_issue = qs.get("issue", [""])[0].strip()
+                issue_num = parse_item_number(raw_issue)
+                if raw_issue and issue_num is None:
+                    return _json_resp(
+                        {"error": f"Invalid issue/PR number: {raw_issue!r}"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                query_text = qs.get("query", [""])[0].strip()[:500]
                 md = build_preflight_handoff(
                     graph, issue_number=issue_num, target_files=raw_files, query_text=query_text
                 )
@@ -1989,14 +2013,16 @@ def dispatch_ui_request(
         raw_text = body[:16_384].decode("utf-8", errors="ignore")
         try:
             data = json.loads(raw_text)
+            if not isinstance(data, dict):
+                raise ValueError("Request body must be a JSON object.")
             cypher = str(data.get("cypher") or "").strip()
             if not cypher:
                 raise ValueError("Empty Cypher query.")
             t0 = time.perf_counter()
-            rows = graph.execute_read_only(cypher)
+            rows = graph.execute_read_only(cypher, max_rows=200)
             return _json_resp(
                 {
-                    "rows": rows[:200],
+                    "rows": rows,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
             )
@@ -2031,16 +2057,28 @@ class RelateUIHTTPServer(HTTPServer):
         db_paths: list[Path],
         handler_cls: type[BaseHTTPRequestHandler],
     ) -> None:
-        self.db_map: dict[str, Path] = {p.stem: p for p in db_paths}
-        self.default_db_id: str = db_paths[0].stem
+        self.db_map: dict[str, Path] = {}
+        self._available_meta: list[dict[str, str]] = []
+        for p in db_paths:
+            key = p.stem
+            if key in self.db_map:
+                idx = 2
+                while f"{key}-{idx}" in self.db_map:
+                    idx += 1
+                key = f"{key}-{idx}"
+            self.db_map[key] = p
+            self._available_meta.append({"id": key, "label": key})
+        self.default_db_id: str = next(iter(self.db_map.keys()))
         self._graphs: dict[str, ContriberossGraph] = {}
-        self._available_meta: list[dict[str, str]] = [
-            {"id": p.stem, "label": p.stem} for p in db_paths
-        ]
         super().__init__(server_address, handler_cls)
 
     def get_graph(self, db_id: str | None = None) -> tuple[str, ContriberossGraph]:
-        chosen = db_id if (db_id and db_id in self.db_map) else self.default_db_id
+        if db_id:
+            if db_id not in self.db_map:
+                raise KeyError(f"Unknown database id: {db_id!r}")
+            chosen = db_id
+        else:
+            chosen = self.default_db_id
         if chosen not in self._graphs:
             g = ContriberossGraph(self.db_map[chosen], read_only=True)
             self._graphs[chosen] = g
@@ -2076,10 +2114,42 @@ def create_ui_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _allowed_hosts(self) -> set[str]:
+            p = self.server.server_port
+            return {f"127.0.0.1:{p}", f"localhost:{p}", f"[::1]:{p}", "127.0.0.1", "localhost", "[::1]"}
+
+        def _check_origin_and_host(self, *, require_json: bool = False) -> tuple[int, str, bytes] | None:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host and host not in self._allowed_hosts():
+                return _json_resp({"error": "Forbidden Host header."}, status=HTTPStatus.FORBIDDEN)
+            sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                return _json_resp({"error": "Cross-site requests are blocked."}, status=HTTPStatus.FORBIDDEN)
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin:
+                p = self.server.server_port
+                allowed_origins = {f"http://127.0.0.1:{p}", f"http://localhost:{p}", f"http://[::1]:{p}"}
+                if origin not in allowed_origins:
+                    return _json_resp({"error": "Forbidden Origin header."}, status=HTTPStatus.FORBIDDEN)
+            if require_json:
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    return _json_resp(
+                        {"error": "Content-Type must be application/json."},
+                        status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    )
+            return None
+
         def _write(self, status: int, content_type: str, payload: bytes) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            )
             self.end_headers()
             self.wfile.write(payload)
 
@@ -2089,7 +2159,15 @@ def create_ui_server(
             return self.server.get_graph(req_db)
 
         def do_GET(self) -> None:
-            db_id, graph = self._active_graph()
+            blocked = self._check_origin_and_host()
+            if blocked is not None:
+                self._write(*blocked)
+                return
+            try:
+                db_id, graph = self._active_graph()
+            except KeyError as exc:
+                self._write(*_json_resp({"error": str(exc)}, status=HTTPStatus.NOT_FOUND))
+                return
             status, ctype, payload = dispatch_ui_request(
                 graph,
                 "GET",
@@ -2101,9 +2179,30 @@ def create_ui_server(
             self._write(status, ctype, payload)
 
         def do_POST(self) -> None:
-            length = min(int(self.headers.get("Content-Length", "0") or "0"), 16_384)
+            blocked = self._check_origin_and_host(require_json=True)
+            if blocked is not None:
+                self._write(*blocked)
+                return
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._write(*_json_resp({"error": "Invalid Content-Length."}, status=HTTPStatus.BAD_REQUEST))
+                return
+            if length < 0:
+                self._write(*_json_resp({"error": "Negative Content-Length."}, status=HTTPStatus.BAD_REQUEST))
+                return
+            if length > 16_384:
+                self._write(
+                    *_json_resp({"error": "Request body too large (max 16 KiB)."}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                )
+                return
             raw_body = self.rfile.read(length)
-            db_id, graph = self._active_graph()
+            try:
+                db_id, graph = self._active_graph()
+            except KeyError as exc:
+                self._write(*_json_resp({"error": str(exc)}, status=HTTPStatus.NOT_FOUND))
+                return
             status, ctype, payload = dispatch_ui_request(
                 graph,
                 "POST",

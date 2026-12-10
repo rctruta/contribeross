@@ -60,10 +60,14 @@ _QUOTED_PATH_RE = re.compile(r"""["']([A-Za-z0-9_./-]+\.(?:py|sh|rs|yml|yaml|tom
 _LOCAL_USES_RE = re.compile(r"^\./(.+)$")
 
 
+_SCRIPT_EXTS = frozenset({".py", ".sh", ".bash", ".zsh", ".rb", ".js", ".cjs", ".mjs", ".ps1", ".pl"})
+
+
 def classify_file(rel_path: str) -> tuple[str, str]:
     """Return (language, category) for a repository-relative path."""
     p = Path(rel_path)
-    lang = _EXT_LANG.get(p.suffix.lower(), "")
+    ext = p.suffix.lower()
+    lang = _EXT_LANG.get(ext, "")
     parts = p.parts
     lower = rel_path.lower()
 
@@ -77,14 +81,14 @@ def classify_file(rel_path: str) -> tuple[str, str]:
         return lang or "markdown", "governance"
     if parts and parts[0] in ("tests", "test") or "test_" in p.name or p.name.endswith("_test.rs"):
         return lang, "test"
-    if parts and parts[0] in ("dev", "scripts", "tools", "ci"):
+    if parts and parts[0] in ("dev", "scripts", "tools", "ci") and ext in _SCRIPT_EXTS:
         return lang, "script"
     if parts and parts[0] in ("docs", "doc"):
         return lang, "docs"
     if p.name in ("Cargo.toml", "pyproject.toml", "package.json", "Makefile", "justfile"):
         return lang, "manifest"
-    if lang in ("python", "rust", "javascript", "typescript", "sql"):
-        return lang, "source"
+    if lang in ("python", "rust", "javascript", "typescript", "sql") or ext in (".cpp", ".hpp", ".cc", ".c", ".h", ".go"):
+        return lang or ext.lstrip("."), "source"
     return lang, "other"
 
 
@@ -545,6 +549,28 @@ def scan_local_repo(
     # 5. Rust mods + test edges + script refs + dangling workflow refs
     other_edges, test_edges = _scan_rust_and_script_refs(root, rel_files, file_set, workflow_names, graph)
 
+    # 5b. Markdown runbooks (README.md, docs/**/*.md, dev/**/README.md) referencing scripts
+    md_edges = 0
+    script_files = [f for f in rel_files if Path(f).suffix.lower() in _SCRIPT_EXTS and f.startswith(("dev/", "scripts/", "tools/", "ci/"))]
+    script_by_name: dict[str, list[str]] = {}
+    for sf in script_files:
+        script_by_name.setdefault(Path(sf).name, []).append(sf)
+    if script_by_name:
+        for md in rel_files:
+            if not md.lower().endswith(".md"):
+                continue
+            md_text = _read_text_safe(root / md, max_bytes=128_000)
+            if not md_text:
+                continue
+            md_dir = str(Path(md).parent)
+            for sname, candidates in script_by_name.items():
+                if sname not in md_text:
+                    continue
+                for cand in candidates:
+                    if cand in md_text or (md_dir != "." and cand.startswith(f"{md_dir}/")):
+                        graph.link_file_ref(md, cand, kind="docs_runbook")
+                        md_edges += 1
+
     # 6. Git co-change history
     co_change_edges = _scan_git_co_changes(root, file_set, graph, max_commits=max_commits)
 
@@ -554,7 +580,7 @@ def scan_local_repo(
         "codeowner_edges": owner_edges,
         "workflows": len(workflow_names),
         "workflow_edges": wf_edges,
-        "code_ref_edges": py_edges + other_edges,
+        "code_ref_edges": py_edges + other_edges + md_edges,
         "test_edges": test_edges,
         "co_change_edges": co_change_edges,
     }

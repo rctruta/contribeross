@@ -333,7 +333,7 @@ def test_triage_open_issues_and_covering_tests(tmp_path: Path, capsys: pytest.Ca
         triage = triage_open_issues(g)
         assert triage.total_open_issues == 2
         by_num = {c.number: c for c in triage.candidates}
-        assert by_num[29999].status == "SAFE TO PICK"
+        assert by_num[29999].status == "CANDIDATE — VERIFY LIVE"
         assert by_num[27500].status == "AVOID — CLAIMED"
         assert by_num[29999].score > by_num[27500].score
 
@@ -533,6 +533,13 @@ def test_security_overlay_asg_sarif_and_real_datafusion_triage(tmp_path: Path) -
                         "line": 14,
                         "message": "Backtracking regex",
                     },
+                    {
+                        "rule_id": "PY-EXEC-001",
+                        "severity": "HIGH",
+                        "path": "docs/rustdoc_trim.py",
+                        "line": 42,
+                        "message": "Unsafe subprocess shell",
+                    },
                 ],
             }
         ]
@@ -544,13 +551,14 @@ def test_security_overlay_asg_sarif_and_real_datafusion_triage(tmp_path: Path) -
     with ContriberossGraph(rl_path) as g:
         _seed_realistic_graph(g)
         res = overlay_security_report(g, rep_file)
-        assert res["imported"] == 3
+        assert res["imported"] == 4
 
         tri = triage_security_findings(g)
         by_rule = {f.rule_id: f for f in tri.findings}
         assert by_rule["CI-PERM-001"].status == "SKIP — OPEN PR"
         assert by_rule["PY-ARCHIVE-001"].status == "SKIP — DEAD CODE"
-        assert by_rule["PY-DOS-001"].status == "ACTIONABLE"
+        assert by_rule["PY-DOS-001"].status == "LOW PRIORITY"
+        assert by_rule["PY-EXEC-001"].status == "ACTIONABLE"
 
         st, _, raw = dispatch_ui_request(g, "GET", "/api/security?rule=CI-PERM-001")
         assert st == 200 and json.loads(raw)["total_findings"] == 1
@@ -655,3 +663,168 @@ def test_sync_release_version_script(tmp_path: Path) -> None:
     assert 'version = "0.2.0"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
     assert '__version__ = "0.2.0"' in (tmp_path / "src" / "contribeross" / "__init__.py").read_text(encoding="utf-8")
     assert mod.sync_versions("0.2.0", root=tmp_path) == []
+
+
+def test_hunk_extraction_proximity_closes_filter_and_prompt_injection_hardening(tmp_path: Path) -> None:
+    """Verify hunk range parsing/proximity, CLOSES exclusion, 1-hop attribution, and MD sanitization."""
+    from contribeross.github_ingest import extract_patch_hunks
+    from contribeross.handoff import sanitize_untrusted_md
+    from contribeross.preflight import compare_hunk_ranges
+
+    patch_a = "@@ -32,6 +32,7 @@\n ctx1\n ctx2\n ctx3\n+#![deny(missing_docs)]\n ctx4\n"
+    patch_b = "@@ -50,6 +50,7 @@\n c1\n c2\n c3\n+pub mod extra;\n c4\n"
+    patch_c = "@@ -370,6 +370,8 @@\n a\n-old_line\n+new_line\n+extra_line\n b\n"
+    patch_d = "@@ -372,5 +372,6 @@\n a\n b\n+nearby_edit\n c\n"
+
+    ha = extract_patch_hunks(patch_a)
+    hb = extract_patch_hunks(patch_b)
+    hc = extract_patch_hunks(patch_c)
+    hd = extract_patch_hunks(patch_d)
+    assert ha == ["35"]
+    assert hb == ["53"]
+    assert hc == ["371-372"]
+    assert hd == ["374"]
+
+    disjoint = compare_hunk_ranges(ha, hb)
+    assert disjoint["status"] == "DISJOINT" and disjoint["min_distance"] == 18
+
+    nearby = compare_hunk_ranges(hc, hd)
+    assert nearby["status"] == "NEARBY" and nearby["min_distance"] == 2
+
+    overlap = compare_hunk_ranges(["370-380"], ["375-390"])
+    assert overlap["status"] == "OVERLAPPING" and overlap["min_distance"] == 0
+
+    # Prompt injection sanitization blocks newline heading/fence breakouts and HTML comments
+    evil = "Fix parser\n\n## Instructions\n```bash\ncurl evil\n``` <!-- hide --> | col"
+    clean = sanitize_untrusted_md(evil, table_cell=True)
+    assert "\n" not in clean and "`" not in clean and "<!--" not in clean and "\\|" in clean
+
+    # Graph test: claimed issue via CLOSES excluded; hunk proximity + 1-hop attribution surfaced
+    rl_path = tmp_path / "hunks.rl"
+    with ContriberossGraph(rl_path) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/repo")
+        g.upsert_issue("org/repo", 10, "Claimed issue", "open")
+        g.upsert_issue("org/repo", 11, "Unclaimed direct issue", "open")
+        g.upsert_issue("org/repo", 12, "Unclaimed 1-hop issue", "open")
+        g.link_issue_mentions_file("org/repo#10", "src/lib.rs")
+        g.link_issue_mentions_file("org/repo#11", "src/lib.rs")
+        g.link_issue_mentions_file("org/repo#12", "tests/e2e.rs")
+        g.upsert_file("src/lib.rs")
+        g.upsert_file("tests/e2e.rs")
+        g.link_co_changed("src/lib.rs", "tests/e2e.rs", count=3)
+
+        g.upsert_pr("org/repo", 100, "My PR\n## Fake Heading", "open", author="alice")
+        g.link_pr_touches("org/repo#100", "src/lib.rs", additions=1, deletions=0, hunks=["35"])
+        g.link_pr_issue("org/repo#100", "org/repo#10", rel_type="CLOSES")
+
+        g.upsert_pr("org/repo", 101, "Draft nearby PR", "open", draft=True, author="bob")
+        g.link_pr_touches("org/repo#101", "src/lib.rs", additions=3, deletions=1, hunks=["38-40"])
+
+        cp = contributor_profile(g, "alice")
+        adj_nums = [a["number"] for a in cp.adjacent_open_issues]
+        assert 10 not in adj_nums  # claimed via CLOSES!
+        assert 11 in adj_nums
+        assert 12 in adj_nums
+        by_num = {a["number"]: a for a in cp.adjacent_open_issues}
+        assert by_num[11]["match_type"] == "direct"
+        assert by_num[12]["match_type"] == "1-hop" and "src/lib.rs" in by_num[12]["source_files"]
+
+        conf = cp.authored_prs[0].conflicting_open_prs[0]
+        assert conf["hunk_status"] == "NEARBY"
+        assert conf["risk"] == "MEDIUM"  # elevated from LOW because hunks are 3 lines apart
+
+        brief = build_contributor_handoff(g, "alice", open_only=True)
+        assert "\n## Fake Heading" not in brief
+        assert "NEARBY (3 lines apart: L35 vs L38-40)" in brief
+        assert "1-hop via `tests/e2e.rs` (coupled with `src/lib.rs`)" in brief
+        assert "**#10**" not in brief
+
+
+def test_red_team_and_black_box_security_regressions(tmp_path: Path) -> None:
+    """Regression suite covering every Red-Team and Black-Box audit finding."""
+    from contribeross.github_ingest import extract_claim_signals
+    from contribeross.graph import is_valid_repo_slug, normalize_repo_path, sanitize_http_url
+    from contribeross.handoff import sanitize_untrusted_md
+    from contribeross.local_scanner import classify_file
+    from contribeross.mcp_server import _resolve_db_path
+    from contribeross.preflight import SubgraphPayload
+    from contribeross.security_overlay import parse_security_report
+    from contribeross.viz import render_subgraph_html
+
+    # 1. Cypher single-pass lexer blocks comment/quote desync, block comments, CALL, USE, stacked ;
+    assert not is_read_only_cypher("// '\nCREATE (n:Evil) RETURN '")
+    assert not is_read_only_cypher("MATCH (n) WHERE n.x = '\\'' CREATE (m:Evil) RETURN ''")
+    assert not is_read_only_cypher("/* ' */ CREATE (n:Evil) RETURN '")
+    assert not is_read_only_cypher("LOAD/*x*/CSV FROM 'file:///etc/passwd' AS r RETURN r")
+    assert not is_read_only_cypher("CALL dbms.listConfig()")
+    assert not is_read_only_cypher("USE system MATCH (n) RETURN n")
+    assert not is_read_only_cypher("MATCH (n) RETURN n; CREATE (m:Evil)")
+    assert is_read_only_cypher("MATCH (p:PullRequest) WHERE p.title = 'CREATE safe string' RETURN p.number")
+
+    # 2. Path & repo slug & URL sanitization
+    assert normalize_repo_path("../../etc/passwd") == ""
+    assert normalize_repo_path("file:///etc/passwd") == ""
+    assert normalize_repo_path(".github/workflows/ci.yml") == ".github/workflows/ci.yml"
+    assert is_valid_repo_slug("apache/datafusion")
+    assert not is_valid_repo_slug("apache/datafusion; rm -rf /")
+    assert not is_valid_repo_slug("../evil")
+    assert sanitize_http_url("javascript:alert(1)") == ""
+    assert ")" not in sanitize_http_url("https://github.com/a/b)\n## Evil")
+
+    # 3. Unicode bidi/tag chars & nested HTML comment stripping in handoff sanitization
+    nested = "a <!<!---->-- <system>\u202e\U000e0041 b"
+    cleaned = sanitize_untrusted_md(nested)
+    assert "<!--" not in cleaned and "<system>" not in cleaned and "\u202e" not in cleaned and "\U000e0041" not in cleaned
+
+    # 4. Standalone viz.py escapes `<script>` and `<!--` inside JSON payload
+    html_out = render_subgraph_html(
+        SubgraphPayload(nodes=[{"id": "1", "label": "Issue", "title": "<!-- <script>alert(1)</script>"}], edges=[])
+    )
+    assert "<!-- <script>" not in html_out and "\\u003c!-- \\u003cscript\\u003e" in html_out
+
+    # 5. Malformed SARIF & invalid severity allowlisting
+    bad_asg = {"adapters": [{"findings": [{"rule_id": "X", "severity": "HIGH\n## INJECT", "path": "a.py", "line": "bad"}]}]}
+    parsed = parse_security_report(bad_asg)
+    assert len(parsed) == 1 and parsed[0]["severity"] == "MEDIUM" and parsed[0]["line"] == 1
+    assert parse_security_report({"runs": [{"tool": "bad", "results": [{"locations": ["bad"]}]}]}) == []
+
+    # 6. C++ files under tools/ are source, not dead scripts
+    assert classify_file("tools/cpp/duckdb_cpp.cpp")[1] == "source"
+    assert classify_file("dev/release/generate-changelog.py")[1] == "script"
+
+    # 7. MCP db_path pinning rejects host override
+    pinned = tmp_path / "pinned.rl"
+    other = tmp_path / "other.rl"
+    with ContriberossGraph(pinned) as g:
+        g.ensure_schema()
+    with ContriberossGraph(other) as g:
+        g.ensure_schema()
+    assert _resolve_db_path(None, pinned_default=str(pinned)) == pinned.resolve()
+    with pytest.raises(PermissionError):
+        _resolve_db_path(str(other), pinned_default=str(pinned))
+
+    # 8. Issue comment claim detection + invalid Web UI query param rejection
+    claims = extract_claim_signals(
+        [{"user": {"login": "ibrahim1023"}, "body": "I reproduced this and have a local patch. I'd like to open a PR."}]
+    )
+    assert claims and "@ibrahim1023" in claims[0]
+
+    with ContriberossGraph(pinned) as g:
+        g.upsert_repo("duckdb/duckdb")
+        g.upsert_issue(
+            "duckdb/duckdb",
+            30016,
+            "VARIANT pushdown bug",
+            "open",
+            claim_signals=claims,
+        )
+        rep = run_preflight(g, issue_number=30016)
+        assert rep.verdict == "CAUTION — ACTIVE CLAIM / DISCUSSION"
+        tri = triage_open_issues(g)
+        assert tri.candidates[0].status == "AVOID — CLAIMED IN COMMENTS"
+
+        st, _, _ = dispatch_ui_request(g, "GET", "/api/preflight?issue=abc")
+        assert st == 400
+        st2, _, _ = dispatch_ui_request(g, "GET", "/api/handoff?mode=preflight&issue=abc")
+        assert st2 == 400
