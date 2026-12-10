@@ -1113,3 +1113,19 @@ def test_portfolio_data_contract_invariants(tmp_path: Path) -> None:
     # Verify single-repo Web UI also exposes full shortest-path lineage highlighting
     from contribeross.web_ui import _WEB_UI_HTML
     assert "function computeFocusLineage(" in _WEB_UI_HTML
+
+
+def test_cli_zero_args_quickstart_and_ui_target_resolution(tmp_path: Path) -> None:
+    """Running `contribeross` with no args prints quickstart (exit 0); `ui` resolves local paths and validates slugs."""
+    from contribeross.cli import _resolve_ui_targets, main
+
+    with pytest.raises(SystemExit) as exc:
+        main([])
+    assert exc.value.code == 0
+
+    local_rl = tmp_path / "sample.rl"
+    local_rl.write_bytes(b"")
+    assert _resolve_ui_targets([str(local_rl)]) == [str(local_rl)]
+
+    with pytest.raises(FileNotFoundError):
+        _resolve_ui_targets(["not-a-valid-path-or-slug!!"])

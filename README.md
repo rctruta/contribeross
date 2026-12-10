@@ -22,12 +22,16 @@ Contributing to real open-source repositories fails in predictable ways when hum
 ## Install / Run Anywhere (`uvx`)
 
 ```bash
-# Zero-install CLI via uvx (requires Python >= 3.11)
-uvx contribeross ingest datafusion-contrib/datafusion-variant --out dfv.rl
-uvx contribeross ui dfv.rl
-uvx contribeross handoff dfv.rl --contributor @your-handle
+# 1. Print quickstart commands
+uvx contribeross
 
-# Generate a shareable, zero-CDN interactive Contributor Graph Portfolio for ANY GitHub handle!
+# 2. Launch the ORIGINAL 3-repo OSS Preflight Explorer (zero git clone, zero API keys!)
+uvx contribeross ui --demo
+
+# 3. Explore ANY live GitHub repository in one command (auto-ingests + launches Web UI)
+uvx contribeross ui datafusion-contrib/datafusion-variant
+
+# 4. Generate a shareable, zero-CDN interactive Contributor Graph Portfolio for ANY GitHub handle
 uvx contribeross profile rctruta --out rctruta.rl --html rctruta-graph.html
 ```
 
