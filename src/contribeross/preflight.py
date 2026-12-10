@@ -4,15 +4,20 @@ from __future__ import annotations
 
 from collections import defaultdict
 import re
+import shlex
 import time
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from contribeross.embeddings import EMBEDDING_DIM, embed_text
-from contribeross.graph import ContriberossGraph, normalize_repo_path
+from contribeross.graph import ContriberossGraph, is_valid_repo_slug, normalize_repo_path
 
 _FT_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_EPIC_RE = re.compile(r"\bepic\b", re.IGNORECASE)
+_HOLD_LABELS = frozenset(
+    {"needs-triage", "needs triage", "blocked", "wontfix", "design", "rfc", "question", "discussion", "stale"}
+)
 _BOT_LOGINS = frozenset(
     {
         "copilot-pull-request-reviewer",
@@ -190,6 +195,9 @@ def _resolve_issue_context(
         OPTIONAL MATCH (p)-[:TOUCHES]->(pf:File)
         RETURN i.key AS key, i.repo AS repo, i.number AS number, i.title AS title,
                i.state AS state, i.url AS url, i.labels AS labels,
+               coalesce(i.assignees, []) AS assignees,
+               coalesce(i.comment_count, 0) AS comment_count,
+               coalesce(i.claim_signals, []) AS claim_signals,
                collect(DISTINCT f.path) AS mentioned_files,
                collect(DISTINCT pf.path) AS linked_pr_files
         LIMIT 1
@@ -208,6 +216,9 @@ def _resolve_issue_context(
             "state": row["state"],
             "url": row["url"],
             "labels": row["labels"] or [],
+            "assignees": [str(a) for a in (row["assignees"] or []) if a],
+            "comment_count": int(row["comment_count"] or 0),
+            "claim_signals": [str(c) for c in (row["claim_signals"] or []) if c],
         }
         return issue_meta, files, str(row["title"] or ""), None
 
@@ -244,6 +255,97 @@ def _resolve_issue_context(
     return None, [], "", None
 
 
+def _parse_hunk_tuple(raw: str) -> tuple[int, int] | None:
+    parts = str(raw).strip().split("-", 1)
+    try:
+        lo = int(parts[0])
+        hi = int(parts[1]) if len(parts) == 2 else lo
+    except ValueError:
+        return None
+    return (min(lo, hi), max(lo, hi))
+
+
+def compare_hunk_ranges(
+    hunks_a: list[str] | None,
+    hunks_b: list[str] | None,
+    *,
+    proximity_lines: int = 10,
+) -> dict[str, Any]:
+    """Compare two lists of base-file hunk ranges (e.g. ['35'] vs ['53']).
+
+    Returns {status: 'OVERLAPPING'|'NEARBY'|'DISJOINT'|'unknown', min_distance, summary}.
+    """
+    parsed_a = [t for h in (hunks_a or []) if (t := _parse_hunk_tuple(h)) is not None]
+    parsed_b = [t for h in (hunks_b or []) if (t := _parse_hunk_tuple(h)) is not None]
+    if not parsed_a or not parsed_b:
+        return {"status": "unknown", "min_distance": None, "summary": ""}
+
+    best_dist: int | None = None
+    best_pair: tuple[tuple[int, int], tuple[int, int]] | None = None
+    for a_lo, a_hi in parsed_a:
+        for b_lo, b_hi in parsed_b:
+            if a_lo <= b_hi and b_lo <= a_hi:
+                dist = 0
+            elif a_hi < b_lo:
+                dist = b_lo - a_hi
+            else:
+                dist = a_lo - b_hi
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_pair = ((a_lo, a_hi), (b_lo, b_hi))
+
+    if best_dist is None or best_pair is None:
+        return {"status": "unknown", "min_distance": None, "summary": ""}
+    (a_lo, a_hi), (b_lo, b_hi) = best_pair
+    a_lbl = f"L{a_lo}" if a_lo == a_hi else f"L{a_lo}-{a_hi}"
+    b_lbl = f"L{b_lo}" if b_lo == b_hi else f"L{b_lo}-{b_hi}"
+
+    if best_dist == 0:
+        return {
+            "status": "OVERLAPPING",
+            "min_distance": 0,
+            "summary": f"HUNK OVERLAP ({a_lbl} ↔ {b_lbl})",
+        }
+    if best_dist <= proximity_lines:
+        return {
+            "status": "NEARBY",
+            "min_distance": best_dist,
+            "summary": f"NEARBY ({best_dist} lines apart: {a_lbl} vs {b_lbl})",
+        }
+    return {
+        "status": "DISJOINT",
+        "min_distance": best_dist,
+        "summary": f"DISJOINT ({best_dist} lines apart: {a_lbl} vs {b_lbl})",
+    }
+
+
+def _enrich_overlap_hunks(details: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+    """Attach hunk proximity metadata to each overlap detail and return aggregate hunk status."""
+    enriched: list[dict[str, Any]] = []
+    statuses: list[str] = []
+    for raw in details:
+        item = dict(raw)
+        y_hunks = [str(h) for h in (item.get("your_hunks") or []) if h]
+        o_hunks = [str(h) for h in (item.get("other_hunks") or []) if h]
+        cmp_res = compare_hunk_ranges(y_hunks, o_hunks)
+        item["your_hunks"] = y_hunks
+        item["other_hunks"] = o_hunks
+        item["hunk_status"] = cmp_res["status"]
+        item["hunk_distance"] = cmp_res["min_distance"]
+        item["hunk_summary"] = cmp_res["summary"]
+        enriched.append(item)
+        if cmp_res["status"] != "unknown":
+            statuses.append(cmp_res["status"])
+
+    if "OVERLAPPING" in statuses:
+        return enriched, "OVERLAPPING"
+    if "NEARBY" in statuses:
+        return enriched, "NEARBY"
+    if statuses and all(s == "DISJOINT" for s in statuses):
+        return enriched, "DISJOINT"
+    return enriched, "unknown"
+
+
 def _classify_conflict_action(
     *,
     repo: str,
@@ -256,14 +358,22 @@ def _classify_conflict_action(
     other_churn: int,
     has_approval: bool = False,
     my_pr_num: int | None = None,
+    hunk_status: str = "unknown",
 ) -> tuple[str, str, str, str]:
     """Return (risk, recommendation, diff_command, pr_comment_template) for a PR conflict."""
     low_title = other_title.lower()
     is_dnm = "do not merge" in low_title or "[wip]" in low_title or low_title.startswith("wip")
     is_proto = "prototype" in low_title or "experiment" in low_title
     file_preview = ", ".join(f"`{f}`" for f in overlap_files[:3])
-    repo_flag = f" --repo {repo}" if repo else ""
-    diff_cmd = f"gh pr diff {other_num}{repo_flag}"
+    repo_flag = f" --repo {shlex.quote(repo)}" if (repo and is_valid_repo_slug(repo)) else ""
+    diff_cmd = f"gh pr diff {int(other_num)}{repo_flag}"
+    hunk_note = ""
+    if hunk_status == "OVERLAPPING":
+        hunk_note = " Exact line hunks OVERLAP — expect a direct merge conflict."
+    elif hunk_status == "NEARBY":
+        hunk_note = " Edited lines are adjacent (within 10 lines) — check context/semantic interaction."
+    elif hunk_status == "DISJOINT":
+        hunk_note = " Edited line hunks are DISJOINT (far apart on same base; verify if PR bases diverged)."
 
     if other_state.lower() != "open":
         risk = "LOW"
@@ -278,22 +388,22 @@ def _classify_conflict_action(
         risk = "LOW"
         rec = (
             f"Safe to proceed — PR #{other_num} (@{other_author or 'author'}) is explicitly marked "
-            f"DO NOT MERGE / WIP (draft={other_draft}). No coordination needed."
+            f"DO NOT MERGE / WIP (draft={other_draft}).{hunk_note} No coordination needed."
         )
         comment = ""
     elif other_draft:
-        if other_churn >= 25 or len(overlap_files) >= 2:
+        if hunk_status in ("OVERLAPPING", "NEARBY") or other_churn >= 25 or len(overlap_files) >= 2:
             risk = "MEDIUM"
             rec = (
                 f"Draft PR #{other_num} by @{other_author or 'author'} modifies {other_churn} lines across "
-                f"{file_preview}. Safe to keep progressing while it's a draft, but watch for merge order "
+                f"{file_preview}.{hunk_note} Safe to keep progressing while it's a draft, but watch merge order "
                 "and plan to rebase if it lands first."
             )
         else:
             risk = "LOW"
             rec = (
                 f"Low-risk draft{' prototype' if is_proto else ''} PR #{other_num} (@{other_author or 'author'}) "
-                f"with tiny overlap ({other_churn} lines on {file_preview}). Safe to proceed; rebase trivially if needed."
+                f"with tiny overlap ({other_churn} lines on {file_preview}).{hunk_note} Safe to proceed; rebase trivially if needed."
             )
         ref_mine = f"PR #{my_pr_num}" if my_pr_num else "this branch"
         comment = (
@@ -305,7 +415,7 @@ def _classify_conflict_action(
         appr_note = " and already has an APPROVED review" if has_approval else ""
         rec = (
             f"Active ready-for-review PR #{other_num} by @{other_author or 'author'} touches {file_preview} "
-            f"({other_churn} lines{appr_note}). Inspect its diff first — avoid duplicating work or coordinate merge order."
+            f"({other_churn} lines{appr_note}).{hunk_note} Inspect its diff first — avoid duplicating work or coordinate merge order."
         )
         ref_mine = f"PR #{my_pr_num}" if my_pr_num else "a follow-up PR"
         comment = (
@@ -1049,6 +1159,8 @@ def run_preflight(
         for b in blast
         if len(b.workflows_calling) > 0 or len(b.inbound_references) >= 2 or len(b.co_changed_files) >= 3
     ]
+    issue_assignees = list(issue_meta.get("assignees") or []) if issue_meta else []
+    issue_claims = list(issue_meta.get("claim_signals") or []) if issue_meta else []
 
     if open_direct:
         verdict = "STOP — ACTIVE COLLISION"
@@ -1058,6 +1170,12 @@ def run_preflight(
         verdict = "STOP — PROBABLE DEAD CODE"
         for df in dead_files:
             reasons.append(f"{df.path}: {df.dead_code_reason}")
+    elif issue_assignees or issue_claims:
+        verdict = "CAUTION — ACTIVE CLAIM / DISCUSSION"
+        if issue_assignees:
+            reasons.append(f"Issue is already assigned to: {', '.join(f'@{a}' for a in issue_assignees[:3])}.")
+        if issue_claims:
+            reasons.append(f"Unlinked contributor claim in comments: {'; '.join(issue_claims[:2])}.")
     elif high_blast:
         verdict = "CAUTION — HIGH BLAST RADIUS"
         for hb in high_blast:
@@ -1068,6 +1186,14 @@ def run_preflight(
     else:
         verdict = "CLEAR — READY TO BRANCH"
         reasons.append("No open colliding PRs or dead-code traps found on target files.")
+
+    repo_meta = graph.execute(
+        "MATCH (r:Repo) RETURN coalesce(r.ingested_at, '') AS ingested_at, coalesce(r.open_prs_truncated, false) AS trunc LIMIT 1"
+    )
+    if repo_meta and repo_meta[0].get("trunc"):
+        reasons.append(
+            "Snapshot caveat: open-PR ingestion hit its page cap; verify live open PRs on GitHub before branching."
+        )
 
     hidden_gov = [r for r in reviewers if r.hidden_governance_role]
     if hidden_gov:
@@ -1094,7 +1220,7 @@ def run_preflight(
 
 
 def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageReport:
-    """Rank open issues by Safe-to-Pick score using multi-hop Relate Cypher graph signals."""
+    """Rank open issues by graph readiness score using multi-hop Relate Cypher signals."""
     t0 = time.perf_counter()
     repo = _resolve_repo_name(graph)
 
@@ -1110,6 +1236,8 @@ def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageRepor
                i.title AS title,
                coalesce(i.url, '') AS url,
                coalesce(i.labels, []) AS labels,
+               coalesce(i.assignees, []) AS assignees,
+               coalesce(i.claim_signals, []) AS claim_signals,
                collect(DISTINCT op.number) AS direct_open_prs,
                collect(DISTINCT fp.number) AS file_open_prs,
                collect(DISTINCT mp.number) AS merged_prs,
@@ -1125,6 +1253,8 @@ def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageRepor
         title = str(row["title"] or "")
         labels = [str(lbl) for lbl in (row["labels"] or []) if lbl]
         lower_labels = {lbl.lower() for lbl in labels}
+        assignees = [str(a) for a in (row["assignees"] or []) if a]
+        claim_signals = [str(c) for c in (row["claim_signals"] or []) if c]
         direct_open = sorted({int(n) for n in (row["direct_open_prs"] or []) if n is not None})
         file_open = sorted({int(n) for n in (row["file_open_prs"] or []) if n is not None})
         blocking = sorted(set(direct_open) | set(file_open))
@@ -1145,9 +1275,22 @@ def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageRepor
             score += 15
             reasons.append("No open PRs currently linked or colliding on mentioned files.")
 
+        if assignees:
+            score -= 55
+            reasons.append(f"Already assigned to: {', '.join(f'@{a}' for a in assignees[:3])}")
+
+        if claim_signals:
+            score -= 45
+            reasons.append(f"Active contributor claim in comments: {claim_signals[0]}")
+
         if dead_refs:
             score -= 50
             reasons.append(f"Mentions file with missing workflow ref: {dead_refs[0]}")
+
+        hold_hits = sorted(lower_labels & _HOLD_LABELS)
+        if hold_hits:
+            score -= 20
+            reasons.append(f"Hold/triage label present ({', '.join(hold_hits[:2])}) — verify maintainer alignment first.")
 
         if "good first issue" in lower_labels or "documentation" in lower_labels:
             score += 12
@@ -1156,7 +1299,7 @@ def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageRepor
             score += 8
             reasons.append("Actionable bug label.")
 
-        if "epic" in lower_labels or "[epic]" in title.lower() or "release" in title.lower():
+        if "epic" in lower_labels or _EPIC_RE.search(title) or "release" in title.lower():
             score -= 20
             reasons.append("Broad umbrella/epic or release tracker (not a single PR).")
 
@@ -1171,8 +1314,12 @@ def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageRepor
         clamped = max(0, min(100, score))
         if blocking or dead_refs:
             status = "AVOID — CLAIMED"
+        elif assignees:
+            status = "AVOID — ASSIGNED"
+        elif claim_signals:
+            status = "AVOID — CLAIMED IN COMMENTS"
         elif clamped >= 75:
-            status = "SAFE TO PICK"
+            status = "CANDIDATE — VERIFY LIVE"
         else:
             status = "NEEDS CHECK"
 
@@ -1321,7 +1468,9 @@ def contributor_profile(graph: ContriberossGraph, login: str) -> ContributorRepo
                        your_adds: coalesce(my_t.additions, 0),
                        your_dels: coalesce(my_t.deletions, 0),
                        other_adds: coalesce(oth_t.additions, 0),
-                       other_dels: coalesce(oth_t.deletions, 0)
+                       other_dels: coalesce(oth_t.deletions, 0),
+                       your_hunks: coalesce(my_t.hunks, []),
+                       other_hunks: coalesce(oth_t.hunks, [])
                    }) AS overlap_details
             ORDER BY other.number DESC
             LIMIT 8
@@ -1330,7 +1479,8 @@ def contributor_profile(graph: ContriberossGraph, login: str) -> ContributorRepo
         )
         conflicts: list[dict[str, Any]] = []
         for cr in conf_rows:
-            details = sorted(cr["overlap_details"] or [], key=lambda d: str(d.get("path", "")))
+            raw_details = sorted(cr["overlap_details"] or [], key=lambda d: str(d.get("path", "")))
+            details, hunk_status = _enrich_overlap_hunks(raw_details)
             overlap_paths = [str(d["path"]) for d in details]
             other_churn = sum(int(d.get("other_adds", 0)) + int(d.get("other_dels", 0)) for d in details)
             has_approval = "APPROVED" in (cr["rev_states"] or [])
@@ -1345,6 +1495,7 @@ def contributor_profile(graph: ContriberossGraph, login: str) -> ContributorRepo
                 other_churn=other_churn,
                 has_approval=has_approval,
                 my_pr_num=pr_num,
+                hunk_status=hunk_status,
             )
             oth_url = str(cr["url"] or "")
             conflicts.append(
@@ -1359,6 +1510,7 @@ def contributor_profile(graph: ContriberossGraph, login: str) -> ContributorRepo
                     "files_url": f"{oth_url}/files" if oth_url else "",
                     "overlap": overlap_paths,
                     "overlap_details": details,
+                    "hunk_status": hunk_status,
                     "risk": risk,
                     "recommendation": rec,
                     "diff_command": diff_cmd,
@@ -1446,21 +1598,70 @@ def contributor_profile(graph: ContriberossGraph, login: str) -> ContributorRepo
         {"login": exact_login},
     )
 
-    # Adjacent open issues: files touched by this contributor -> 0..1 hop coupled files -> open issues
-    adj_rows = graph.execute(
+    # Adjacent UNCLAIMED open issues:
+    # 1) Exclude any open issue already claimed by an open PR via `CLOSES`.
+    # 2) Separate direct file matches from high-signal 1-hop neighbors (REFERENCES or CO_CHANGED_WITH >= 2)
+    #    and record source_files + from_prs so attribution is 100% transparent.
+    direct_adj = graph.execute(
         """
-        MATCH (u:Person {login: $login})-[:AUTHORED]->(:PullRequest)-[:TOUCHES]->(f:File)
-        OPTIONAL MATCH (f)-[:REFERENCES|CO_CHANGED_WITH]-(nb:File)
-        WITH collect(DISTINCT f) + collect(DISTINCT nb) AS area_files
-        UNWIND area_files AS af
-        MATCH (i:Issue {state: 'open'})-[:MENTIONS_FILE]->(af)
+        MATCH (u:Person {login: $login})-[:AUTHORED]->(p:PullRequest)-[:TOUCHES]->(f:File)<-[:MENTIONS_FILE]-(i:Issue {state: 'open'})
+        WHERE NOT (:PullRequest {state: 'open'})-[:CLOSES]->(i)
         RETURN DISTINCT i.number AS number, i.title AS title, coalesce(i.url, '') AS url,
-               collect(DISTINCT af.path) AS via_files
+               collect(DISTINCT f.path) AS via_files,
+               collect(DISTINCT p.number) AS from_prs
         ORDER BY i.number DESC
         LIMIT 8
         """,
         {"login": exact_login},
     )
+    hop_adj = graph.execute(
+        """
+        MATCH (u:Person {login: $login})-[:AUTHORED]->(p:PullRequest)-[:TOUCHES]->(f:File)-[rel:REFERENCES|CO_CHANGED_WITH]-(nb:File)<-[:MENTIONS_FILE]-(i:Issue {state: 'open'})
+        WHERE nb.path <> f.path
+          AND NOT (:PullRequest {state: 'open'})-[:CLOSES]->(i)
+          AND (type(rel) = 'REFERENCES' OR coalesce(rel.count, 0) >= 2)
+        RETURN DISTINCT i.number AS number, i.title AS title, coalesce(i.url, '') AS url,
+               collect(DISTINCT nb.path) AS via_files,
+               collect(DISTINCT f.path) AS source_files,
+               collect(DISTINCT p.number) AS from_prs
+        ORDER BY i.number DESC
+        LIMIT 8
+        """,
+        {"login": exact_login},
+    )
+    adj_rows: list[dict[str, Any]] = []
+    seen_adj: set[int] = set()
+    for r in direct_adj:
+        inum = int(r["number"])
+        seen_adj.add(inum)
+        adj_rows.append(
+            {
+                "number": inum,
+                "title": str(r["title"]),
+                "url": str(r["url"] or ""),
+                "match_type": "direct",
+                "via_files": sorted({str(p) for p in (r["via_files"] or []) if p}),
+                "source_files": sorted({str(p) for p in (r["via_files"] or []) if p}),
+                "from_prs": sorted({int(n) for n in (r["from_prs"] or []) if n is not None}),
+            }
+        )
+    for r in hop_adj:
+        inum = int(r["number"])
+        if inum in seen_adj:
+            continue
+        seen_adj.add(inum)
+        adj_rows.append(
+            {
+                "number": inum,
+                "title": str(r["title"]),
+                "url": str(r["url"] or ""),
+                "match_type": "1-hop",
+                "via_files": sorted({str(p) for p in (r["via_files"] or []) if p}),
+                "source_files": sorted({str(p) for p in (r["source_files"] or []) if p}),
+                "from_prs": sorted({int(n) for n in (r["from_prs"] or []) if n is not None}),
+            }
+        )
+    adj_rows = adj_rows[:8]
 
     return ContributorReport(
         repo=repo,
@@ -1640,7 +1841,9 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
                    your_adds: coalesce(my_t.additions, 0),
                    your_dels: coalesce(my_t.deletions, 0),
                    other_adds: coalesce(oth_t.additions, 0),
-                   other_dels: coalesce(oth_t.deletions, 0)
+                   other_dels: coalesce(oth_t.deletions, 0),
+                   your_hunks: coalesce(my_t.hunks, []),
+                   other_hunks: coalesce(oth_t.hunks, [])
                }) AS overlap_details
         ORDER BY CASE WHEN coalesce(other.draft, false) THEN 1 ELSE 0 END, other.number DESC
         """,
@@ -1675,7 +1878,8 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
 
     conflicts: list[dict[str, Any]] = []
     for cr in conf_rows:
-        details = sorted(cr["overlap_details"] or [], key=lambda d: str(d.get("path", "")))
+        raw_details = sorted(cr["overlap_details"] or [], key=lambda d: str(d.get("path", "")))
+        details, hunk_status = _enrich_overlap_hunks(raw_details)
         overlap_paths = [str(d["path"]) for d in details]
         other_churn = sum(int(d.get("other_adds", 0)) + int(d.get("other_dels", 0)) for d in details)
         has_approval = "APPROVED" in (cr["rev_states"] or [])
@@ -1690,6 +1894,7 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
             other_churn=other_churn,
             has_approval=has_approval,
             my_pr_num=int(pr["number"]),
+            hunk_status=hunk_status,
         )
         oth_url = str(cr["url"] or "")
         oth_id = f"PR:{cr['key']}"
@@ -1754,6 +1959,7 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
                 "files_url": f"{oth_url}/files" if oth_url else "",
                 "overlap": overlap_paths,
                 "overlap_details": details,
+                "hunk_status": hunk_status,
                 "risk": risk,
                 "recommendation": rec,
                 "diff_command": diff_cmd,

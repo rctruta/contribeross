@@ -13,7 +13,21 @@ from contribeross.graph import ContriberossGraph, normalize_repo_path
 from contribeross.preflight import SubgraphPayload
 
 _SEV_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+_ALLOWED_SEVERITIES = frozenset(_SEV_RANK.keys())
 _SARIF_LEVEL_MAP = {"error": "HIGH", "warning": "MEDIUM", "note": "LOW", "none": "INFO"}
+
+
+def _safe_severity(raw: object) -> str:
+    val = str(raw or "MEDIUM").strip().upper()
+    return val if val in _ALLOWED_SEVERITIES else "MEDIUM"
+
+
+def _safe_line(raw: object) -> int:
+    try:
+        n = int(raw)  # type: ignore[arg-type]
+        return n if n >= 1 else 1
+    except (TypeError, ValueError):
+        return 1
 
 
 class TriagedFinding(BaseModel):
@@ -25,7 +39,7 @@ class TriagedFinding(BaseModel):
     line: int
     message: str
     remediation: str = ""
-    status: str  # "ACTIONABLE" | "SKIP — OPEN PR" | "SKIP — DEAD CODE" | "LOW PRIORITY"
+    status: str  # "ACTIONABLE" | "LOW PRIORITY" | "SKIP — OPEN PR" | "SKIP — DEAD CODE"
     reason: str
     open_prs: list[dict[str, Any]] = Field(default_factory=list)
     calling_workflows: list[str] = Field(default_factory=list)
@@ -40,6 +54,7 @@ class SecurityTriageReport(BaseModel):
     filter_severity: str = ""
     total_findings: int = 0
     actionable_count: int = 0
+    low_priority_count: int = 0
     skipped_open_pr_count: int = 0
     skipped_dead_code_count: int = 0
     rules: list[dict[str, Any]] = Field(default_factory=list)
@@ -49,6 +64,8 @@ class SecurityTriageReport(BaseModel):
 
 def parse_security_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Parse findings from either `ai-sec-gate --format json` or SARIF 2.1.0."""
+    if not isinstance(payload, dict):
+        return []
     out: list[dict[str, Any]] = []
 
     # Format 1: ai-sec-gate JSON (`adapters[].findings[]`)
@@ -64,14 +81,14 @@ def parse_security_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
                     continue
                 out.append(
                     {
-                        "rule_id": str(item.get("rule_id") or "UNKNOWN"),
-                        "severity": str(item.get("severity") or "MEDIUM").upper(),
+                        "rule_id": str(item.get("rule_id") or "UNKNOWN")[:64],
+                        "severity": _safe_severity(item.get("severity")),
                         "path": path,
-                        "line": int(item.get("line") or 1),
-                        "message": str(item.get("message") or ""),
-                        "remediation": str(item.get("remediation") or ""),
+                        "line": _safe_line(item.get("line")),
+                        "message": str(item.get("message") or "")[:500],
+                        "remediation": str(item.get("remediation") or "")[:500],
                         "tool": "ai-sec-gate",
-                        "language": str(item.get("language") or adapter.get("language") or ""),
+                        "language": str(item.get("language") or adapter.get("language") or "")[:40],
                     }
                 )
         return out
@@ -81,21 +98,30 @@ def parse_security_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
         for run in payload["runs"]:
             if not isinstance(run, dict):
                 continue
-            driver = (run.get("tool") or {}).get("driver") or {}
-            tool_name = str(driver.get("name") or "sarif")
-            for res in run.get("results") or []:
+            tool_obj = run.get("tool")
+            driver = tool_obj.get("driver") if isinstance(tool_obj, dict) else None
+            tool_name = str(driver.get("name") or "sarif")[:64] if isinstance(driver, dict) else "sarif"
+            results = run.get("results")
+            if not isinstance(results, list):
+                continue
+            for res in results:
                 if not isinstance(res, dict):
                     continue
-                rule_id = str(res.get("ruleId") or "UNKNOWN")
+                rule_id = str(res.get("ruleId") or "UNKNOWN")[:64]
                 level = str(res.get("level") or "warning").lower()
                 severity = _SARIF_LEVEL_MAP.get(level, "MEDIUM")
-                msg = str((res.get("message") or {}).get("text") or "")
-                locs = res.get("locations") or []
-                if not locs:
+                msg_obj = res.get("message")
+                msg = str(msg_obj.get("text") or "")[:500] if isinstance(msg_obj, dict) else ""
+                locs = res.get("locations")
+                if not isinstance(locs, list) or not locs or not isinstance(locs[0], dict):
                     continue
-                phys = (locs[0].get("physicalLocation") or {})
-                uri = str((phys.get("artifactLocation") or {}).get("uri") or "")
-                line = int((phys.get("region") or {}).get("startLine") or 1)
+                phys = locs[0].get("physicalLocation")
+                if not isinstance(phys, dict):
+                    continue
+                art = phys.get("artifactLocation")
+                uri = str(art.get("uri") or "") if isinstance(art, dict) else ""
+                reg = phys.get("region")
+                line = _safe_line(reg.get("startLine") if isinstance(reg, dict) else 1)
                 path = normalize_repo_path(uri)
                 if not path:
                     continue
@@ -174,8 +200,9 @@ def triage_security_findings(
 ) -> SecurityTriageReport:
     """Graph-triage overlaid SecurityFindings against open PRs, dead code, workflows & reviewers."""
     t0 = time.perf_counter()
-    repo_rows = graph.execute("MATCH (r:Repo) RETURN r.full_name AS name LIMIT 1")
+    repo_rows = graph.execute("MATCH (r:Repo) RETURN r.full_name AS name, coalesce(r.default_branch, 'main') AS def_branch LIMIT 1")
     repo = str(repo_rows[0]["name"]) if repo_rows else ""
+    default_branch = str(repo_rows[0]["def_branch"]) if repo_rows else "main"
 
     rule_rows = graph.execute(
         """
@@ -200,7 +227,7 @@ def triage_security_findings(
                coalesce(sf.remediation, '') AS remediation,
                coalesce(f.category, '') AS category,
                coalesce(f.missing_workflow_ref, '') AS missing_wf,
-               collect(DISTINCT {number: op.number, title: op.title, draft: coalesce(op.draft, false), url: coalesce(op.url, '')}) AS open_prs,
+               collect(DISTINCT {number: op.number, title: op.title, draft: coalesce(op.draft, false), base_ref: coalesce(op.base_ref, ''), url: coalesce(op.url, '')}) AS open_prs,
                collect(DISTINCT w.name) AS workflows,
                collect(DISTINCT caller.path) AS callers,
                collect(DISTINCT rev.login) AS reviewers
@@ -210,6 +237,7 @@ def triage_security_findings(
 
     findings: list[TriagedFinding] = []
     actionable = 0
+    low_priority = 0
     skipped_pr = 0
     skipped_dead = 0
 
@@ -228,18 +256,25 @@ def triage_security_findings(
             edges.append({"source": src, "target": dst, "type": rel})
 
     for row in rows:
-        open_prs = [p for p in (row["open_prs"] or []) if p.get("number") is not None]
+        # Exclude release-branch backport PRs (base_ref != default_branch) from main-branch dedup
+        open_prs = [
+            p
+            for p in (row["open_prs"] or [])
+            if p.get("number") is not None
+            and (not p.get("base_ref") or str(p["base_ref"]) == default_branch)
+        ]
         workflows = sorted({str(w) for w in (row["workflows"] or []) if w})
         callers = sorted({str(c) for c in (row["callers"] or []) if c})
         reviewers = sorted({str(r) for r in (row["reviewers"] or []) if r})
         missing_wf = str(row["missing_wf"] or "")
         category = str(row["category"] or "")
         path = str(row["path"])
+        sev = _safe_severity(row["severity"])
 
         if open_prs:
             status = "SKIP — OPEN PR"
             pr_nums = ", ".join(f"#{p['number']}" for p in open_prs[:3])
-            reason = f"Already touched by open PR(s): {pr_nums} — avoid duplicate security PR."
+            reason = f"File already touched by open PR(s): {pr_nums} — verify overlap before opening a duplicate PR."
             skipped_pr += 1
         elif missing_wf:
             status = "SKIP — DEAD CODE"
@@ -247,15 +282,19 @@ def triage_security_findings(
             skipped_dead += 1
         elif category == "script" and not workflows and not callers:
             status = "SKIP — DEAD CODE"
-            reason = "Offline/orphan script with 0 workflow callers and 0 code references."
+            reason = "Offline/orphan script with 0 workflow callers and 0 code/doc references."
             skipped_dead += 1
+        elif sev in ("LOW", "INFO"):
+            status = "LOW PRIORITY"
+            reason = f"{sev}-severity finding — verify high maintainer ROI before proposing an upstream PR."
+            low_priority += 1
         else:
             status = "ACTIONABLE"
             reach_parts: list[str] = []
             if workflows:
                 reach_parts.append(f"called by {len(workflows)} workflow(s)")
             if callers:
-                reach_parts.append(f"imported by {', '.join(callers[:2])}")
+                reach_parts.append(f"referenced by {', '.join(callers[:2])}")
             reach_txt = "; ".join(reach_parts) if reach_parts else "reachable repo file"
             reason = f"No open colliding PR ({reach_txt})."
             actionable += 1
@@ -263,7 +302,7 @@ def triage_security_findings(
         tf = TriagedFinding(
             key=str(row["key"]),
             rule_id=str(row["rule_id"]),
-            severity=str(row["severity"]),
+            severity=sev,
             tool=str(row["tool"]),
             path=path,
             line=int(row["line"]),
@@ -278,7 +317,7 @@ def triage_security_findings(
         )
         findings.append(tf)
 
-    status_rank = {"ACTIONABLE": 0, "SKIP — OPEN PR": 1, "SKIP — DEAD CODE": 2}
+    status_rank = {"ACTIONABLE": 0, "LOW PRIORITY": 1, "SKIP — OPEN PR": 2, "SKIP — DEAD CODE": 3}
     findings.sort(
         key=lambda f: (status_rank.get(f.status, 3), _SEV_RANK.get(f.severity, 9), f.path, f.line)
     )
@@ -326,6 +365,7 @@ def triage_security_findings(
         filter_severity=severity,
         total_findings=len(findings),
         actionable_count=actionable,
+        low_priority_count=low_priority,
         skipped_open_pr_count=skipped_pr,
         skipped_dead_code_count=skipped_dead,
         rules=rule_rows,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import islice
 from pathlib import Path
 import re
 from typing import Any
@@ -10,27 +11,130 @@ import relate
 
 from contribeross.embeddings import EMBEDDING_DIM, embed_text
 
-_WRITE_CLAUSE_RE = re.compile(
-    r"\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|ALTER|FOREACH|LOAD\s+CSV|INSERT)\b",
+_FORBIDDEN_CYPHER_RE = re.compile(
+    r"\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|ALTER|FOREACH|LOAD|COPY|INSERT|CALL|USE|CHECKPOINT|GRANT|REVOKE|DENY|INSTALL|ATTACH)\b",
     re.IGNORECASE,
 )
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+_CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
+
+
+def is_valid_repo_slug(repo: str) -> bool:
+    """Return True if repo matches GitHub owner/name format with no traversal segments."""
+    cleaned = repo.strip()
+    if not _REPO_SLUG_RE.fullmatch(cleaned):
+        return False
+    owner, name = cleaned.split("/", 1)
+    return owner not in (".", "..") and name not in (".", "..")
+
+
+def sanitize_http_url(url: str) -> str:
+    """Allow only http(s) URLs and neutralize Markdown/link breakout characters."""
+    cleaned = _CTRL_WS_RE.sub("", str(url or ""))
+    if not (cleaned.startswith("https://") or cleaned.startswith("http://")):
+        return ""
+    return (
+        cleaned.replace("(", "%28")
+        .replace(")", "%29")
+        .replace("|", "%7C")
+        .replace("`", "%60")
+        .replace("<", "%3C")
+        .replace(">", "%3E")
+    )
 
 
 def normalize_repo_path(path: str) -> str:
-    """Normalize a repository-relative path without stripping leading dotfiles like `.github/`."""
-    cleaned = path.strip()
+    """Normalize a repository-relative path without stripping leading dotfiles like `.github/`.
+
+    Rejects URI schemes, NUL bytes, and parent-directory (`..`) traversal segments.
+    """
+    cleaned = str(path or "").strip()
+    if not cleaned or "\x00" in cleaned or "://" in cleaned:
+        return ""
+    cleaned = cleaned.replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    return cleaned.lstrip("/")
+    cleaned = cleaned.lstrip("/")
+    parts = [seg for seg in cleaned.split("/") if seg and seg != "."]
+    if not parts or any(seg == ".." for seg in parts):
+        return ""
+    return "/".join(parts)
 
 
 def is_read_only_cypher(query: str) -> bool:
-    """Return True if a Cypher query contains no mutation or DDL clauses."""
-    # Strip single- and double-quoted string literals before checking keywords
-    stripped = re.sub(r"'[^']*'|\"[^\"]*\"", "''", query)
-    # Strip line comments
-    stripped = re.sub(r"//[^\n]*", "", stripped)
-    return _WRITE_CLAUSE_RE.search(stripped) is None
+    """Single-pass Cypher lexer verifying a query has no comments/quotes desync, writes, DDL, CALL, or `;`."""
+    if not query or not query.strip():
+        return False
+    out: list[str] = []
+    n = len(query)
+    i = 0
+    while i < n:
+        ch = query[i]
+        nxt = query[i + 1] if i + 1 < n else ""
+        # Line comment // ...
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and query[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        # Block comment /* ... */ (fail closed if unclosed)
+        if ch == "/" and nxt == "*":
+            end = query.find("*/", i + 2)
+            if end == -1:
+                return False
+            i = end + 2
+            out.append(" ")
+            continue
+        # Single- or double-quoted string literal (respecting backslash escapes)
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            closed = False
+            while i < n:
+                c = query[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == quote:
+                    if i + 1 < n and query[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return False
+            out.append(" '' ")
+            continue
+        # Backticked identifier `...`
+        if ch == "`":
+            i += 1
+            closed = False
+            while i < n:
+                if query[i] == "`":
+                    if i + 1 < n and query[i + 1] == "`":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return False
+            out.append(" ident ")
+            continue
+        # Reject stacked statements
+        if ch == ";":
+            return False
+        out.append(ch)
+        i += 1
+
+    lexed = "".join(out).strip()
+    if not lexed:
+        return False
+    return _FORBIDDEN_CYPHER_RE.search(lexed) is None
 
 
 class ContriberossGraph:
@@ -50,18 +154,30 @@ class ContriberossGraph:
     def close(self) -> None:
         self._db.close()
 
-    def execute(self, cypher: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    def execute(
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        max_rows: int | None = None,
+    ) -> list[dict[str, Any]]:
         """Execute parameterized Cypher and return rows as plain dicts."""
         cursor = self._db.execute(cypher, params or {})
+        if max_rows is not None and max_rows > 0:
+            return [dict(row) for row in islice(cursor, max_rows)]
         return [dict(row) for row in cursor]
 
     def execute_read_only(
-        self, cypher: str, params: dict[str, Any] | None = None
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        max_rows: int = 200,
     ) -> list[dict[str, Any]]:
-        """Execute a verified read-only Cypher query."""
+        """Execute a verified read-only Cypher query with a streaming row cap."""
         if not is_read_only_cypher(cypher):
             raise ValueError("Only read-only Cypher queries are permitted on this endpoint.")
-        return self.execute(cypher, params)
+        return self.execute(cypher, params, max_rows=max_rows)
 
     def ensure_schema(self) -> None:
         """Create lookup, full-text, and vector indexes idempotently."""
@@ -91,19 +207,26 @@ class ContriberossGraph:
         description: str = "",
         default_branch: str = "main",
         url: str = "",
+        ingested_at: str = "",
+        open_prs_truncated: bool = False,
     ) -> None:
+        safe_url = sanitize_http_url(url) or (f"https://github.com/{full_name}" if is_valid_repo_slug(full_name) else "")
         self._db.execute(
             """
             MERGE (r:Repo {full_name: $full_name})
             SET r.description = $description,
                 r.default_branch = $default_branch,
-                r.url = $url
+                r.url = $url,
+                r.ingested_at = CASE WHEN $ingested_at <> '' THEN $ingested_at ELSE coalesce(r.ingested_at, '') END,
+                r.open_prs_truncated = $open_prs_truncated
             """,
             {
                 "full_name": full_name,
                 "description": description,
                 "default_branch": default_branch,
-                "url": url or f"https://github.com/{full_name}",
+                "url": safe_url,
+                "ingested_at": ingested_at,
+                "open_prs_truncated": bool(open_prs_truncated),
             },
         )
 
@@ -180,9 +303,17 @@ class ContriberossGraph:
         updated_at: str = "",
         author: str = "",
         author_association: str = "",
+        assignees: list[str] | None = None,
+        comment_count: int = 0,
+        claim_signals: list[str] | None = None,
     ) -> None:
         key = f"{repo}#{number}"
         label_list = labels or []
+        assignee_list = [str(a).strip().lstrip("@") for a in (assignees or []) if str(a).strip()]
+        claim_list = [str(c).strip() for c in (claim_signals or []) if str(c).strip()][:5]
+        safe_url = sanitize_http_url(url) or (
+            f"https://github.com/{repo}/issues/{number}" if is_valid_repo_slug(repo) else ""
+        )
         snippet = body[:1500]
         search_text = f"{title} {' '.join(label_list)} {snippet}".strip()
         emb = embed_text(search_text, EMBEDDING_DIM)
@@ -197,6 +328,9 @@ class ContriberossGraph:
                 i.url = $url,
                 i.created_at = $created_at,
                 i.updated_at = $updated_at,
+                i.assignees = $assignees,
+                i.comment_count = $comment_count,
+                i.claim_signals = $claim_signals,
                 i.search_text = $search_text,
                 i.embedding = vector($emb, $dim, FLOAT32)
             """,
@@ -207,9 +341,12 @@ class ContriberossGraph:
                 "title": title,
                 "state": state.lower(),
                 "labels": label_list,
-                "url": url or f"https://github.com/{repo}/issues/{number}",
+                "url": safe_url,
                 "created_at": created_at,
                 "updated_at": updated_at,
+                "assignees": assignee_list,
+                "comment_count": int(comment_count),
+                "claim_signals": claim_list,
                 "search_text": search_text,
                 "emb": emb,
                 "dim": EMBEDDING_DIM,
@@ -240,12 +377,16 @@ class ContriberossGraph:
         author: str = "",
         author_association: str = "",
         draft: bool = False,
+        base_ref: str = "",
         files: list[str] | None = None,
     ) -> None:
         key = f"{repo}#{number}"
         label_list = labels or []
-        file_list = [normalize_repo_path(f) for f in (files or []) if f.strip()]
+        file_list = [normalize_repo_path(f) for f in (files or []) if normalize_repo_path(f)]
         norm_state = "merged" if merged_at else state.lower()
+        safe_url = sanitize_http_url(url) or (
+            f"https://github.com/{repo}/pull/{number}" if is_valid_repo_slug(repo) else ""
+        )
         snippet = body[:1500]
         file_tokens = " ".join(file_list[:40])
         search_text = f"{title} {' '.join(label_list)} {file_tokens} {snippet}".strip()
@@ -258,6 +399,7 @@ class ContriberossGraph:
                 p.title = $title,
                 p.state = $state,
                 p.draft = $draft,
+                p.base_ref = $base_ref,
                 p.labels = $labels,
                 p.url = $url,
                 p.created_at = $created_at,
@@ -273,8 +415,9 @@ class ContriberossGraph:
                 "title": title,
                 "state": norm_state,
                 "draft": bool(draft),
+                "base_ref": base_ref.strip(),
                 "labels": label_list,
-                "url": url or f"https://github.com/{repo}/pull/{number}",
+                "url": safe_url,
                 "created_at": created_at,
                 "updated_at": updated_at,
                 "merged_at": merged_at,
@@ -304,18 +447,21 @@ class ContriberossGraph:
         additions: int = 0,
         deletions: int = 0,
         status: str = "modified",
+        hunks: list[str] | None = None,
     ) -> None:
         clean_path = normalize_repo_path(file_path)
         if not clean_path:
             return
         self.upsert_file(clean_path)
+        hunk_list = [str(h).strip() for h in (hunks or []) if str(h).strip()][:24]
         self._db.execute(
             """
             MATCH (p:PullRequest {key: $pr_key}), (f:File {path: $path})
             MERGE (p)-[r:TOUCHES]->(f)
             SET r.additions = $additions,
                 r.deletions = $deletions,
-                r.status = $status
+                r.status = $status,
+                r.hunks = $hunks
             """,
             {
                 "pr_key": pr_key,
@@ -323,6 +469,7 @@ class ContriberossGraph:
                 "additions": int(additions),
                 "deletions": int(deletions),
                 "status": status,
+                "hunks": hunk_list,
             },
         )
 

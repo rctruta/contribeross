@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 import sys
 
+import relate
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 
@@ -58,16 +60,16 @@ def _render_report_terminal(report: PreflightReport) -> None:
     ]
     if report.target_issue:
         header_lines.append(
-            f"[bold]Issue:[/bold] #{report.target_issue['number']} ({report.target_issue['state']}) — {report.target_issue['title']}"
+            f"[bold]Issue:[/bold] #{report.target_issue['number']} ({escape_markup(str(report.target_issue['state']))}) — {escape_markup(str(report.target_issue['title']))}"
         )
     if report.target_files:
-        shown = ", ".join(report.target_files[:8])
+        shown = ", ".join(escape_markup(f) for f in report.target_files[:8])
         extra = f" (+{len(report.target_files) - 8} more)" if len(report.target_files) > 8 else ""
         header_lines.append(f"[bold]Target files:[/bold] {shown}{extra}")
     if report.query_text:
-        header_lines.append(f"[bold]Query:[/bold] {report.query_text}")
+        header_lines.append(f"[bold]Query:[/bold] {escape_markup(report.query_text)}")
     for reason in report.reasons:
-        header_lines.append(f"• {reason}")
+        header_lines.append(f"• {escape_markup(reason)}")
 
     console.print(Panel("\n".join(header_lines), title=report.verdict, border_style=style))
 
@@ -195,8 +197,11 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
 def _cmd_preflight(args: argparse.Namespace) -> int:
     db_path = Path(args.db)
     if not db_path.exists():
-        console.print(f"[red]Database not found:[/red] {db_path}")
+        console.print(f"[red]Database not found:[/red] {escape_markup(str(db_path))}")
         return 1
+    if args.issue is None and not (args.file or []) and not (args.query or "").strip():
+        console.print("[red]Provide at least one target:[/red] --issue N, --file PATH, or --query TEXT.")
+        return 2
     with ContriberossGraph(db_path, read_only=True) as g:
         report = run_preflight(
             g,
@@ -208,7 +213,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
     if args.viz:
         written = write_preflight_html(report, args.viz)
         if not args.json:
-            console.print(f"[cyan]Interactive graph written to:[/cyan] {written}")
+            console.print(f"[cyan]Interactive graph written to:[/cyan] {escape_markup(str(written))}")
     if args.json:
         print(report.model_dump_json(indent=2))
     else:
@@ -294,13 +299,17 @@ def _cmd_triage(args: argparse.Namespace) -> int:
     t.add_column("Title")
     t.add_column("Graph Signals")
     for cand in report.candidates:
-        color = "green" if cand.status.startswith("SAFE") else ("red" if cand.status.startswith("AVOID") else "yellow")
+        color = (
+            "green"
+            if cand.status.startswith(("SAFE", "CANDIDATE"))
+            else ("red" if cand.status.startswith("AVOID") else "yellow")
+        )
         t.add_row(
             f"{cand.score}/100",
-            f"[{color}]{cand.status}[/{color}]",
+            f"[{color}]{escape_markup(cand.status)}[/{color}]",
             f"#{cand.number}",
-            cand.title[:54],
-            "; ".join(cand.reasons[:2]),
+            escape_markup(cand.title[:54]),
+            escape_markup("; ".join(cand.reasons[:2])),
         )
     console.print(t)
     return 0
@@ -351,7 +360,7 @@ def _cmd_contributor(args: argparse.Namespace) -> int:
 def _cmd_hotspots(args: argparse.Namespace) -> int:
     db_path = Path(args.db)
     if not db_path.exists():
-        console.print(f"[red]Database not found:[/red] {db_path}")
+        console.print(f"[red]Database not found:[/red] {escape_markup(str(db_path))}")
         return 1
     with ContriberossGraph(db_path, read_only=True) as g:
         report = repo_hotspots(g)
@@ -360,7 +369,7 @@ def _cmd_hotspots(args: argparse.Namespace) -> int:
         return 0
     console.print(
         Panel(
-            f"[bold]{report.repo}[/bold] ({report.elapsed_ms} ms)\n"
+            f"[bold]{escape_markup(report.repo)}[/bold] ({report.elapsed_ms} ms)\n"
             f"Merge-conflict files (>=2 open PRs): {len(report.conflict_files)} | "
             f"Dead-code candidates: {len(report.dead_code_files)} | "
             f"Hidden governance maintainers: {len(report.hidden_maintainers)} | "
@@ -369,6 +378,52 @@ def _cmd_hotspots(args: argparse.Namespace) -> int:
             border_style="yellow",
         )
     )
+    if report.conflict_files:
+        tc = Table(title="Merge-Conflict Magnets (>= 2 Open PRs)")
+        tc.add_column("Open PRs", justify="right", style="bold red")
+        tc.add_column("File", overflow="fold")
+        tc.add_column("PR Numbers")
+        for item in report.conflict_files[:12]:
+            prs = ", ".join(f"#{p['number']}" for p in (item.get("prs") or [])[:5])
+            tc.add_row(str(item.get("open_pr_count", 0)), escape_markup(str(item.get("path", ""))), prs)
+        console.print(tc)
+    if report.dead_code_files:
+        td = Table(title="Dead-Code / Orphan Script Candidates")
+        td.add_column("Signal", style="yellow")
+        td.add_column("File", overflow="fold")
+        td.add_column("Detail")
+        for item in report.dead_code_files[:12]:
+            mwf = str(item.get("missing_workflow_ref") or "")
+            sig = "MISSING WORKFLOW" if mwf else "0 REFS"
+            detail = f'Looks up deleted workflow "{mwf}"' if mwf else f"category={item.get('category', '')}"
+            td.add_row(sig, escape_markup(str(item.get("path", ""))), escape_markup(detail))
+        console.print(td)
+    if report.hidden_maintainers:
+        th = Table(title="Hidden Governance Maintainers (Private Org Membership)")
+        th.add_column("Login", style="bold")
+        th.add_column("Governance Role", style="magenta")
+        th.add_column("GitHub Assoc")
+        th.add_column("PRs Reviewed", justify="right")
+        for item in report.hidden_maintainers[:12]:
+            th.add_row(
+                f"@{escape_markup(str(item.get('login', '')))}",
+                escape_markup(str(item.get("role", ""))),
+                escape_markup(str(item.get("github_association") or "hidden")),
+                str(item.get("prs_reviewed", 0)),
+            )
+        console.print(th)
+    if report.coupled_pairs:
+        tp = Table(title="Frequently Co-Changed File Pairs")
+        tp.add_column("Commits", justify="right", style="cyan")
+        tp.add_column("File A", overflow="fold")
+        tp.add_column("File B", overflow="fold")
+        for item in report.coupled_pairs[:10]:
+            tp.add_row(
+                f"{item.get('count', 0)}x",
+                escape_markup(str(item.get("file_a", ""))),
+                escape_markup(str(item.get("file_b", ""))),
+            )
+        console.print(tp)
     return 0
 
 
@@ -412,9 +467,10 @@ def _cmd_security_triage(args: argparse.Namespace) -> int:
         return 0
     console.print(
         Panel(
-            f"[bold]{report.repo}[/bold] ({report.elapsed_ms} ms)\n"
+            f"[bold]{escape_markup(report.repo)}[/bold] ({report.elapsed_ms} ms)\n"
             f"Total findings: {report.total_findings} | "
             f"[green]Actionable: {report.actionable_count}[/green] | "
+            f"[cyan]Low priority: {report.low_priority_count}[/cyan] | "
             f"[red]Skip (open PR): {report.skipped_open_pr_count}[/red] | "
             f"[yellow]Skip (dead code): {report.skipped_dead_code_count}[/yellow]",
             title="Graph-Triaged Security Findings",
@@ -423,14 +479,24 @@ def _cmd_security_triage(args: argparse.Namespace) -> int:
     )
     if report.findings:
         t = Table(title="Triaged Security Findings (Reachability + Open-PR Deduplication)")
-        t.add_column("Status")
-        t.add_column("Sev")
-        t.add_column("Rule", style="cyan")
-        t.add_column("Location")
-        t.add_column("Graph Context")
+        t.add_column("Status", no_wrap=True)
+        t.add_column("Sev", no_wrap=True)
+        t.add_column("Rule", style="cyan", no_wrap=True)
+        t.add_column("Location", overflow="fold", ratio=2)
+        t.add_column("Graph Context", overflow="fold", ratio=3)
         for f in report.findings[:20]:
-            c = "green" if f.status == "ACTIONABLE" else ("red" if "OPEN PR" in f.status else "yellow")
-            t.add_row(f"[{c}]{f.status}[/{c}]", f.severity, f.rule_id, f"{f.path}:{f.line}", f.reason)
+            c = (
+                "green"
+                if f.status == "ACTIONABLE"
+                else ("cyan" if f.status == "LOW PRIORITY" else ("red" if "OPEN PR" in f.status else "yellow"))
+            )
+            t.add_row(
+                f"[{c}]{escape_markup(f.status)}[/{c}]",
+                escape_markup(f.severity),
+                escape_markup(f.rule_id),
+                escape_markup(f"{f.path}:{f.line}"),
+                escape_markup(f.reason),
+            )
         console.print(t)
     return 0
 
@@ -602,7 +668,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    rc = args.func(args)
+    try:
+        rc = args.func(args)
+    except (relate.OperationalError, ValueError, FileNotFoundError, PermissionError) as exc:
+        console.print(f"[red]Error:[/red] {escape_markup(str(exc))}")
+        sys.exit(1)
     sys.exit(rc)
 
 
