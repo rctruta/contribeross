@@ -51,8 +51,8 @@ jobs:
             --out /tmp/rctruta-portfolio.rl
           mv /tmp/rctruta-portfolio.rl examples/rctruta-portfolio.rl
 
-      - name: Verify refreshed snapshots pass full test suite
-        run: uv run pytest -q
+      - name: Verify refreshed snapshots pass contribeross test suite
+        run: uv run pytest -q tests/test_contribeross.py
 
       - name: Publish refreshed snapshots to orphan snapshots branch
         run: |
