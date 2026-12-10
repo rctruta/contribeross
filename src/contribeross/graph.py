@@ -209,16 +209,25 @@ class ContriberossGraph:
         url: str = "",
         ingested_at: str = "",
         open_prs_truncated: bool = False,
+        language: str = "",
+        stars: int = 0,
+        created_at: str = "",
+        topics: list[str] | None = None,
     ) -> None:
         safe_url = sanitize_http_url(url) or (f"https://github.com/{full_name}" if is_valid_repo_slug(full_name) else "")
+        topic_list = [str(t).strip() for t in (topics or []) if str(t).strip()][:12]
         self._db.execute(
             """
             MERGE (r:Repo {full_name: $full_name})
-            SET r.description = $description,
-                r.default_branch = $default_branch,
-                r.url = $url,
+            SET r.description = CASE WHEN $description <> '' THEN $description ELSE coalesce(r.description, '') END,
+                r.default_branch = CASE WHEN $default_branch <> '' THEN $default_branch ELSE coalesce(r.default_branch, 'main') END,
+                r.url = CASE WHEN $url <> '' THEN $url ELSE coalesce(r.url, '') END,
                 r.ingested_at = CASE WHEN $ingested_at <> '' THEN $ingested_at ELSE coalesce(r.ingested_at, '') END,
-                r.open_prs_truncated = $open_prs_truncated
+                r.open_prs_truncated = CASE WHEN $open_prs_truncated THEN true ELSE coalesce(r.open_prs_truncated, false) END,
+                r.language = CASE WHEN $language <> '' THEN $language ELSE coalesce(r.language, '') END,
+                r.stars = CASE WHEN $stars > 0 THEN $stars ELSE coalesce(r.stars, 0) END,
+                r.created_at = CASE WHEN $created_at <> '' THEN $created_at ELSE coalesce(r.created_at, '') END,
+                r.topics = CASE WHEN size($topics) > 0 THEN $topics ELSE coalesce(r.topics, []) END
             """,
             {
                 "full_name": full_name,
@@ -227,6 +236,10 @@ class ContriberossGraph:
                 "url": safe_url,
                 "ingested_at": ingested_at,
                 "open_prs_truncated": bool(open_prs_truncated),
+                "language": language.strip(),
+                "stars": int(stars),
+                "created_at": created_at.strip(),
+                "topics": topic_list,
             },
         )
 
@@ -235,10 +248,13 @@ class ContriberossGraph:
         login: str,
         name: str = "",
         github_association: str = "",
+        bio: str = "",
+        url: str = "",
     ) -> None:
         norm_login = login.strip().lstrip("@")
         if not norm_login:
             return
+        safe_url = sanitize_http_url(url) or f"https://github.com/{norm_login}"
         self._db.execute(
             """
             MERGE (p:Person {login: $login})
@@ -246,9 +262,17 @@ class ContriberossGraph:
                 p.github_association = CASE
                     WHEN $assoc <> '' THEN $assoc
                     ELSE coalesce(p.github_association, '')
-                END
+                END,
+                p.bio = CASE WHEN $bio <> '' THEN $bio ELSE coalesce(p.bio, '') END,
+                p.url = CASE WHEN $url <> '' THEN $url ELSE coalesce(p.url, '') END
             """,
-            {"login": norm_login, "name": name.strip(), "assoc": github_association.strip()},
+            {
+                "login": norm_login,
+                "name": name.strip(),
+                "assoc": github_association.strip(),
+                "bio": bio.strip()[:300],
+                "url": safe_url,
+            },
         )
 
     def upsert_file(
@@ -530,6 +554,73 @@ class ContriberossGraph:
             MERGE (a)-[:MENTIONS]->(b)
             """,
             {"src": src_key, "dst": dst_key},
+        )
+
+    def link_pr_in_repo(self, pr_key: str, repo: str) -> None:
+        self.upsert_repo(repo)
+        self._db.execute(
+            """
+            MATCH (p:PullRequest {key: $pr_key}), (r:Repo {full_name: $repo})
+            MERGE (p)-[:IN_REPO]->(r)
+            """,
+            {"pr_key": pr_key, "repo": repo},
+        )
+
+    def link_issue_in_repo(self, issue_key: str, repo: str) -> None:
+        self.upsert_repo(repo)
+        self._db.execute(
+            """
+            MATCH (i:Issue {key: $issue_key}), (r:Repo {full_name: $repo})
+            MERGE (i)-[:IN_REPO]->(r)
+            """,
+            {"issue_key": issue_key, "repo": repo},
+        )
+
+    def link_contributed_to(
+        self,
+        login: str,
+        repo: str,
+        *,
+        external: bool = False,
+        first_activity: str = "",
+        last_activity: str = "",
+        first_commit_at: str = "",
+        commit_count: int = 0,
+    ) -> None:
+        norm_login = login.strip().lstrip("@")
+        if not norm_login or not repo:
+            return
+        self.upsert_person(norm_login)
+        self.upsert_repo(repo)
+        self._db.execute(
+            """
+            MATCH (u:Person {login: $login}), (r:Repo {full_name: $repo})
+            MERGE (u)-[c:CONTRIBUTED_TO]->(r)
+            SET c.external = $external,
+                c.first_activity = CASE
+                    WHEN $first_act <> '' AND (coalesce(c.first_activity, '') = '' OR $first_act < c.first_activity)
+                    THEN $first_act ELSE coalesce(c.first_activity, '')
+                END,
+                c.last_activity = CASE
+                    WHEN $last_act <> '' AND $last_act > coalesce(c.last_activity, '')
+                    THEN $last_act ELSE coalesce(c.last_activity, '')
+                END,
+                c.first_commit_at = CASE
+                    WHEN $first_commit <> '' THEN $first_commit ELSE coalesce(c.first_commit_at, '')
+                END,
+                c.commit_count = CASE
+                    WHEN $commit_count > 0 THEN $commit_count ELSE coalesce(c.commit_count, 0)
+                END
+            """,
+            {
+                "login": norm_login,
+                "repo": repo,
+                "external": bool(external),
+                "first_act": first_activity.strip(),
+                "last_act": last_activity.strip(),
+                "first_commit": first_commit_at.strip(),
+                "commit_count": int(commit_count),
+            },
         )
 
     def link_issue_mentions_file(self, issue_key: str, file_path: str) -> None:

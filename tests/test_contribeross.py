@@ -828,3 +828,58 @@ def test_red_team_and_black_box_security_regressions(tmp_path: Path) -> None:
         assert st == 400
         st2, _, _ = dispatch_ui_request(g, "GET", "/api/handoff?mode=preflight&issue=abc")
         assert st2 == 400
+
+
+def test_cross_repo_portfolio_profile_and_html_export(tmp_path: Path) -> None:
+    """Verify cross-repo Relate portfolio graph, governance-aware reviewers, and XSS-safe HTML export."""
+    from contribeross.portfolio_html import render_portfolio_html, write_portfolio_html
+    from contribeross.profile import build_portfolio_report, validate_github_login
+
+    assert validate_github_login("@rctruta") == "rctruta"
+    with pytest.raises(ValueError):
+        validate_github_login("bad/login;rm")
+
+    rl_path = tmp_path / "portfolio.rl"
+    with ContriberossGraph(rl_path) as g:
+        g.ensure_schema()
+        g.upsert_person("rctruta", name="Ramona C. Truta", bio="Data & AI Systems Engineer")
+        g.upsert_repo("apache/datafusion", language="Rust", stars=8000, url="https://github.com/apache/datafusion")
+        g.upsert_repo("rctruta/sql-benchmarks-dagster", language="Python", stars=12, created_at="2025-11-25T06:28:05Z")
+        g.link_contributed_to("rctruta", "apache/datafusion", external=True, first_activity="2026-11-10T00:00:00Z")
+        g.link_contributed_to(
+            "rctruta",
+            "rctruta/sql-benchmarks-dagster",
+            external=False,
+            first_commit_at="2025-11-25T01:28:05-05:00",
+            commit_count=150,
+        )
+        g.upsert_pr(
+            "apache/datafusion",
+            28008,
+            "Fix rustdoc_trim ReDoS <!-- <script>alert(1)</script> -->",
+            "closed",
+            merged_at="2026-12-09T00:00:00Z",
+            author="rctruta",
+            url="https://github.com/apache/datafusion/pull/28008",
+        )
+        g.link_pr_in_repo("apache/datafusion#28008", "apache/datafusion")
+        g.link_governs("kumarUjjawal", "apache/datafusion", "Committer", "governance.md")
+        g.link_reviewed("kumarUjjawal", "apache/datafusion#28008", state="APPROVED", github_association="CONTRIBUTOR")
+
+        rep = build_portfolio_report(g, "rctruta")
+        assert rep.found
+        assert rep.totals["upstream_merged_prs"] == 1
+        assert rep.totals["external_repos"] == 1
+        assert rep.totals["own_repos"] == 1
+        assert rep.reviewers and rep.reviewers[0].login == "kumarUjjawal"
+        assert rep.reviewers[0].governance_role == "Committer"
+        assert rep.reviewers[0].approvals == 1
+        assert rep.earliest_activity == "2025-11-25"
+
+        html_text = render_portfolio_html(rep)
+        assert "Powered by Relate by Neo4j" in html_text
+        assert "<!-- <script>" not in html_text
+        assert "\\u003c!-- \\u003cscript\\u003e" in html_text
+
+        out_html = write_portfolio_html(rep, tmp_path / "out.html")
+        assert out_html.exists() and out_html.stat().st_size > 4000

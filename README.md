@@ -24,6 +24,9 @@ Contributing to real open-source repositories fails in predictable ways when hum
 uvx contribeross ingest datafusion-contrib/datafusion-variant --out dfv.rl
 uvx contribeross ui dfv.rl
 uvx contribeross handoff dfv.rl --contributor @your-handle
+
+# Generate a shareable, zero-CDN interactive Contributor Graph Portfolio for ANY GitHub handle!
+uvx contribeross profile rctruta --out rctruta.rl --html rctruta-graph.html
 ```
 
 Or install as a persistent CLI tool:

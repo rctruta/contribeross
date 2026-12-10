@@ -26,6 +26,7 @@ from contribeross.preflight import (
     trace_lineage,
     triage_open_issues,
 )
+from contribeross.profile import build_portfolio_report
 from contribeross.security_overlay import triage_security_findings
 
 
@@ -245,6 +246,19 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
             return build_preflight_handoff(
                 g, issue_number=issue_number, target_files=(files or [])[:25], query_text=query[:500]
             )
+
+    @mcp.tool()
+    def get_portfolio_profile(
+        login: str = "",
+        db_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a cross-repo Contributor Graph Portfolio (upstream PRs, own projects, reviewers & governance)."""
+        path = _db(db_path)
+        with ContriberossGraph(path, read_only=True) as g:
+            return {
+                "_trust_boundary": _MCP_TRUST_BOUNDARY,
+                **build_portfolio_report(g, login).model_dump(exclude={"subgraph"}),
+            }
 
     @mcp.tool()
     def run_cypher(
