@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
 import sys
 import webbrowser
 
@@ -639,19 +640,60 @@ _DEMO_SNAPSHOTS = (
 _MAX_DEMO_BYTES = 25 * 1024 * 1024
 
 
-def _cache_dir(subdir: str) -> Path:
-    d = Path.home() / ".cache" / "contribeross" / subdir
+def _cache_dir(subdir: str, base_dir: str | Path | None = None) -> Path:
+    root = Path(base_dir).expanduser() if base_dir else (Path.home() / ".cache" / "contribeross")
+    d = root / subdir
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-def _ensure_demo_snapshots(*, refresh: bool = False) -> list[str]:
-    """Return local examples/ if inside a clone, or fetch prebuilt demo .rl snapshots into ~/.cache/contribeross/demo/."""
+def _confirm_demo_download(missing: list[str], dest_dir: Path) -> bool:
+    """Ask explicit user permission before downloading prebuilt .rl snapshots from GitHub."""
+    console.print(
+        Panel(
+            f"[bold]Download {len(missing)} public Relate demo snapshot(s) from GitHub?[/bold]\n"
+            f"Source: [cyan]{_DEMO_SNAPSHOT_BASES[0]}[/cyan]\n"
+            f"Files:  [dim]{', '.join(missing)}[/dim] (~1.7 MB total)\n"
+            f"Save to: [cyan]{dest_dir}[/cyan]  [dim](override with --dir <path>)[/dim]",
+            title="Download Confirmation",
+            border_style="yellow",
+        )
+    )
+    if not sys.stdin.isatty():
+        raise PermissionError(
+            f"Refusing to download demo snapshots without confirmation in non-interactive mode. "
+            f"Re-run with --yes (and optional --dir {dest_dir}) or pass a local .rl file path."
+        )
+    try:
+        answer = input("Proceed with download? [y/N]: ").strip().lower()
+    except EOFError:
+        return False
+    return answer in {"y", "yes"}
+
+
+def _ensure_demo_snapshots(
+    *,
+    refresh: bool = False,
+    cache_base: str | Path | None = None,
+    yes: bool = False,
+) -> list[str]:
+    """Return local examples/ if inside a clone, or fetch prebuilt demo .rl snapshots with explicit consent."""
     local_examples = Path("examples")
-    if not refresh and (local_examples / _DEMO_SNAPSHOTS[0]).is_file():
+    if not refresh and not cache_base and (local_examples / _DEMO_SNAPSHOTS[0]).is_file():
         return [str(local_examples)]
 
-    cache_dir = _cache_dir("demo")
+    cache_dir = _cache_dir("demo", base_dir=cache_base)
+    missing = [
+        fname
+        for fname in _DEMO_SNAPSHOTS
+        if refresh or not (cache_dir / fname).is_file() or (cache_dir / fname).stat().st_size == 0
+    ]
+    if missing and not yes:
+        if not _confirm_demo_download(missing, cache_dir):
+            raise PermissionError(
+                "Download cancelled. Pass a local .rl file path or run `contribeross ui owner/repo` instead."
+            )
+
     paths: list[str] = []
     with httpx.Client(
         timeout=30.0,
@@ -660,10 +702,10 @@ def _ensure_demo_snapshots(*, refresh: bool = False) -> list[str]:
     ) as client:
         for fname in _DEMO_SNAPSHOTS:
             dest = cache_dir / fname
-            if not refresh and dest.is_file() and dest.stat().st_size > 0:
+            if fname not in missing:
                 paths.append(str(dest))
                 continue
-            console.print(f"[dim]Downloading demo snapshot {fname}...[/dim]")
+            console.print(f"[dim]Downloading demo snapshot {fname} -> {dest}...[/dim]")
             data: bytes | None = None
             last_exc: Exception | None = None
             for base in _DEMO_SNAPSHOT_BASES:
@@ -680,7 +722,7 @@ def _ensure_demo_snapshots(*, refresh: bool = False) -> list[str]:
                 raise FileNotFoundError(f"Could not download demo snapshot {fname}")
             if len(data) > _MAX_DEMO_BYTES:
                 raise ValueError(f"Demo snapshot {fname} exceeds size limit")
-            tmp = dest.with_suffix(".rl.tmp")
+            tmp = dest.with_name(f".{dest.stem}.tmp.rl")
             tmp.write_bytes(data)
             tmp.replace(dest)
             paths.append(str(dest))
@@ -694,10 +736,12 @@ def _resolve_ui_targets(
     refresh: bool = False,
     max_prs: int = 40,
     max_issues: int = 40,
+    cache_base: str | Path | None = None,
+    yes: bool = False,
 ) -> list[str]:
     """Resolve UI targets: local .rl path/dir, --demo snapshots, or live GitHub owner/repo slug."""
     if demo or not targets:
-        return _ensure_demo_snapshots(refresh=refresh)
+        return _ensure_demo_snapshots(refresh=refresh, cache_base=cache_base, yes=yes)
 
     resolved: list[str] = []
     for raw in targets:
@@ -707,16 +751,23 @@ def _resolve_ui_targets(
             continue
         if is_valid_repo_slug(raw):
             owner, repo = raw.split("/", 1)
-            cache_rl = _cache_dir("repos") / f"{owner}__{repo}.rl"
+            cache_rl = _cache_dir("repos", base_dir=cache_base) / f"{owner}__{repo}.rl"
+            # Clean up any legacy directory left by non-.rl temp suffix in <=0.2.1
+            if cache_rl.is_dir():
+                shutil.rmtree(cache_rl)
             if refresh or not cache_rl.is_file():
                 console.print(
                     f"[cyan]Ingesting live GitHub repo [bold]{escape_markup(raw)}[/bold] into {cache_rl}...[/cyan]"
                 )
-                tmp_rl = cache_rl.with_suffix(".rl.tmp")
-                try:
-                    tmp_rl.unlink()
-                except OSError:
-                    pass
+                # Keep the `.rl` suffix so Relate writes a single portable .rl file (not a directory!)
+                tmp_rl = cache_rl.with_name(f".{cache_rl.stem}.tmp.rl")
+                if tmp_rl.is_dir():
+                    shutil.rmtree(tmp_rl)
+                else:
+                    try:
+                        tmp_rl.unlink()
+                    except OSError:
+                        pass
                 with ContriberossGraph(tmp_rl, read_only=False) as g:
                     ingest_repository(
                         repo=raw,
@@ -737,15 +788,15 @@ def _print_quickstart() -> None:
     console.print(
         Panel(
             "[bold]Embedded OSS Preflight & Contributor Graph powered by Relate by Neo4j[/bold]\n\n"
-            "[bold cyan]1. Launch the Original OSS Preflight Explorer (zero-clone demo):[/bold cyan]\n"
-            "   [green]uvx contribeross ui --demo[/green]\n\n"
+            "[bold cyan]1. Launch the OSS Preflight Explorer (prebuilt 3-repo demo):[/bold cyan]\n"
+            "   [green]uvx contribeross ui --demo[/green]  [dim](asks before downloading; add --dir <path> or --yes)[/dim]\n\n"
             "[bold cyan]2. Explore ANY live GitHub repository in one command:[/bold cyan]\n"
             "   [green]uvx contribeross ui datafusion-contrib/datafusion-variant[/green]\n"
-            "   [green]uvx contribeross ui apache/datafusion --max-prs 30[/green]\n\n"
-            "[bold cyan]3. Generate a Cross-Repo Contributor Graph Portfolio (HTML + .rl):[/bold cyan]\n"
-            "   [green]uvx contribeross profile rctruta --out rctruta.rl --html rctruta-graph.html[/green]\n\n"
+            "   [green]uvx contribeross ui owner/repo --max-prs 30 --dir ./graphs[/green]\n\n"
+            "[bold cyan]3. Generate a Cross-Repo Contributor Graph Portfolio for ANY GitHub user:[/bold cyan]\n"
+            "   [green]uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html[/green]\n\n"
             "[bold cyan]4. Export an Agent Context Brief or run the 13-tool MCP server:[/bold cyan]\n"
-            "   [green]uvx contribeross handoff repo.rl --contributor @your-handle[/green]\n"
+            "   [green]uvx contribeross handoff repo.rl --contributor @<github-handle>[/green]\n"
             "   [green]uvx contribeross mcp --db repo.rl[/green]\n\n"
             "[dim]Run `contribeross --help` for all 14 subcommands and flags.[/dim]",
             title=f"contribeross v{__version__}",
@@ -761,13 +812,22 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         refresh=bool(args.refresh),
         max_prs=int(args.max_prs),
         max_issues=int(args.max_issues),
+        cache_base=args.dir,
+        yes=bool(args.yes),
     )
-    server = create_ui_server(db_targets, port=args.port)
+    requested_port = 8765 if args.port is None else int(args.port)
+    auto_port = args.port is None
+    server = create_ui_server(db_targets, port=requested_port, auto_port=auto_port)
     url = f"http://127.0.0.1:{server.server_port}"
     db_list = ", ".join(server.db_map.keys())
+    port_note = (
+        f"\n[yellow]Note: port {requested_port} was in use; bound to {server.server_port} automatically.[/yellow]"
+        if server.server_port != requested_port
+        else ""
+    )
     console.print(
         Panel(
-            f"Serving live Relate Preflight Explorer at [bold cyan]{url}[/bold cyan]\n"
+            f"Serving live Relate Preflight Explorer at [bold cyan]{url}[/bold cyan]{port_note}\n"
             f"Loaded snapshot(s): [dim]{db_list}[/dim] (read-only)\n"
             "Press Ctrl+C to stop.",
             title="contribeross ui",
@@ -922,11 +982,13 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         help="Path(s) to Relate .rl file(s)/folder, or GitHub owner/repo slug(s). Omit or pass --demo for prebuilt demo snapshots.",
     )
-    p_ui.add_argument("--demo", action="store_true", help="Launch with the prebuilt 3-repo demo snapshots (zero git clone needed)")
+    p_ui.add_argument("--demo", action="store_true", help="Launch with the prebuilt 3-repo demo snapshots (prompts before downloading)")
+    p_ui.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt when downloading demo snapshots")
+    p_ui.add_argument("--dir", default=None, help="Directory to store downloaded/cached .rl files (default: ~/.cache/contribeross)")
     p_ui.add_argument("--refresh", action="store_true", help="Re-download demo snapshots or re-ingest live GitHub repo(s)")
     p_ui.add_argument("--max-prs", type=int, default=40, help="Max recent PRs when auto-ingesting a GitHub owner/repo (default: 40)")
     p_ui.add_argument("--max-issues", type=int, default=40, help="Max recent issues when auto-ingesting a GitHub owner/repo (default: 40)")
-    p_ui.add_argument("--port", type=int, default=8765, help="Local port on 127.0.0.1 (default: 8765)")
+    p_ui.add_argument("--port", type=int, default=None, help="Local port on 127.0.0.1 (default: 8765, auto-picks next free port if busy)")
     p_ui.add_argument("--open", action="store_true", help="Automatically open the explorer URL in your default browser")
     p_ui.set_defaults(func=_cmd_ui)
 
@@ -945,7 +1007,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(0)
     try:
         rc = args.func(args)
-    except (relate.OperationalError, ValueError, FileNotFoundError, PermissionError, httpx.HTTPError) as exc:
+    except (relate.OperationalError, ValueError, FileNotFoundError, PermissionError, OSError, httpx.HTTPError) as exc:
         console.print(f"[red]Error:[/red] {escape_markup(str(exc))}")
         sys.exit(1)
     sys.exit(rc)

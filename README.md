@@ -32,7 +32,7 @@ uvx contribeross ui --demo
 uvx contribeross ui datafusion-contrib/datafusion-variant
 
 # 4. Generate a shareable, zero-CDN interactive Contributor Graph Portfolio for ANY GitHub handle
-uvx contribeross profile rctruta --out rctruta.rl --html rctruta-graph.html
+uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html
 ```
 
 Or install as a persistent CLI tool:

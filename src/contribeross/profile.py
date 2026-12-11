@@ -1329,7 +1329,10 @@ def build_portfolio_report(
                 column=2,
                 scope=scope,
             )
-            add_edge(rid, pid, pr["state"].upper())
+            pr_verb = {"merged": "MERGED", "open": "OPENED", "closed": "CLOSED"}.get(
+                str(pr["state"]).lower(), "OPENED"
+            )
+            add_edge(rid, pid, pr_verb)
 
         if rs.external:
             for iss in rs.issues[:3]:
@@ -1345,7 +1348,7 @@ def build_portfolio_report(
                     column=2,
                     scope=scope,
                 )
-                add_edge(rid, iid, "ISSUE")
+                add_edge(rid, iid, "REPORTED")
 
     rev_by_login = {r.login: r for r in reviewers}
     for r_login, pr_key, r_state in reviewer_pr_edges:
