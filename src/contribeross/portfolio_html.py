@@ -362,8 +362,18 @@ const CARD_W = 222, CARD_H = 58;
 const COL_LABELS = ["AUTHOR", "REPOSITORIES", "PRs & ISSUES (HIGHLIGHTS)", "UPSTREAM REVIEWERS"];
 let width = 800, height = 600, panX = 0, panY = 0, scale = 1;
 let nodes = [], edges = [], colMeta = [];
-let hovered = null, selected = null, dragging = null, panning = false, lastX = 0, lastY = 0;
+let hovered = null, selected = null, dragging = null, panning = false, panMoved = false, lastX = 0, lastY = 0;
 let forceAlpha = 0, needsRedraw = true;
+
+function updateStageHud() {
+  const hud = document.getElementById("stage-hud");
+  if (!hud) return;
+  if (selected) {
+    hud.textContent = "Locked on " + selected.title.slice(0, 36) + " · Drag/zoom freely · Click empty canvas or Esc to unlock";
+  } else {
+    hud.textContent = nodes.length + " nodes · " + edges.length + " edges · Scroll or +/− to zoom · Click any card to lock path";
+  }
+}
 
 function resize() {
   const dpr = window.devicePixelRatio || 1;
@@ -436,8 +446,7 @@ function buildGraphFromState() {
 
   selected = state.selectedId ? (map.get(state.selectedId) || null) : null;
   if (!selected) { state.selectedId = null; hideDrawer(); }
-  document.getElementById("stage-hud").textContent =
-    nodes.length + " nodes · " + edges.length + " edges · Scroll or +/− to zoom · Drag to pan";
+  updateStageHud();
   applyLayout();
 }
 
@@ -585,7 +594,18 @@ function lineagePathToOrigin(spot, edgeList) {
 function showDrawer(n) {
   const el = document.getElementById("drawer");
   el.textContent = "";
-  const h = document.createElement("h4"); h.textContent = n.title; el.appendChild(h);
+  const topRow = document.createElement("div");
+  topRow.style.display = "flex"; topRow.style.justifyContent = "space-between"; topRow.style.alignItems = "flex-start"; topRow.style.gap = "8px";
+  const h = document.createElement("h4"); h.textContent = n.title; topRow.appendChild(h);
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button"; closeBtn.textContent = "×"; closeBtn.title = "Unlock selection (Esc)";
+  closeBtn.style.padding = "1px 6px"; closeBtn.style.fontSize = "13px"; closeBtn.style.flexShrink = "0";
+  closeBtn.addEventListener("click", () => {
+    selected = null; state.selectedId = null;
+    hideDrawer(); highlightSelectedCard(); updateStageHud(); needsRedraw = true;
+  });
+  topRow.appendChild(closeBtn);
+  el.appendChild(topRow);
   const path = lineagePathToOrigin(n, edges);
   if (path.length > 1) {
     const lp = document.createElement("div"); lp.className = "muted";
@@ -661,6 +681,7 @@ function focusNodeById(nid, fallbackId) {
   panX = width / 2 - target.x * scale;
   panY = height / 2 - target.y * scale;
   highlightSelectedCard();
+  updateStageHud();
   needsRedraw = true;
 }
 
@@ -675,12 +696,12 @@ canvas.addEventListener("mousedown", (ev) => {
   const w = toWorld(ev.clientX - r.left, ev.clientY - r.top);
   const hit = hitTest(w.x, w.y);
   lastX = ev.clientX; lastY = ev.clientY;
+  panMoved = false;
   if (hit) {
     dragging = hit; selected = hit; state.selectedId = hit.id;
-    showDrawer(hit); highlightSelectedCard(); needsRedraw = true;
+    showDrawer(hit); highlightSelectedCard(); updateStageHud(); needsRedraw = true;
   } else {
-    panning = true; selected = null; state.selectedId = null;
-    hideDrawer(); highlightSelectedCard(); needsRedraw = true;
+    panning = true;
   }
 });
 window.addEventListener("mousemove", (ev) => {
@@ -689,15 +710,27 @@ window.addEventListener("mousemove", (ev) => {
     const w = toWorld(ev.clientX - r.left, ev.clientY - r.top);
     dragging.x = w.x; dragging.y = w.y; needsRedraw = true;
   } else if (panning) {
-    panX += ev.clientX - lastX; panY += ev.clientY - lastY;
+    const dx = ev.clientX - lastX, dy = ev.clientY - lastY;
+    if (Math.hypot(dx, dy) > 2) panMoved = true;
+    panX += dx; panY += dy;
     lastX = ev.clientX; lastY = ev.clientY; needsRedraw = true;
   } else {
     const w = toWorld(ev.clientX - r.left, ev.clientY - r.top);
     const hit = hitTest(w.x, w.y);
-    if (hit !== hovered) { hovered = hit; canvas.style.cursor = hit ? "pointer" : "grab"; needsRedraw = true; }
+    if (hit !== hovered) {
+      hovered = hit;
+      canvas.style.cursor = hit ? "pointer" : "grab";
+      if (!selected) needsRedraw = true;
+    }
   }
 });
-window.addEventListener("mouseup", () => { dragging = null; panning = false; });
+window.addEventListener("mouseup", () => {
+  if (panning && !panMoved && selected) {
+    selected = null; state.selectedId = null;
+    hideDrawer(); highlightSelectedCard(); updateStageHud(); needsRedraw = true;
+  }
+  dragging = null; panning = false; panMoved = false;
+});
 canvas.addEventListener("wheel", (ev) => {
   ev.preventDefault();
   const r = canvas.getBoundingClientRect();
@@ -714,6 +747,10 @@ window.addEventListener("keydown", (ev) => {
   if (ev.key === "+" || ev.key === "=") zoomBy(1.2);
   else if (ev.key === "-") zoomBy(0.83);
   else if (ev.key === "0") fitToView();
+  else if (ev.key === "Escape" && selected) {
+    selected = null; state.selectedId = null;
+    hideDrawer(); highlightSelectedCard(); updateStageHud(); needsRedraw = true;
+  }
 });
 
 function roundRect(x, y, w, h, r) {
@@ -757,7 +794,7 @@ function draw() {
   if (!needsRedraw) { requestAnimationFrame(draw); return; }
   needsRedraw = false;
 
-  const spot = hovered || selected;
+  const spot = selected || hovered;
   const { litNodes, litEdges } = computeLineage(spot, edges);
 
   ctx.clearRect(0, 0, width, height);

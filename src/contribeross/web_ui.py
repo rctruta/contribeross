@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -371,7 +372,7 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <h3>Contributor / My PRs</h3>
       <div style="display:flex;gap:6px;margin-bottom:8px;">
-        <input id="author-input" list="dl-authors" type="text" placeholder="GitHub handle (e.g. rctruta)" style="flex:1">
+        <input id="author-input" list="dl-authors" type="text" placeholder="GitHub handle (<github-handle>)" style="flex:1">
         <datalist id="dl-authors"></datalist>
         <button class="primary" id="author-btn">Inspect</button>
       </div>
@@ -474,7 +475,7 @@ const ctx = canvas.getContext("2d");
 let width = 800, height = 600, dpr = window.devicePixelRatio || 1;
 let scale = 1, panX = 0, panY = 0;
 let nodes = [], edges = [];
-let dragging = null, selected = null, hovered = null, panning = false, lastX = 0, lastY = 0;
+let dragging = null, selected = null, hovered = null, panning = false, panMoved = false, lastX = 0, lastY = 0;
 let needsRedraw = true;
 
 function resize() {
@@ -1611,6 +1612,7 @@ canvas.addEventListener("mousedown", (ev) => {
   const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
   const hit = pickNode(w.x, w.y);
   lastX = ev.clientX; lastY = ev.clientY;
+  panMoved = false;
   if (hit) { dragging = hit; selected = hit; showDrawer(hit); needsRedraw = true; }
   else { panning = true; }
 });
@@ -1622,7 +1624,7 @@ canvas.addEventListener("mousemove", (ev) => {
   if (hit !== hovered) {
     hovered = hit;
     canvas.style.cursor = hit ? "pointer" : "grab";
-    needsRedraw = true;
+    if (!selected) needsRedraw = true;
   }
 });
 window.addEventListener("mousemove", (ev) => {
@@ -1632,12 +1634,25 @@ window.addEventListener("mousemove", (ev) => {
     dragging.x = w.x; dragging.y = w.y; dragging.vx = 0; dragging.vy = 0;
     needsRedraw = true;
   } else if (panning) {
-    panX += ev.clientX - lastX; panY += ev.clientY - lastY;
+    const dx = ev.clientX - lastX, dy = ev.clientY - lastY;
+    if (Math.hypot(dx, dy) > 2) panMoved = true;
+    panX += dx; panY += dy;
     lastX = ev.clientX; lastY = ev.clientY;
     needsRedraw = true;
   }
 });
-window.addEventListener("mouseup", () => { dragging = null; panning = false; });
+window.addEventListener("mouseup", () => {
+  if (panning && !panMoved && selected) {
+    selected = null; closeDrawer(); needsRedraw = true;
+  }
+  dragging = null; panning = false; panMoved = false;
+});
+window.addEventListener("keydown", (ev) => {
+  if (document.activeElement && (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "TEXTAREA")) return;
+  if (ev.key === "Escape" && selected) {
+    selected = null; closeDrawer(); needsRedraw = true;
+  }
+});
 canvas.addEventListener("wheel", (ev) => {
   ev.preventDefault();
   const rect = canvas.getBoundingClientRect();
@@ -1760,7 +1775,7 @@ function draw() {
   if (!needsRedraw) { requestAnimationFrame(draw); return; }
   needsRedraw = false;
 
-  const spotlight = hovered || selected;
+  const spotlight = selected || hovered;
   const { litIds, litEdges } = computeFocusLineage(spotlight, nodes, edges);
 
   ctx.clearRect(0, 0, width, height);
@@ -2089,7 +2104,7 @@ def _expand_db_paths(db_paths: str | Path | list[str | Path]) -> list[Path]:
     resolved: list[Path] = []
     for item in raw_list:
         p = Path(item).expanduser().resolve()
-        if p.is_dir():
+        if p.is_dir() and p.suffix.lower() != ".rl":
             resolved.extend(sorted(p.glob("*.rl")))
         elif p.exists():
             resolved.append(p)
@@ -2156,6 +2171,8 @@ class RelateUIHTTPServer(HTTPServer):
 def create_ui_server(
     db_path: str | Path | list[str | Path],
     port: int = 8765,
+    *,
+    auto_port: bool = True,
 ) -> RelateUIHTTPServer:
     """Create a loopback-only single-threaded HTTP server backed by read-only Relate .rl graph(s)."""
     paths = _expand_db_paths(db_path)
@@ -2266,4 +2283,25 @@ def create_ui_server(
             )
             self._write(status, ctype, payload)
 
-    return RelateUIHTTPServer(("127.0.0.1", port), paths, Handler)
+    if port == 0 or not auto_port:
+        try:
+            return RelateUIHTTPServer(("127.0.0.1", port), paths, Handler)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                raise OSError(
+                    f"Port {port} is already in use on 127.0.0.1. Stop the existing server or pass --port {port + 1}."
+                ) from exc
+            raise
+
+    last_err: OSError | None = None
+    for candidate in range(port, port + 20):
+        try:
+            return RelateUIHTTPServer(("127.0.0.1", candidate), paths, Handler)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                last_err = exc
+                continue
+            raise
+    raise OSError(
+        f"Ports {port}–{port + 19} are all in use on 127.0.0.1. Pass --port <free-port>."
+    ) from last_err

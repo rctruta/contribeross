@@ -1129,3 +1129,56 @@ def test_cli_zero_args_quickstart_and_ui_target_resolution(tmp_path: Path) -> No
 
     with pytest.raises(FileNotFoundError):
         _resolve_ui_targets(["not-a-valid-path-or-slug!!"])
+
+
+def test_v022_regressions_verb_edges_selection_freeze_auto_port_and_consent(tmp_path: Path) -> None:
+    """Verify verb relationship labels, selection-locked canvas highlight, auto-port fallback, .rl file temp naming, and download consent."""
+    from contribeross.cli import _ensure_demo_snapshots
+    from contribeross.portfolio_html import render_portfolio_html
+    from contribeross.profile import build_portfolio_report
+    from contribeross.web_ui import _WEB_UI_HTML, create_ui_server
+
+    # 1. Verb relationship labels (never noun "ISSUE" colliding with node label Issue) + selection freeze (`selected || hovered`)
+    rl_path = tmp_path / ".stage.tmp.rl"
+    final_rl = tmp_path / "repo.rl"
+    with ContriberossGraph(rl_path) as g:
+        g.ensure_schema()
+        g.upsert_person("alice")
+        g.upsert_repo("org/ext", tier="upstream_oss")
+        g.link_contributed_to("alice", "org/ext", external=True, first_activity="2026-12-01T00:00:00Z")
+        g.upsert_issue("org/ext", 42, "Bug report", "open", author="alice")
+        g.upsert_pr("org/ext", 43, "Fix bug", "open", author="alice")
+        g.link_pr_in_repo("org/ext#43", "org/ext")
+    rl_path.replace(final_rl)
+    assert final_rl.is_file()  # .tmp.rl keeps Relate single-file format (never a directory!)
+
+    with ContriberossGraph(final_rl, read_only=True) as g:
+        rep = build_portfolio_report(g, "alice", policy="curated")
+    edge_types = {e["type"] for e in rep.subgraph.edges}
+    assert "ISSUE" not in edge_types
+    assert "REPORTED" in edge_types
+    assert "OPENED" in edge_types
+
+    html_doc = render_portfolio_html(rep)
+    assert "const spot = selected || hovered;" in html_doc
+    assert "const spot = hovered || selected;" not in html_doc
+    assert "const spotlight = selected || hovered;" in _WEB_UI_HTML
+    assert "const spotlight = hovered || selected;" not in _WEB_UI_HTML
+
+    # 2. Auto-port fallback when default port is already in use + friendly error when explicit port is busy
+    srv1 = create_ui_server(final_rl, port=0)
+    try:
+        busy_port = srv1.server_port
+        srv2 = create_ui_server(final_rl, port=busy_port, auto_port=True)
+        try:
+            assert srv2.server_port != busy_port
+        finally:
+            srv2.server_close()
+        with pytest.raises(OSError, match="already in use"):
+            create_ui_server(final_rl, port=busy_port, auto_port=False)
+    finally:
+        srv1.server_close()
+
+    # 3. Demo download refuses silently downloading without consent when non-interactive & --yes not passed
+    with pytest.raises(PermissionError, match="Refusing to download"):
+        _ensure_demo_snapshots(refresh=True, cache_base=tmp_path / "cache", yes=False)
