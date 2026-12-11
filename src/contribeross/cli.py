@@ -827,7 +827,8 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     )
     console.print(
         Panel(
-            f"Serving live Relate Preflight Explorer at [bold cyan]{url}[/bold cyan]{port_note}\n"
+            f"Serving live Relate Preflight Explorer at [link={url}][bold cyan]{url}[/bold cyan][/link]{port_note}\n"
+            f"[dim]Open link: Cmd+Click (macOS) or Ctrl+Click (Linux/Windows), or launch with --open[/dim]\n"
             f"Loaded snapshot(s): [dim]{db_list}[/dim] (read-only)\n"
             "Press Ctrl+C to stop.",
             title="contribeross ui",

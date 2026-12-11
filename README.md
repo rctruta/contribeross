@@ -9,91 +9,33 @@
 [![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
 [![Powered by Relate](https://img.shields.io/badge/Graph-Relate_by_Neo4j-018bff.svg)](https://github.com/relatedb/relate)
 
-**Embedded OSS preflight & contributor graph — conflict radar, governance mapping, and verifiable portfolios powered by [Relate by Neo4j](https://github.com/relatedb/relate).**
-
-Contributing to real open-source repositories fails in predictable ways when humans or coding agents treat a repo as flat files plus ad-hoc keyword search: you accidentally duplicate an already-open PR, submit a fix on dead code whose CI workflow was deleted years ago, miss a Sphinx/CI blast radius, or trust GitHub's `authorAssociation: "CONTRIBUTOR"` when a reviewer is actually an official Committer/PMC member with private org membership.
-
-`contribeross` connects both halves of the open-source lifecycle inside **portable Relate `.rl` property graphs** — zero database server, zero Docker, zero external API keys required for querying:
-1. **Before you contribute (Single-Repo Preflight):** Models a repo's issues, PRs, hunk line ranges, comment claims, reviews, governance docs (`GOVERNANCE.md`, `CODEOWNERS`), GitHub Actions workflows, Python/Rust imports, git co-change history, and `ai-sec-gate`/SARIF security findings.
-2. **After you contribute (Cross-Repo Contributor Graph Portfolio):** Models any GitHub contributor's upstream merged/open PRs, governance-verified reviewers, exact GitHub GraphQL population metrics, and canonical verified PyPI/npm/MCP `(:Artifact)` packages — exported as a zero-CDN interactive HTML graph (live example: [`ramonactruta.com/graph/`](https://ramonactruta.com/graph/)).
+Embedded OSS preflight and contributor provenance graph powered by [Relate by Neo4j](https://github.com/relatedb/relate) — catch colliding open PRs, dead code, hidden governance maintainers, and security scanner noise before writing code, or export verifiable cross-repo contributor portfolios from single portable `.rl` files.
 
 ---
 
-## Install / Run Anywhere (`uvx`)
+## Use case
 
-```bash
-# 1. Print quickstart commands
-uvx contribeross
+Open-source contributors and AI coding agents routinely waste maintainer review time when they inspect repositories with flat file search and disconnected GitHub API calls:
+- **Duplicate PR collisions:** Starting work on a file or issue that an open PR is already modifying (or that someone already claimed in issue comments).
+- **Dead-code traps:** Fixing static-analysis findings in scripts referencing deleted CI workflows or zero inbound callers.
+- **Hidden governance authority:** Trusting GitHub's `authorAssociation: "CONTRIBUTOR"` when a reviewer's org membership is private, even though `GOVERNANCE.md` lists them as an official Committer or PMC member.
+- **Unseen blast radius:** Modifying a small helper without tracing inbound Sphinx/CI workflows, AST imports, covering tests, or git co-change pairs.
+- **Verifiable contributor provenance:** Connecting an engineer's upstream merged PRs, governance-verified reviewers, exact GitHub GraphQL metrics, and published PyPI/npm/MCP packages in one auditable graph rather than flat bullet lists.
 
-# 2. Launch the ORIGINAL 3-repo OSS Preflight Explorer (zero git clone, zero API keys!)
-uvx contribeross ui --demo
-
-# 3. Explore ANY live GitHub repository in one command (auto-ingests + launches Web UI)
-uvx contribeross ui datafusion-contrib/datafusion-variant
-
-# 4. Generate a shareable, zero-CDN interactive Contributor Graph Portfolio for ANY GitHub handle
-uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html
-```
-
-Or install as a persistent CLI tool:
-
-```bash
-uv tool install contribeross
-```
+The relationships that matter are multi-hop: `PullRequest -[:TOUCHES]-> File <-[:TOUCHES]- PullRequest`, `Person -[:GOVERNS]-> Repo`, `Workflow -[:CALLS_FILE]-> File <-[:FOUND_IN]- SecurityFinding`, `File -[:REFERENCES|TESTS|CO_CHANGED_WITH]-> File`, and `Person -[:CONTRIBUTED_TO]-> Repo -[:SHIPS]-> Artifact`.
 
 ---
 
-## 30-Second Offline Quickstart (Zero API Keys, Zero Server)
+## How it uses Relate
 
-Four real, prebuilt Relate `.rl` snapshots are included in [`examples/`](examples/) (`apache/datafusion`, `datafusion-contrib/datafusion-variant`, `rctruta/contribeross`, and cross-repo contributor graph `rctruta-portfolio.rl`):
-
-```bash
-git clone https://github.com/rctruta/contribeross.git
-cd contribeross
-uv sync
-
-# 1. Active Collision Radar -> catches real open PR #27560 touching .github/workflows/extended.yml
-uv run contribeross preflight examples/apache-datafusion-demo.rl \
-  --file .github/workflows/extended.yml \
-  --viz /tmp/collision.html
-
-# 2. Dead-Code Detector -> flags dev/release/download-python-wheels.py referencing deleted workflow "Python Release Build"
-uv run contribeross preflight examples/apache-datafusion-demo.rl \
-  --file dev/release/download-python-wheels.py
-
-# 3. Governance & Blast Radius -> surfaces Sphinx conf.py callers + hidden Apache Committers from governance.md
-uv run contribeross preflight examples/apache-datafusion-demo.rl \
-  --file docs/rustdoc_trim.py
-
-# 4. Issue Lineage -> maps datafusion-variant #175 to open PR #226 (1 hop), #227 (3 hops), reviewers & co-changed files
-uv run contribeross preflight examples/datafusion-variant.rl --issue 175
-
-# 5. Safe-to-Pick Open Issue Triage -> ranks all open issues in ~2 ms using multi-hop collision & dead-code signals
-uv run contribeross triage examples/apache-datafusion-demo.rl
-
-# 6. Contributor Ego-Graph ("My PRs") -> live conflict radar on any contributor's open PRs, reviewers & adjacent issues
-uv run contribeross contributor examples/datafusion-variant.rl <github-handle>
-
-# 7. Repo-Wide Graph Hotspots -> merge-conflict magnets, dead code, hidden committers & coupled files
-uv run contribeross hotspots examples/apache-datafusion-demo.rl
-
-# 8. Security Finding Graph Overlay -> graph-triages real ai-sec-gate findings on apache/datafusion in ~3 ms
-#    (auto-eliminates findings already fixed by open PR #27560 or living in dead code!)
-uv run contribeross security-triage examples/apache-datafusion-demo.rl
-
-# 9. Agent Context Brief -> export a compact Markdown handoff ready to paste into any coding agent
-uv run contribeross handoff examples/datafusion-variant.rl --contributor <github-handle>
-
-# 10. Live Interactive Web Explorer -> loads ALL .rl snapshots in examples/ (with 1-click "Copy Agent Brief" buttons)
-uv run contribeross ui examples/
-# Open http://127.0.0.1:8765 — see docs/USER_GUIDE.md for the 5-minute walkthrough
-```
-
-Or open `/tmp/collision.html` in any browser for a **zero-CDN, standalone interactive force-directed graph** snapshot.
-
----
-
-## Why This Requires a Graph (Graph Schema in Relate)
+- **Mode:** `single file` (`.rl`)
+- **Why this mode:**
+  - **Zero-server portability & offline verification:** One `.rl` file ships in git (`examples/`), refreshes daily via GitHub Actions (`snapshots` branch), and opens in milliseconds with zero Docker, zero running server, and zero API keys required for querying.
+  - **Safe concurrent read-only access:** CLI commands, the loopback Web Explorer (`contribeross ui`), the 13-tool FastMCP server (`contribeross mcp`), and the official native `relate` binary all read the exact same `.rl` file concurrently (`read_only=True`).
+  - **Full Relate v1.6.0 query surface in-process:** Uses persistent `FULLTEXT INDEX`, `VECTOR INDEX` (`WITH [state]`, `SEARCH ... SCORE AS` + Reciprocal Rank Fusion over deterministic 256-dim embeddings), and Cypher 25 `SHORTEST 1` quantified path patterns directly inside `relate-db`.
+- **What the graph models:**
+  - **Nodes:** `Person`, `Repo`, `PullRequest`, `Issue`, `File`, `Workflow`, `SecurityFinding`, `Artifact` (`pypi | npm | mcp | crate | site`).
+  - **Relationships:** `AUTHORED`, `REVIEWED`, `GOVERNS`, `OWNS_PATH`, `TOUCHES` (with hunk line ranges & churn), `CLOSES`, `MENTIONS`, `MENTIONS_FILE`, `CALLS_FILE`, `REFERENCES`, `TESTS`, `CO_CHANGED_WITH`, `FOUND_IN`, `CONTRIBUTED_TO`, `SHIPS`.
 
 ```mermaid
 flowchart LR
@@ -104,6 +46,7 @@ flowchart LR
     PR["PullRequest\n(number, state, fulltext + 256d vector)"]
     File["File\n(path, category, missing_workflow_ref)"]
     Workflow["Workflow\n(name, path, triggers)"]
+    SecurityFinding["SecurityFinding\n(rule_id, severity, line)"]
 
     Person -- "GOVERNS (PMC / Committer)" --> Repo
     Person -- "CONTRIBUTED_TO" --> Repo
@@ -111,46 +54,97 @@ flowchart LR
     Person -- "OWNS_PATH (CODEOWNERS)" --> File
     Person -- "AUTHORED / REVIEWED" --> PR
     Person -- "AUTHORED" --> Issue
-    PR -- "TOUCHES" --> File
+    PR -- "TOUCHES (hunks, +/-)" --> File
     PR -- "CLOSES / MENTIONS" --> Issue
     Issue -- "MENTIONS_FILE" --> File
     Workflow -- "CALLS_FILE" --> File
-    SecurityFinding["SecurityFinding\n(rule_id, severity, line)"]
     SecurityFinding -- "FOUND_IN" --> File
     File -- "REFERENCES / TESTS / CO_CHANGED_WITH" --> File
 ```
 
-> **Full visual walkthrough & UI manual:** [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)
+---
 
-### Six Relate Cypher Capabilities
+## Setup and run
 
-| Capability | Relate Features Used | Real-World Failure Prevented |
-| --- | --- | --- |
-| **1. Collision & Actionable Conflict Playbook** | Direct `TOUCHES` (+adds/-dels), 2-hop overlap, `FULLTEXT INDEX` + `VECTOR INDEX` (`SEARCH` + RRF) | Stops duplicate PRs (`apache/datafusion#27560`) and classifies every overlap (`HIGH`/`MEDIUM`/`LOW` risk, draft status, GitHub diff links, copyable `gh pr diff` & PR comments). |
-| **2. Governance-Aware Reviewer Map** | `OWNS_PATH` + `REVIEWED -> TOUCHES` joined with `GOVERNS` from `GOVERNANCE.md` | Surfaces true subsystem maintainers and flags `HIDDEN GOVERNANCE ROLE` when GitHub hides org membership (Committers & PMC members listed in `GOVERNANCE.md`). |
-| **3. Blast Radius, Covering Tests & Dead Code** | Inbound `CALLS_FILE`, `REFERENCES` (Python AST / Sphinx / Rust `mod` & `use`), `TESTS`, `CO_CHANGED_WITH`, missing-workflow check | Flags unreachable dead scripts (`dev/release/download-python-wheels.py` → missing `"Python Release Build"`), warns on high-blast-radius hooks (`docs/rustdoc_trim.py` ← `docs/source/conf.py`), and lists covering tests to run. |
-| **4. Cross-Issue Lineage & SOTA Web Explorer** | Cypher 25 `SHORTEST 1` + Layered-Card / Cooled-Force Web UI (`contribeross ui`) | Zero-overlap semantic columns, hover spotlight, multi-repo switcher, contributor ego-graph (`My PRs`), and live read-only Cypher console. |
-| **5. Safe-to-Pick Open Issue Triage** | Multi-hop open-issue scoring (`triage`) across `CLOSES`/`MENTIONS`/`TOUCHES`/dead-code edges (`~2 ms`) | Ranks unclaimed, actionable open issues above already-claimed issues (`#26648` → PR `#28183`, `#27941` → PR `#28004`) and umbrella epics. |
-| **6. Security Finding Graph Overlay (`ai-sec-gate` / SARIF)** | `(:SecurityFinding)-[:FOUND_IN]->(:File)` joined with open PRs, dead-code flags & workflows (`~3 ms`) | Auto-eliminates **14 of 17** overlaid `apache/datafusion` findings (5 already fixed by open PR `#27560` + 9 in dead/orphan scripts), surfacing only reachable, unclaimed security fixes. |
-| **7. Cross-Repo Contributor Graph Portfolio (`profile`)** | `(:Person)-[:CONTRIBUTED_TO]->(:Repo)-[:SHIPS]->(:Artifact)` + batched GitHub GraphQL exact totals + full DAG lineage highlighting | Replaces flat link lists with a 100% verifiable zero-CDN interactive graph tracing every upstream PR, governance-verified reviewer, and PyPI/npm/MCP package back to origin ([live example](https://ramonactruta.com/graph/)). |
+**Prerequisites:** Python `>= 3.11` and [`uv`](https://docs.astral.sh/uv/) (optional: `gh auth login` or `GITHUB_TOKEN` for higher GitHub API rate limits during live ingest).
+
+### Option A — Zero-clone via `uvx` (PyPI)
+
+```bash
+# 1. Print quickstart commands
+uvx contribeross
+
+# 2. Launch the interactive 3-repo OSS Preflight Explorer (prompts before downloading ~1.7 MB demo .rl files)
+uvx contribeross ui --demo --open
+
+# 3. Explore ANY live GitHub repository in one command (auto-ingests into a single .rl file + opens Web UI)
+uvx contribeross ui datafusion-contrib/datafusion-variant --open
+
+# 4. Generate a zero-CDN interactive Contributor Graph Portfolio for ANY GitHub handle
+uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html
+```
+
+Or install persistently: `uv tool install contribeross`.
+
+### Option B — Clone & Run Offline in 30 Seconds (Zero API Keys, Zero Network)
+
+```bash
+git clone https://github.com/rctruta/contribeross.git
+cd contribeross
+uv sync
+
+# 1. Launch the live Web Explorer across all bundled .rl snapshots (Cmd/Ctrl+Click the printed URL, or pass --open)
+uv run contribeross ui examples/ --open
+
+# 2. Active Collision Radar -> catches real open PR #27560 touching .github/workflows/extended.yml
+uv run contribeross preflight examples/apache-datafusion-demo.rl --file .github/workflows/extended.yml
+
+# 3. Dead-Code Detector -> flags dev/release/download-python-wheels.py referencing deleted workflow "Python Release Build"
+uv run contribeross preflight examples/apache-datafusion-demo.rl --file dev/release/download-python-wheels.py
+
+# 4. Governance & Blast Radius -> surfaces Sphinx conf.py callers + hidden Committers from governance.md
+uv run contribeross preflight examples/apache-datafusion-demo.rl --file docs/rustdoc_trim.py
+
+# 5. Security Finding Graph Triage -> auto-eliminates 14/17 overlaid apache/datafusion findings in ~2 ms
+uv run contribeross security-triage examples/apache-datafusion-demo.rl
+
+# 6. Safe-to-Pick Open Issue Triage, Hotspots, Contributor Ego-Graph & Agent Context Briefs
+uv run contribeross triage examples/apache-datafusion-demo.rl
+uv run contribeross hotspots examples/apache-datafusion-demo.rl
+uv run contribeross contributor examples/datafusion-variant.rl <github-handle>
+uv run contribeross handoff examples/datafusion-variant.rl --contributor <github-handle>
+```
 
 ---
 
-## Cross-Repo Contributor Graph Portfolio (`contribeross profile`)
+## Where the data lives
 
-Generate a self-contained, zero-CDN interactive graph portfolio for any GitHub handle from a single portable Relate `.rl` database:
+Four real persistent single-file Relate `.rl` databases are committed directly in [`examples/`](examples/) so anyone can inspect and query them offline immediately:
 
-```bash
-# Ingest upstream PRs/issues, GOVERNANCE.md reviewers, exact GraphQL totals, and verified packages/MCPs
-uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html
+| Persistent `.rl` Store | Contents |
+| --- | --- |
+| [`examples/apache-datafusion-demo.rl`](examples/apache-datafusion-demo.rl) | `apache/datafusion` open PR collisions (`#27560`), Apache `governance.md` Committers/PMC roles, Sphinx/workflow callers, dead-code flags, and 17 overlaid `ai-sec-gate` security findings |
+| [`examples/datafusion-variant.rl`](examples/datafusion-variant.rl) | `datafusion-contrib/datafusion-variant` live PRs, hunk line-range overlaps, reviews, and issues |
+| [`examples/contribeross-self.rl`](examples/contribeross-self.rl) | Self-ingested dogfood snapshot of `rctruta/contribeross` (Python AST, workflows, git co-change) |
+| [`examples/rctruta-portfolio.rl`](examples/rctruta-portfolio.rl) | Cross-repo Contributor Graph Portfolio with batched GitHub GraphQL population metrics and canonical verified `(:Artifact)` packages ([live hosted HTML output](https://ramonactruta.com/graph/)) |
 
-# Optional: pass local checkouts for exact git root commit dates, or --policy all to include coursework/exercises
-uvx contribeross profile <github-handle> --local-repos ~/Projects --policy curated --out portfolio.rl --html portfolio-graph.html
-```
+Additionally, [`.github/workflows/update-snapshots.yml`](.github/workflows/update-snapshots.yml) refreshes live snapshots daily at `06:00 UTC` onto the orphan `snapshots` branch so `uvx contribeross ui --demo` stays up to date without touching `main`.
 
-- **Population Metrics ≠ Sampled Highlights:** Fetches exact own-repo totals (`total_merged_prs`, `total_open_prs`, `total_commits`, `latest_tag`) via batched GitHub GraphQL and explicitly labels sampled PR bullet lists.
-- **Canonical Verified Artifacts:** Strictly `<= 1` artifact per `(repo, kind)` verified from repo manifests (`server.json`, `pyproject.toml`, `package.json`) + live PyPI/npm `200 OK` checks, every pill clickable.
-- **Full DAG Lineage Highlighting:** Clicking or hovering any Reviewer, Issue, or PR highlights **all parallel paths back to origin (`@author`)** plus its downstream branch.
+> **Full visual walkthrough & UI manual:** [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)
+
+---
+
+## Seven Relate Cypher Capabilities
+
+| Capability | Relate Features Used | Real-World Failure Prevented |
+| --- | --- | --- |
+| **1. Collision & Actionable Conflict Playbook** | Direct `TOUCHES` (hunk ranges + adds/dels), 2-hop overlap, `FULLTEXT INDEX` + `VECTOR INDEX` (`SEARCH` + RRF) | Stops duplicate PRs (`apache/datafusion#27560`) and classifies overlaps (`HIGH`/`MEDIUM`/`LOW` risk, draft status, `OVERLAPPING`/`NEARBY`/`DISJOINT` hunks, copyable `gh pr diff` & PR comments). |
+| **2. Governance-Aware Reviewer Map** | `OWNS_PATH` + `REVIEWED -> TOUCHES` joined with `GOVERNS` from `GOVERNANCE.md` | Surfaces true subsystem maintainers and flags `HIDDEN GOVERNANCE ROLE` when GitHub hides org membership (Committers & PMC members listed in `GOVERNANCE.md`). |
+| **3. Blast Radius, Covering Tests & Dead Code** | Inbound `CALLS_FILE`, `REFERENCES` (Python AST / Sphinx / Rust `mod` & `use`), `TESTS`, `CO_CHANGED_WITH`, missing-workflow check | Flags unreachable dead scripts (`dev/release/download-python-wheels.py` → missing `"Python Release Build"`), warns on high-blast-radius hooks (`docs/rustdoc_trim.py` ← `docs/source/conf.py`), and lists covering tests to run. |
+| **4. Cross-Issue Lineage & Web Explorer** | Cypher 25 `SHORTEST 1` + Layered-Card / Cooled-Force Web UI (`contribeross ui`) | Selection-locked full shortest-path highlighting (`selected \|\| hovered`), `Path:` drawer breadcrumb, right-panel `Lock Path in Graph`, multi-repo switcher, contributor ego-graph (`My PRs`), and live read-only Cypher console. |
+| **5. Safe-to-Pick Open Issue Triage** | Multi-hop open-issue scoring (`triage`) across `CLOSES`/`MENTIONS`/`TOUCHES`/comment-claims/dead-code edges (`~2 ms`) | Ranks unclaimed, actionable open issues above claimed issues (including unlinked issue-comment claims) and umbrella epics. |
+| **6. Security Finding Graph Overlay (`ai-sec-gate` / SARIF)** | `(:SecurityFinding)-[:FOUND_IN]->(:File)` joined with open PRs, dead-code flags & workflows (`~3 ms`) | Auto-eliminates **14 of 17** overlaid `apache/datafusion` findings (5 already fixed by open PR `#27560` + 9 in dead/orphan scripts), surfacing only reachable, unclaimed security fixes. |
+| **7. Cross-Repo Contributor Graph Portfolio (`profile`)** | `(:Person)-[:CONTRIBUTED_TO]->(:Repo)-[:SHIPS]->(:Artifact)` + batched GitHub GraphQL exact totals + full DAG lineage highlighting | Replaces flat link lists with a 100% verifiable zero-CDN interactive graph tracing every upstream PR, governance-verified reviewer, and PyPI/npm/MCP package back to origin ([live example](https://ramonactruta.com/graph/)). |
 
 ---
 
@@ -172,13 +166,13 @@ uv run contribeross ingest apache/datafusion \
 
 ## Agent Integration (Two MCP Surfaces Over the Same `.rl` File)
 
-Because `contribeross` persists a standard **Relate `.rl` database**, AI coding agents (Claude Code, Cursor, Antigravity, etc.) can query it in two ways:
+Because `contribeross` persists a standard single-file **Relate `.rl` database**, AI coding agents (Claude Code, Cursor, Antigravity, etc.) can query it in two ways:
 
 1. **Domain Preflight & Portfolio MCP (`contribeross-mcp`)** — 13 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `security_triage`, `generate_agent_brief`, `get_portfolio_profile`, `graph_stats`, `run_cypher`):
    ```bash
    uv run contribeross mcp --db examples/apache-datafusion-demo.rl
    ```
-   MCP client configuration snippet (Claude Code / Cursor / Antigravity):
+   MCP client configuration snippet:
    ```json
    {
      "mcpServers": {

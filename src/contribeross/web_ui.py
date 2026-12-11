@@ -254,7 +254,7 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
   .tag {
     display: inline-block; font-size: 10.5px; font-weight: 700; padding: 2px 6px;
     border-radius: 4px; margin-right: 5px; background: #1e293b; color: #9ecbff;
-    vertical-align: middle;
+    vertical-align: middle; cursor: default;
   }
   .tag.danger { background: rgba(248,81,73,0.18); color: #ff7b72; }
   .tag.warn { background: rgba(227,168,53,0.18); color: #f0be4f; }
@@ -317,13 +317,13 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
     <button class="sm" id="btn-zoom-out" title="Zoom out">&minus;</button>
   </div>
   <div id="hud">
-    <span><span class="dot" style="background:#f0883e"></span>Person</span>
-    <span><span class="dot" style="background:#a371f7"></span>PullRequest</span>
-    <span><span class="dot" style="background:#f85149"></span>Conflict PR</span>
-    <span><span class="dot" style="background:#3fb950"></span>Issue</span>
-    <span><span class="dot" style="background:#58a6ff"></span>File</span>
-    <span><span class="dot" style="background:#d29922"></span>Workflow</span>
-    <span><span class="dot" style="background:#2dd4bf"></span>Test</span>
+    <span><span class="dot" style="background:#e2e8f0"></span>Person</span>
+    <span><span class="dot" style="background:#a855f7"></span>PullRequest</span>
+    <span><span class="dot" style="background:#ef4444"></span>Conflict / Finding</span>
+    <span><span class="dot" style="background:#84cc16"></span>Issue</span>
+    <span><span class="dot" style="background:#38bdf8"></span>File</span>
+    <span><span class="dot" style="background:#f59e0b"></span>Workflow</span>
+    <span><span class="dot" style="background:#10b981"></span>Test</span>
   </div>
 </div>
 
@@ -456,19 +456,20 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 
 <script>
 const COLORS = {
-  File: "#58a6ff",
-  PullRequest: "#a371f7",
-  Issue: "#3fb950",
-  Person: "#f0883e",
-  Workflow: "#d29922",
-  SecurityFinding: "#f85149",
-  Repo: "#8b9cb6",
+  File: "#38bdf8",
+  PullRequest: "#a855f7",
+  Issue: "#84cc16",
+  Person: "#e2e8f0",
+  Workflow: "#f59e0b",
+  SecurityFinding: "#ef4444",
+  Repo: "#94a3b8",
 };
 
 const CARD_W = 196, CARD_H = 48;
 let activeDb = "";
 let layoutMode = "layered"; // "layered" | "force"
 let forceAlpha = 0;
+let defaultStageSub = "Hover any card to trace full path to focus. Click a card to lock path; drag/zoom freely.";
 
 const canvas = document.getElementById("graph-canvas");
 const ctx = canvas.getContext("2d");
@@ -477,6 +478,29 @@ let scale = 1, panX = 0, panY = 0;
 let nodes = [], edges = [];
 let dragging = null, selected = null, hovered = null, panning = false, panMoved = false, lastX = 0, lastY = 0;
 let needsRedraw = true;
+
+function updateStageSub() {
+  const el = document.getElementById("stage-sub");
+  if (!el) return;
+  if (selected) {
+    el.textContent = "Locked on " + String(selected.title).slice(0, 42) + " · Drag/zoom freely · Click empty canvas, ×, or Esc to unlock";
+  } else {
+    el.textContent = defaultStageSub;
+  }
+}
+
+function focusCanvasNode(matchFn) {
+  const target = nodes.find(matchFn);
+  if (!target) return false;
+  selected = target;
+  showDrawer(target);
+  scale = Math.max(scale, 0.92);
+  panX = width / 2 - target.x * scale;
+  panY = height / 2 - target.y * scale;
+  updateStageSub();
+  needsRedraw = true;
+  return true;
+}
 
 function resize() {
   const rect = canvas.parentElement.getBoundingClientRect();
@@ -573,7 +597,8 @@ function loadSubgraph(sub, bannerTitle, bannerSub) {
   selected = null; hovered = null;
   closeDrawer();
   if (bannerTitle) document.getElementById("stage-title").textContent = bannerTitle;
-  if (bannerSub) document.getElementById("stage-sub").textContent = bannerSub;
+  if (bannerSub) defaultStageSub = bannerSub;
+  updateStageSub();
   const rawNodes = (sub && sub.nodes) || [];
   const rawEdges = (sub && sub.edges) || [];
   nodes = rawNodes.map((n) => ({ ...n, x: 0, y: 0, vx: 0, vy: 0 }));
@@ -751,6 +776,15 @@ function renderActionableConflictCard(c, myPrNum) {
 
   const actions = document.createElement("div");
   actions.className = "action-row";
+  const locBtn = document.createElement("button");
+  locBtn.className = "sm";
+  locBtn.textContent = "Lock Path in Graph";
+  locBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const ok = focusCanvasNode((n) => n.label === "PullRequest" && String(n.title).includes("#" + c.number));
+    if (!ok && myPrNum) openConflictFocus(myPrNum);
+  });
+  actions.appendChild(locBtn);
   if (myPrNum) {
     const fBtn = document.createElement("button");
     fBtn.className = "sm primary";
@@ -927,7 +961,24 @@ function renderPreflightReport(rep) {
       const states = (r.review_states || []).length ? " [" + r.review_states.join(", ") + "]" : "";
       sub.textContent = "PRs reviewed: " + r.prs_reviewed + states + " · GitHub assoc: " + (r.github_association || "none");
       d.appendChild(sub);
-      d.addEventListener("click", () => inspectContributor(r.login));
+      const act = document.createElement("div");
+      act.className = "action-row";
+      const lockBtn = document.createElement("button");
+      lockBtn.className = "sm";
+      lockBtn.textContent = "Lock Path in Graph";
+      lockBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (!focusCanvasNode((n) => n.label === "Person" && String(n.title).toLowerCase().includes(String(r.login).toLowerCase()))) {
+          inspectContributor(r.login);
+        }
+      });
+      act.appendChild(lockBtn);
+      d.appendChild(act);
+      d.addEventListener("click", () => {
+        if (!focusCanvasNode((n) => n.label === "Person" && String(n.title).toLowerCase().includes(String(r.login).toLowerCase()))) {
+          inspectContributor(r.login);
+        }
+      });
       revBox.appendChild(d);
     });
   }
@@ -1351,13 +1402,47 @@ async function loadTriage() {
 function closeDrawer() {
   document.getElementById("node-drawer").classList.remove("open");
 }
-document.getElementById("drawer-close").addEventListener("click", () => { selected = null; closeDrawer(); needsRedraw = true; });
+document.getElementById("drawer-close").addEventListener("click", () => { selected = null; closeDrawer(); updateStageSub(); needsRedraw = true; });
+
+function shortestPathToFocus(target, nodeList, edgeList) {
+  if (!target || target.focus) return [];
+  const anchors = new Set(nodeList.filter((n) => n.focus).map((n) => n.id));
+  if (!anchors.size) return [];
+  const parent = new Map([[target.id, null]]);
+  const q = [target];
+  let hit = null;
+  while (q.length) {
+    const cur = q.shift();
+    if (anchors.has(cur.id)) { hit = cur; break; }
+    for (const e of edgeList) {
+      const nxt = e.src === cur ? e.dst : (e.dst === cur ? e.src : null);
+      if (nxt && !parent.has(nxt.id)) {
+        parent.set(nxt.id, cur);
+        q.push(nxt);
+      }
+    }
+  }
+  if (!hit) return [];
+  const chain = [];
+  let cur = hit;
+  while (cur) { chain.push(cur); cur = parent.get(cur.id); }
+  return chain;
+}
 
 function showDrawer(n) {
   const drawer = document.getElementById("node-drawer");
   document.getElementById("drawer-title").textContent = n.label + " — " + n.title;
   const body = document.getElementById("drawer-body");
   body.textContent = "";
+
+  const pathNodes = shortestPathToFocus(n, nodes, edges);
+  if (pathNodes.length > 1) {
+    const lp = document.createElement("div");
+    lp.className = "muted";
+    lp.style.marginBottom = "6px";
+    lp.textContent = "Path: " + pathNodes.map((p) => String(p.title).split(":")[0]).join(" → ");
+    body.appendChild(lp);
+  }
 
   const actions = document.createElement("div");
   actions.className = "action-row";
@@ -1613,7 +1698,7 @@ canvas.addEventListener("mousedown", (ev) => {
   const hit = pickNode(w.x, w.y);
   lastX = ev.clientX; lastY = ev.clientY;
   panMoved = false;
-  if (hit) { dragging = hit; selected = hit; showDrawer(hit); needsRedraw = true; }
+  if (hit) { dragging = hit; selected = hit; showDrawer(hit); updateStageSub(); needsRedraw = true; }
   else { panning = true; }
 });
 canvas.addEventListener("mousemove", (ev) => {
@@ -1643,14 +1728,17 @@ window.addEventListener("mousemove", (ev) => {
 });
 window.addEventListener("mouseup", () => {
   if (panning && !panMoved && selected) {
-    selected = null; closeDrawer(); needsRedraw = true;
+    selected = null; closeDrawer(); updateStageSub(); needsRedraw = true;
   }
   dragging = null; panning = false; panMoved = false;
 });
 window.addEventListener("keydown", (ev) => {
   if (document.activeElement && (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "TEXTAREA")) return;
-  if (ev.key === "Escape" && selected) {
-    selected = null; closeDrawer(); needsRedraw = true;
+  if (ev.key === "+" || ev.key === "=") { scale = Math.min(2.5, scale * 1.18); needsRedraw = true; }
+  else if (ev.key === "-") { scale = Math.max(0.25, scale * 0.85); needsRedraw = true; }
+  else if (ev.key === "0") { fitToView(); }
+  else if (ev.key === "Escape" && selected) {
+    selected = null; closeDrawer(); updateStageSub(); needsRedraw = true;
   }
 });
 canvas.addEventListener("wheel", (ev) => {
@@ -1797,7 +1885,7 @@ function draw() {
     ctx.moveTo(sx, sy);
     ctx.bezierCurveTo(midX, sy, midX, ty, tx, ty);
     const isConflictEdge = e.src.collision || e.dst.collision || e.type.startsWith("+");
-    ctx.strokeStyle = isConflictEdge ? "#f85149" : (e.type === "TESTS" ? "#2dd4bf" : "#4b6187");
+    ctx.strokeStyle = isConflictEdge ? "#ef4444" : (e.type === "TESTS" ? "#10b981" : "#4b6187");
     ctx.lineWidth = isLit && spotlight ? 2.1 : 1.35;
     ctx.stroke();
 
@@ -1835,7 +1923,7 @@ function draw() {
     const isLit = !spotlight || litIds.has(n.id);
     ctx.globalAlpha = isLit ? 1.0 : 0.18;
     const x = n.x - CARD_W / 2, y = n.y - CARD_H / 2;
-    const accent = n.collision ? "#f85149" : (n.category === "test" ? "#2dd4bf" : (COLORS[n.label] || "#58a6ff"));
+    const accent = n.collision ? "#ef4444" : (n.category === "test" ? "#10b981" : (COLORS[n.label] || "#38bdf8"));
 
     roundRectPath(x, y, CARD_W, CARD_H, 8);
     ctx.fillStyle = (n === selected || n === hovered) ? "#1b263b" : "#131b2a";

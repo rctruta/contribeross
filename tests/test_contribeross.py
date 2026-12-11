@@ -1164,6 +1164,9 @@ def test_v022_regressions_verb_edges_selection_freeze_auto_port_and_consent(tmp_
     assert "const spot = hovered || selected;" not in html_doc
     assert "const spotlight = selected || hovered;" in _WEB_UI_HTML
     assert "const spotlight = hovered || selected;" not in _WEB_UI_HTML
+    assert "function focusCanvasNode(" in _WEB_UI_HTML
+    assert "function shortestPathToFocus(" in _WEB_UI_HTML
+    assert "function updateStageSub()" in _WEB_UI_HTML
 
     # 2. Auto-port fallback when default port is already in use + friendly error when explicit port is busy
     srv1 = create_ui_server(final_rl, port=0)
