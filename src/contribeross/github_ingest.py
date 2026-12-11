@@ -399,21 +399,21 @@ def ingest_repository(
                 ingested_at=ingested_at,
                 open_prs_truncated=True,
             )
-            if len(prs_by_num) < max_prs:
-                closed_prs = client.get_json(
-                    f"/repos/{repo}/pulls",
-                    params={
-                        "state": "closed",
-                        "sort": "updated",
-                        "direction": "desc",
-                        "per_page": min(100, max_prs - len(prs_by_num)),
-                    },
-                )
-                if isinstance(closed_prs, list):
-                    for pr in closed_prs:
-                        prs_by_num.setdefault(int(pr["number"]), pr)
-                        if len(prs_by_num) >= max_prs:
-                            break
+        if max_prs > 0 and len(prs_by_num) < max_prs:
+            closed_prs = client.get_json(
+                f"/repos/{repo}/pulls",
+                params={
+                    "state": "closed",
+                    "sort": "updated",
+                    "direction": "desc",
+                    "per_page": min(100, max_prs - len(prs_by_num)),
+                },
+            )
+            if isinstance(closed_prs, list):
+                for pr in closed_prs:
+                    prs_by_num.setdefault(int(pr["number"]), pr)
+                    if len(prs_by_num) >= max_prs:
+                        break
 
         for num in extra_prs or []:
             if num not in prs_by_num:
