@@ -1185,3 +1185,39 @@ def test_v022_regressions_verb_edges_selection_freeze_auto_port_and_consent(tmp_
     # 3. Demo download refuses silently downloading without consent when non-interactive & --yes not passed
     with pytest.raises(PermissionError, match="Refusing to download"):
         _ensure_demo_snapshots(refresh=True, cache_base=tmp_path / "cache", yes=False)
+
+
+def test_overview_graph_connected_multi_hop_even_with_zero_open_prs(tmp_path: Path) -> None:
+    """Repo with 0 open PRs (only merged PRs) still yields a connected Repo-rooted multi-hop overview graph."""
+    from contribeross.viz import build_repo_overview_subgraph
+
+    rl = tmp_path / "merged_only.rl"
+    with ContriberossGraph(rl) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/app", url="https://github.com/org/app")
+        g.upsert_pr(
+            "org/app",
+            10,
+            "Add core engine",
+            "closed",
+            merged_at="2026-12-10T00:00:00Z",
+            author="alice",
+            url="https://github.com/org/app/pull/10",
+        )
+        g.upsert_file("src/engine.py", language="python", category="source")
+        g.link_pr_touches("org/app#10", "src/engine.py", additions=50, deletions=2)
+        g.upsert_workflow("ci", ".github/workflows/ci.yml")
+        g.link_workflow_calls_file(".github/workflows/ci.yml", "src/engine.py")
+
+        sub = build_repo_overview_subgraph(g)
+        by_id = {n["id"]: n for n in sub.nodes}
+        assert "Repo:org/app" in by_id and by_id["Repo:org/app"].get("focus") is True
+        assert "Person:alice" in by_id
+        assert "PR:org/app#10" in by_id
+        assert "File:src/engine.py" in by_id
+        assert "Workflow:.github/workflows/ci.yml" in by_id
+        edge_pairs = {(e["source"], e["target"], e["type"]) for e in sub.edges}
+        assert ("Repo:org/app", "Person:alice", "CONTRIBUTES") in edge_pairs
+        assert ("Person:alice", "PR:org/app#10", "MERGED") in edge_pairs
+        assert ("PR:org/app#10", "File:src/engine.py", "TOUCHES") in edge_pairs
+        assert ("File:src/engine.py", "Workflow:.github/workflows/ci.yml", "CALLED_BY") in edge_pairs

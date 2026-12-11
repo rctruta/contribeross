@@ -78,7 +78,7 @@ uvx contribeross
 uvx contribeross ui --demo --open
 
 # 3. Explore ANY live GitHub repository in one command (auto-ingests into a single .rl file + opens Web UI)
-uvx contribeross ui datafusion-contrib/datafusion-variant --open
+uvx contribeross ui <owner>/<repo> --open
 
 # 4. Generate a zero-CDN interactive Contributor Graph Portfolio for ANY GitHub handle
 uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html

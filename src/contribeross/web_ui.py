@@ -346,9 +346,17 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="pane active" id="pane-preflight">
+    <div class="card" id="guide-card">
+      <h3>How to Read &amp; Explore This Graph</h3>
+      <div class="muted" style="line-height:1.5;">
+        <div><strong>Left → Right Flow:</strong> Repository → Contributors → PRs &amp; Issues → Touched Files → Workflows / Reviewers.</div>
+        <div style="margin-top:4px;"><strong>Trace &amp; Lock Paths:</strong> Hover any card to light up its full path back to the focused root; <strong>click any card</strong> to freeze that path while you pan/zoom (click empty canvas, <code>&times;</code>, or <code>Esc</code> to unlock).</div>
+        <div style="margin-top:4px;"><strong>Start Here:</strong> Pick a <em>Quick View</em> above, enter any Issue/PR # or File path, or switch tabs: <strong>My PRs</strong> (live conflict playbooks), <strong>Hotspots</strong>, <strong>Security</strong>, <strong>Triage</strong>, or <strong>Cypher</strong>.</div>
+      </div>
+    </div>
     <div class="card">
       <h3>Verdict &amp; Action Summary</h3>
-      <div id="verdict-reasons" class="muted">Enter an Issue/PR # or File above (press Enter), or pick a Quick View.</div>
+      <div id="verdict-reasons" class="muted">Enter an Issue/PR # or File above (press Enter), or pick a Quick View to run a targeted preflight.</div>
     </div>
     <div class="card">
       <h3>1. Conflict &amp; Duplicate Playbook</h3>
@@ -475,7 +483,7 @@ const canvas = document.getElementById("graph-canvas");
 const ctx = canvas.getContext("2d");
 let width = 800, height = 600, dpr = window.devicePixelRatio || 1;
 let scale = 1, panX = 0, panY = 0;
-let nodes = [], edges = [];
+let nodes = [], edges = [], colMeta = [];
 let dragging = null, selected = null, hovered = null, panning = false, panMoved = false, lastX = 0, lastY = 0;
 let needsRedraw = true;
 
@@ -526,13 +534,30 @@ function apiUrl(path, paramsObj) {
 
 function defaultColumnFor(n) {
   if (typeof n.column === "number") return n.column;
-  if (n.label === "Person") return 0;
-  if (n.label === "Issue") return 1;
-  if (n.label === "PullRequest" && !n.collision) return 1;
-  if (n.label === "File" && n.category !== "test") return 2;
-  if (n.label === "PullRequest" && n.collision) return 3;
-  if (n.label === "Workflow" || n.category === "test") return 3;
+  if (n.label === "Repo") return 0;
+  if (n.label === "Person") return 1;
+  if (n.label === "Issue") return 2;
+  if (n.label === "PullRequest" && !n.collision) return 2;
+  if (n.label === "File" && n.category !== "test") return 3;
+  if (n.label === "PullRequest" && n.collision) return 4;
+  if (n.label === "Workflow" || n.category === "test") return 4;
   return 4;
+}
+
+function inferColumnHeading(list) {
+  const labels = new Set(list.map((n) => n.label));
+  if (labels.has("Repo")) return "REPOSITORY";
+  if (list.some((n) => n.collision)) return "CONFLICTING PRs";
+  if (labels.has("PullRequest") && labels.has("Issue")) return "PRs & ISSUES";
+  if (labels.has("PullRequest")) return "PULL REQUESTS";
+  if (labels.has("Issue")) return "ISSUES";
+  if (labels.has("File") && list.every((n) => n.category === "test")) return "TESTS";
+  if (labels.has("File")) return "FILES";
+  if (labels.has("Workflow") && labels.has("Person")) return "WORKFLOWS & REVIEWERS";
+  if (labels.has("Workflow")) return "WORKFLOWS";
+  if (labels.has("SecurityFinding")) return "SECURITY FINDINGS";
+  if (labels.has("Person")) return list.some((n) => (n.column || 0) >= 3) ? "REVIEWERS / AUTHORS" : "CONTRIBUTORS";
+  return "";
 }
 
 function applyLayeredLayout() {
@@ -543,17 +568,32 @@ function applyLayeredLayout() {
     cols.get(c).push(n);
   });
   const colKeys = Array.from(cols.keys()).sort((a, b) => a - b);
-  const colGap = 275;
-  const rowGap = 72;
-  colKeys.forEach((ck, ci) => {
+  const MAX_ROWS = 7;
+  const subGapX = CARD_W + 24;
+  const colGapX = 92;
+  const rowGapY = CARD_H + 18;
+  colMeta = [];
+  let cursorX = 0;
+
+  colKeys.forEach((ck) => {
     const list = cols.get(ck);
     list.sort((a, b) => (b.focus ? 1 : 0) - (a.focus ? 1 : 0) || String(a.title).localeCompare(String(b.title)));
-    const totalH = (list.length - 1) * rowGap;
-    list.forEach((n, ri) => {
-      n.x = ci * colGap;
-      n.y = ri * rowGap - totalH / 2;
+    const subCols = Math.max(1, Math.ceil(list.length / MAX_ROWS));
+    const perSub = Math.ceil(list.length / subCols);
+    const groupW = (subCols - 1) * subGapX + CARD_W;
+    const groupStartX = cursorX + CARD_W / 2;
+    colMeta.push({ cx: cursorX + groupW / 2, label: inferColumnHeading(list) });
+
+    list.forEach((n, idx) => {
+      const sc = Math.floor(idx / perSub);
+      const ri = idx % perSub;
+      const rowsInSub = Math.min(perSub, list.length - sc * perSub);
+      const totalH = (rowsInSub - 1) * rowGapY;
+      n.x = groupStartX + sc * subGapX;
+      n.y = ri * rowGapY - totalH / 2;
       n.vx = 0; n.vy = 0;
     });
+    cursorX += groupW + colGapX;
   });
   forceAlpha = 0;
   fitToView();
@@ -1870,6 +1910,20 @@ function draw() {
   ctx.save();
   ctx.translate(panX, panY);
   ctx.scale(scale, scale);
+
+  // Semantic column headings in Layered mode
+  if (layoutMode === "layered" && nodes.length && colMeta.length) {
+    let topY = Infinity;
+    nodes.forEach((n) => { topY = Math.min(topY, n.y - CARD_H / 2); });
+    ctx.globalAlpha = 1.0;
+    ctx.font = "700 10.5px -apple-system, sans-serif";
+    ctx.fillStyle = "rgba(139,156,182,0.85)";
+    ctx.textAlign = "center";
+    colMeta.forEach((m) => {
+      if (m.label) ctx.fillText(m.label, m.cx, topY - 16);
+    });
+    ctx.textAlign = "left";
+  }
 
   // Curved Bezier edges with directional arrowheads
   for (const e of edges) {

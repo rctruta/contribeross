@@ -12,9 +12,17 @@ from contribeross.preflight import PreflightReport, SubgraphPayload
 
 
 def build_repo_overview_subgraph(
-    graph: ContriberossGraph, max_prs: int = 25, max_files: int = 35
+    graph: ContriberossGraph, max_prs: int = 12, max_files: int = 24
 ) -> SubgraphPayload:
-    """Build a compact overview subgraph of open/recent PRs, touched files, workflows, and committers."""
+    """Build a connected, multi-hop repository overview rooted at (:Repo) [focus=True].
+
+    Columns:
+      0: Repo (focus origin)
+      1: Contributors (PR & Issue authors)
+      2: PullRequests (open first, then recent merged) & Issues
+      3: Touched / Mentioned Files
+      4: Workflows calling those files & PR Reviewers
+    """
     nodes: dict[str, dict[str, Any]] = {}
     edges: list[dict[str, Any]] = []
     seen_edges: set[tuple[str, str, str]] = set()
@@ -29,12 +37,29 @@ def build_repo_overview_subgraph(
             seen_edges.add(k)
             edges.append({"source": src, "target": dst, "type": rel})
 
+    # 0. Root Repo origin node (focus=True so full shortest-path lineage lights up immediately!)
+    repo_rows = graph.execute(
+        "MATCH (r:Repo) RETURN r.full_name AS name, coalesce(r.url, '') AS url LIMIT 1"
+    )
+    repo_name = str(repo_rows[0]["name"]) if repo_rows else "repository"
+    repo_url = str(repo_rows[0]["url"] or "") if repo_rows else ""
+    repo_id = f"Repo:{repo_name}"
+    add_node(repo_id, "Repo", repo_name, focus=True, column=0, url=repo_url)
+
+    # 1. Pull Requests (open first, then recent merged/closed) + Authors + Touched Files
+    # Uses OPTIONAL MATCH so repos with merged PRs or 0 file touches NEVER render blank!
     pr_rows = graph.execute(
         """
-        MATCH (p:PullRequest)-[:TOUCHES]->(f:File)
-        RETURN p.key AS pk, p.number AS num, p.title AS title, p.state AS state, p.url AS url,
+        MATCH (p:PullRequest)
+        OPTIONAL MATCH (a:Person)-[:AUTHORED]->(p)
+        OPTIONAL MATCH (a)-[ag:GOVERNS]->(:Repo)
+        OPTIONAL MATCH (p)-[:TOUCHES]->(f:File)
+        RETURN p.key AS pk, p.number AS num, p.title AS title, p.state AS state,
+               coalesce(p.url, '') AS url, coalesce(p.draft, false) AS draft,
+               coalesce(a.login, '') AS author, coalesce(ag.role, '') AS author_role,
                collect(DISTINCT f.path) AS files
-        ORDER BY CASE WHEN p.state = 'open' THEN 0 ELSE 1 END, p.number DESC
+        ORDER BY CASE WHEN p.state = 'open' THEN 0 WHEN p.state = 'merged' THEN 1 ELSE 2 END,
+                 p.number DESC
         LIMIT $lim
         """,
         {"lim": max_prs},
@@ -42,40 +67,122 @@ def build_repo_overview_subgraph(
     file_count = 0
     for row in pr_rows:
         pid = f"PR:{row['pk']}"
-        add_node(pid, "PullRequest", f"PR #{row['num']}: {row['title']}", state=row["state"], url=row["url"])
-        for fp in (row["files"] or [])[:5]:
+        st = str(row["state"] or "open").lower()
+        add_node(
+            pid,
+            "PullRequest",
+            f"PR #{row['num']}: {row['title']}",
+            state=st,
+            draft=bool(row["draft"]),
+            url=str(row["url"] or ""),
+            column=2,
+        )
+        author = str(row["author"] or "").strip()
+        if author:
+            aid = f"Person:{author}"
+            add_node(
+                aid,
+                "Person",
+                f"@{author}",
+                governance_role=str(row["author_role"] or ""),
+                url=f"https://github.com/{author}",
+                column=1,
+            )
+            add_edge(repo_id, aid, "CONTRIBUTES")
+            pr_verb = {"merged": "MERGED", "open": "OPENED", "closed": "CLOSED"}.get(st, "AUTHORED")
+            add_edge(aid, pid, pr_verb)
+        else:
+            add_edge(repo_id, pid, "HAS_PR")
+
+        for fp in [x for x in (row["files"] or []) if x][:4]:
             if file_count >= max_files and f"File:{fp}" not in nodes:
                 continue
             fid = f"File:{fp}"
             if fid not in nodes:
                 file_count += 1
-            add_node(fid, "File", str(fp))
+            add_node(fid, "File", str(fp), column=3)
             add_edge(pid, fid, "TOUCHES")
 
+    # 2. Recent open Issues + Authors + Mentioned Files
+    issue_rows = graph.execute(
+        """
+        MATCH (i:Issue)
+        OPTIONAL MATCH (a:Person)-[:AUTHORED]->(i)
+        OPTIONAL MATCH (i)-[:MENTIONS_FILE]->(f:File)
+        RETURN i.key AS ik, i.number AS num, i.title AS title, i.state AS state,
+               coalesce(i.url, '') AS url, coalesce(a.login, '') AS author,
+               collect(DISTINCT f.path) AS files
+        ORDER BY CASE WHEN i.state = 'open' THEN 0 ELSE 1 END, i.number DESC
+        LIMIT 6
+        """
+    )
+    for row in issue_rows:
+        iid = f"Issue:{row['ik']}"
+        add_node(
+            iid,
+            "Issue",
+            f"Issue #{row['num']}: {row['title']}",
+            state=str(row["state"] or "open").lower(),
+            url=str(row["url"] or ""),
+            column=2,
+        )
+        author = str(row["author"] or "").strip()
+        if author:
+            aid = f"Person:{author}"
+            add_node(aid, "Person", f"@{author}", url=f"https://github.com/{author}", column=1)
+            add_edge(repo_id, aid, "CONTRIBUTES")
+            add_edge(aid, iid, "REPORTED")
+        else:
+            add_edge(repo_id, iid, "HAS_ISSUE")
+        for fp in [x for x in (row["files"] or []) if x][:2]:
+            fid = f"File:{fp}"
+            if fid in nodes or file_count < max_files:
+                if fid not in nodes:
+                    file_count += 1
+                add_node(fid, "File", str(fp), column=3)
+                add_edge(iid, fid, "MENTIONS_FILE")
+
+    # 3. Workflows calling displayed files (or top repo workflows if few files matched)
     wf_rows = graph.execute(
         "MATCH (w:Workflow)-[:CALLS_FILE]->(f:File) RETURN w.name AS wn, w.path AS wp, f.path AS fp LIMIT 30"
     )
+    wf_added = 0
     for row in wf_rows:
-        wid = f"Workflow:{row['wp']}"
         fid = f"File:{row['fp']}"
-        add_node(wid, "Workflow", str(row["wn"]), path=row["wp"])
-        add_node(fid, "File", str(row["fp"]))
-        add_edge(wid, fid, "CALLS_FILE")
+        if fid not in nodes and wf_added >= 8:
+            continue
+        wid = f"Workflow:{row['wp']}"
+        add_node(wid, "Workflow", str(row["wn"]), path=row["wp"], column=4)
+        if fid not in nodes:
+            add_node(fid, "File", str(row["fp"]), column=3)
+            add_edge(repo_id, fid, "CONTAINS")
+        add_edge(fid, wid, "CALLED_BY")
+        wf_added += 1
 
+    # 4. Reviewers on displayed PRs (with Governance role when present)
     rev_rows = graph.execute(
         """
-        MATCH (u:Person)-[:REVIEWED]->(p:PullRequest)
+        MATCH (u:Person)-[rv:REVIEWED]->(p:PullRequest)
         OPTIONAL MATCH (u)-[g:GOVERNS]->(:Repo)
-        RETURN u.login AS login, coalesce(g.role, '') AS role, p.key AS pk
-        LIMIT 40
+        RETURN u.login AS login, coalesce(g.role, '') AS role, coalesce(rv.state, 'REVIEWED') AS rstate, p.key AS pk
+        LIMIT 30
         """
     )
     for row in rev_rows:
         pid = f"PR:{row['pk']}"
         if pid in nodes:
-            uid = f"Person:{row['login']}"
-            add_node(uid, "Person", f"@{row['login']}", governance_role=row["role"])
-            add_edge(uid, pid, "REVIEWED")
+            login = str(row["login"])
+            uid = f"Person:{login}"
+            if uid not in nodes:
+                add_node(
+                    uid,
+                    "Person",
+                    f"@{login}",
+                    governance_role=str(row["role"] or ""),
+                    url=f"https://github.com/{login}",
+                    column=4,
+                )
+            add_edge(pid, uid, str(row["rstate"] or "REVIEWED").upper())
 
     return SubgraphPayload(nodes=list(nodes.values()), edges=edges)
 
