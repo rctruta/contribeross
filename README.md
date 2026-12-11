@@ -61,7 +61,7 @@ uv run contribeross preflight examples/apache-datafusion-demo.rl \
 uv run contribeross preflight examples/apache-datafusion-demo.rl \
   --file dev/release/download-python-wheels.py
 
-# 3. Governance & Blast Radius -> surfaces Sphinx conf.py callers + hidden Apache Committer @kumarUjjawal
+# 3. Governance & Blast Radius -> surfaces Sphinx conf.py callers + hidden Apache Committers from governance.md
 uv run contribeross preflight examples/apache-datafusion-demo.rl \
   --file docs/rustdoc_trim.py
 
@@ -71,8 +71,8 @@ uv run contribeross preflight examples/datafusion-variant.rl --issue 175
 # 5. Safe-to-Pick Open Issue Triage -> ranks all open issues in ~2 ms using multi-hop collision & dead-code signals
 uv run contribeross triage examples/apache-datafusion-demo.rl
 
-# 6. Contributor Ego-Graph ("My PRs") -> live conflict radar on your open PRs, reviewers & adjacent issues
-uv run contribeross contributor examples/datafusion-variant.rl @rctruta
+# 6. Contributor Ego-Graph ("My PRs") -> live conflict radar on any contributor's open PRs, reviewers & adjacent issues
+uv run contribeross contributor examples/datafusion-variant.rl <github-handle>
 
 # 7. Repo-Wide Graph Hotspots -> merge-conflict magnets, dead code, hidden committers & coupled files
 uv run contribeross hotspots examples/apache-datafusion-demo.rl
@@ -82,7 +82,7 @@ uv run contribeross hotspots examples/apache-datafusion-demo.rl
 uv run contribeross security-triage examples/apache-datafusion-demo.rl
 
 # 9. Agent Context Brief -> export a compact Markdown handoff ready to paste into any coding agent
-uv run contribeross handoff examples/datafusion-variant.rl --contributor @rctruta
+uv run contribeross handoff examples/datafusion-variant.rl --contributor <github-handle>
 
 # 10. Live Interactive Web Explorer -> loads ALL .rl snapshots in examples/ (with 1-click "Copy Agent Brief" buttons)
 uv run contribeross ui examples/
@@ -127,7 +127,7 @@ flowchart LR
 | Capability | Relate Features Used | Real-World Failure Prevented |
 | --- | --- | --- |
 | **1. Collision & Actionable Conflict Playbook** | Direct `TOUCHES` (+adds/-dels), 2-hop overlap, `FULLTEXT INDEX` + `VECTOR INDEX` (`SEARCH` + RRF) | Stops duplicate PRs (`apache/datafusion#27560`) and classifies every overlap (`HIGH`/`MEDIUM`/`LOW` risk, draft status, GitHub diff links, copyable `gh pr diff` & PR comments). |
-| **2. Governance-Aware Reviewer Map** | `OWNS_PATH` + `REVIEWED -> TOUCHES` joined with `GOVERNS` from `GOVERNANCE.md` | Surfaces true subsystem maintainers and flags `HIDDEN GOVERNANCE ROLE` when GitHub hides org membership (`@kumarUjjawal`, `@alamb`). |
+| **2. Governance-Aware Reviewer Map** | `OWNS_PATH` + `REVIEWED -> TOUCHES` joined with `GOVERNS` from `GOVERNANCE.md` | Surfaces true subsystem maintainers and flags `HIDDEN GOVERNANCE ROLE` when GitHub hides org membership (Committers & PMC members listed in `GOVERNANCE.md`). |
 | **3. Blast Radius, Covering Tests & Dead Code** | Inbound `CALLS_FILE`, `REFERENCES` (Python AST / Sphinx / Rust `mod` & `use`), `TESTS`, `CO_CHANGED_WITH`, missing-workflow check | Flags unreachable dead scripts (`dev/release/download-python-wheels.py` → missing `"Python Release Build"`), warns on high-blast-radius hooks (`docs/rustdoc_trim.py` ← `docs/source/conf.py`), and lists covering tests to run. |
 | **4. Cross-Issue Lineage & SOTA Web Explorer** | Cypher 25 `SHORTEST 1` + Layered-Card / Cooled-Force Web UI (`contribeross ui`) | Zero-overlap semantic columns, hover spotlight, multi-repo switcher, contributor ego-graph (`My PRs`), and live read-only Cypher console. |
 | **5. Safe-to-Pick Open Issue Triage** | Multi-hop open-issue scoring (`triage`) across `CLOSES`/`MENTIONS`/`TOUCHES`/dead-code edges (`~2 ms`) | Ranks unclaimed, actionable open issues above already-claimed issues (`#26648` → PR `#28183`, `#27941` → PR `#28004`) and umbrella epics. |

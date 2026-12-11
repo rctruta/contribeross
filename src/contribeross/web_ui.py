@@ -372,7 +372,7 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <h3>Contributor / My PRs</h3>
       <div style="display:flex;gap:6px;margin-bottom:8px;">
-        <input id="author-input" list="dl-authors" type="text" placeholder="GitHub handle (e.g. rctruta)" style="flex:1">
+        <input id="author-input" list="dl-authors" type="text" placeholder="GitHub handle (<github-handle>)" style="flex:1">
         <datalist id="dl-authors"></datalist>
         <button class="primary" id="author-btn">Inspect</button>
       </div>

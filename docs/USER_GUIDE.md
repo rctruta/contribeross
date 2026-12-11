@@ -57,7 +57,7 @@ Type an Issue/PR number (`#28008`, `175`, or a GitHub URL), a File path (`.githu
 - **4. Relate `SHORTEST 1` Lineage:** Exact hop counts connecting issues, PRs, files, and committers.
 
 ### 2. `My PRs` — *"Where are my PRs, and is anyone colliding with them?"*
-Click your GitHub handle (e.g. `@rctruta`) or type any contributor handle and press **Enter**:
+Click a contributor chip or type any GitHub handle (`<github-handle>`) and press **Enter**:
 - Lists all authored `OPEN` / `MERGED` PRs with live **`CLEAN — 0 CONFLICTS`** or **`N OVERLAP(S)`** badges.
 - Click **`Focus Conflict Graph`** on any colliding PR to switch the canvas to a crisp 4-column conflict map (`Author → Your PR → Shared Files (+adds/-dels) → Conflicting PRs → Authors`).
 - Lists **Adjacent Open Issues** mentioning files coupled to files you already touched.

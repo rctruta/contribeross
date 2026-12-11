@@ -907,7 +907,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_co = sub.add_parser("contributor", help="Inspect a contributor's PRs, live conflict radar, reviewers, and adjacent issues.")
     p_co.add_argument("db", help="Path to a Relate .rl graph file")
-    p_co.add_argument("login", help="GitHub handle (e.g. rctruta or @rctruta)")
+    p_co.add_argument("login", help="GitHub handle (<github-handle>)")
     p_co.add_argument("--json", action="store_true", help="Output JSON")
     p_co.set_defaults(func=_cmd_contributor)
 
@@ -935,7 +935,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho = sub.add_parser("handoff", help="Generate a compact Markdown Agent Context Brief ready to paste into any coding agent.")
     p_ho.add_argument("db", help="Path to a Relate .rl graph file")
     p_ho.add_argument("--pr", type=int, default=None, help="Generate a conflict + review brief for a specific PR number")
-    p_ho.add_argument("--contributor", default="", help="Generate a brief for a contributor's open PRs (e.g. @rctruta)")
+    p_ho.add_argument("--contributor", default="", help="Generate a brief for a contributor's open PRs (<github-handle>)")
     p_ho.add_argument("--include-merged", action="store_true", help="Include merged/closed PRs with --contributor")
     p_ho.add_argument("--issue", type=int, default=None, help="Generate a preflight brief for an issue number")
     p_ho.add_argument("--file", "-f", action="append", default=[], help="Target file path(s) for preflight brief")
@@ -950,7 +950,7 @@ def build_parser() -> argparse.ArgumentParser:
         "profile",
         help="Build or render a cross-repo Contributor Graph Portfolio (.rl + standalone shareable HTML).",
     )
-    p_prof.add_argument("login", help="GitHub handle (e.g. rctruta or @rctruta)")
+    p_prof.add_argument("login", help="GitHub handle (<github-handle>)")
     p_prof.add_argument("--db", default=None, help="Read from an existing portfolio .rl graph offline (skip GitHub ingest)")
     p_prof.add_argument("--out", "-o", default=None, help="Output Relate .rl file path when ingesting live")
     p_prof.add_argument("--html", default=None, help="Export standalone zero-CDN interactive Graph Portfolio HTML")
