@@ -5,6 +5,7 @@
 [![CI](https://github.com/rctruta/contribeross/actions/workflows/ci.yml/badge.svg)](https://github.com/rctruta/contribeross/actions/workflows/ci.yml)
 [![Security Posture](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/sec-posture.json&cacheSeconds=300)](https://github.com/rctruta/contribeross/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/pypi.json&cacheSeconds=300)](https://pypi.org/project/contribeross/)
+[![MCP Registry](https://img.shields.io/badge/MCP_Registry-official-7c3aed)](https://registry.modelcontextprotocol.io/v0/servers/io.github.rctruta%2Fcontribeross/versions/latest)
 [![Release](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/release.json&cacheSeconds=300)](https://github.com/rctruta/contribeross/releases)
 [![Pinned SHA](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/sha.json&cacheSeconds=300)](https://github.com/rctruta/contribeross/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](LICENSE)
@@ -170,17 +171,21 @@ uv run contribeross ingest apache/datafusion \
 
 Because `contribeross` persists a standard single-file **Relate `.rl` database**, AI coding agents (Claude Code, Cursor, Antigravity, etc.) can query it in two ways:
 
-1. **Domain Preflight & Portfolio MCP (`contribeross-mcp`)** — 13 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `security_triage`, `generate_agent_brief`, `get_portfolio_profile`, `graph_stats`, `run_cypher`):
+1. **Official MCP Registry Server (`io.github.rctruta/contribeross` · [`server.json`](server.json))** — listed on the [Official Model Context Protocol Registry](https://registry.modelcontextprotocol.io/v0/servers/io.github.rctruta%2Fcontribeross/versions/latest). Exposes 13 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `security_triage`, `generate_agent_brief`, `get_portfolio_profile`, `graph_stats`, `run_cypher`):
    ```bash
-   uv run contribeross mcp --db examples/apache-datafusion-demo.rl
+   # Zero-clone via PyPI / uvx
+   uvx contribeross mcp --db /path/to/repo.rl
    ```
-   MCP client configuration snippet:
+   MCP client configuration snippet (`claude_desktop_config.json`, `.cursor/mcp.json`, or Antigravity):
    ```json
    {
      "mcpServers": {
        "contribeross": {
-         "command": "uv",
-         "args": ["run", "--directory", "/path/to/contribeross", "contribeross", "mcp", "--db", "examples/apache-datafusion-demo.rl"]
+         "command": "uvx",
+         "args": ["contribeross", "mcp"],
+         "env": {
+           "CONTRIBEROSS_DB": "/path/to/repo.rl"
+         }
        }
      }
    }
