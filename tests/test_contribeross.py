@@ -1221,3 +1221,73 @@ def test_overview_graph_connected_multi_hop_even_with_zero_open_prs(tmp_path: Pa
         assert ("Person:alice", "PR:org/app#10", "MERGED") in edge_pairs
         assert ("PR:org/app#10", "File:src/engine.py", "TOUCHES") in edge_pairs
         assert ("File:src/engine.py", "Workflow:.github/workflows/ci.yml", "CALLED_BY") in edge_pairs
+
+
+def test_v024_ui_lock_isolation_hit_test_and_js_syntax(tmp_path: Path) -> None:
+    """Verify interactive Lock Bar, dimmed-node hit-test immunity, Isolate Path, and valid JS syntax in both UIs."""
+    import re
+    import shutil
+    import subprocess
+
+    from contribeross.portfolio_html import render_portfolio_html
+    from contribeross.profile import build_portfolio_report
+    from contribeross.web_ui import _WEB_UI_HTML
+
+    rl = tmp_path / "ui_test.rl"
+    with ContriberossGraph(rl) as g:
+        g.ensure_schema()
+        g.upsert_person("alice")
+        g.upsert_repo("org/a", tier="upstream_oss")
+        g.upsert_repo("org/b", tier="upstream_oss")
+        g.link_contributed_to("alice", "org/a", external=True, first_activity="2026-12-01T00:00:00Z")
+        g.link_contributed_to("alice", "org/b", external=True, first_activity="2026-12-02T00:00:00Z")
+        rep = build_portfolio_report(g, "alice", policy="curated")
+
+    p_html = render_portfolio_html(rep)
+
+    # Structural invariants in BOTH templates
+    for doc, name in [(p_html, "portfolio_html"), (_WEB_UI_HTML, "web_ui")]:
+        assert "Isolate Path" in doc, f"{name} missing Isolate Path button"
+        assert "Fit Path" in doc, f"{name} missing Fit Path button"
+        assert "Unlock ×" in doc, f"{name} missing Unlock button"
+        assert "lock-badge" in doc, f"{name} missing visible LOCKED badge"
+        assert "function fitLockedPath()" in doc, f"{name} missing fitLockedPath"
+        assert "function toggleIsolate()" in doc, f"{name} missing toggleIsolate"
+        assert "function unlockSelection()" in doc, f"{name} missing unlockSelection"
+        assert "if (lockedLit && !lockedLit.has(n.id)) continue;" in doc, f"{name} missing dimmed-node immunity"
+    assert "REPORT.graph" not in p_html, "Stale REPORT.graph reference would crash sidebar focus"
+
+    # Syntax-check both embedded JS bundles with Node + behaviorally prove locked hitTest ignores dimmed nodes
+    node_bin = shutil.which("node")
+    if node_bin:
+        for idx, doc in enumerate([p_html, _WEB_UI_HTML]):
+            m = re.search(r"<script>([\s\S]*?)</script>", doc)
+            assert m is not None
+            js_file = tmp_path / f"bundle_{idx}.js"
+            js_file.write_text(m.group(1), encoding="utf-8")
+            res = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
+            assert res.returncode == 0, f"JS syntax error in bundle {idx}: {res.stderr}"
+
+        # Behavioral execution test of computeLineage + locked hitTest immunity
+        m_lin = re.search(r"function computeLineage\(spot, edgeList\) \{[\s\S]*?\n\}", p_html)
+        m_hit = re.search(r"function hitTest\(wx, wy\) \{[\s\S]*?\n\}", p_html)
+        assert m_lin and m_hit
+        harness = f"""
+const CARD_W = 222, CARD_H = 58;
+const author = {{ id: 'Person:alice', focus: true, x: 0, y: 0 }};
+const repoA = {{ id: 'Repo:org/a', x: 300, y: -100 }};
+const repoB = {{ id: 'Repo:org/b', x: 300, y: 100 }};
+const nodes = [author, repoA, repoB];
+const edges = [{{ src: author, dst: repoA, type: 'CONTRIBUTED' }}, {{ src: author, dst: repoB, type: 'CONTRIBUTED' }}];
+let selected = repoA;
+{m_lin.group(0)}
+{m_hit.group(0)}
+if (hitTest(300, 100) !== null) throw new Error('Dimmed node was hit while locked!');
+if (hitTest(300, -100) !== repoA) throw new Error('Lit node was NOT hit while locked!');
+if (hitTest(0, 0) !== author) throw new Error('Lit upstream origin was NOT hit while locked!');
+selected = null;
+if (hitTest(300, 100) !== repoB) throw new Error('Unlocked hitTest failed to hit node!');
+console.log('LOCKED_HITTEST_OK');
+"""
+        run = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True)
+        assert run.returncode == 0 and "LOCKED_HITTEST_OK" in run.stdout, run.stderr

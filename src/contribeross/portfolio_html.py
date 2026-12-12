@@ -115,10 +115,29 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
   canvas { width: 100%; height: 100%; display: block; cursor: grab; }
   canvas:active { cursor: grabbing; }
   .stage-hud {
-    position: absolute; top: 12px; left: 14px;
-    background: rgba(15,22,35,0.9); border: 1px solid var(--border); border-radius: 8px;
-    padding: 5px 9px; font-size: 11px; color: var(--muted); pointer-events: none;
+    position: absolute; top: 12px; left: 14px; z-index: 6;
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: calc(100% - 28px);
+    background: rgba(15,22,35,0.92); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 10px; font-size: 11.5px; color: var(--muted); pointer-events: auto;
   }
+  .stage-hud.locked {
+    background: rgba(16,30,56,0.96); border-color: #388bfd; color: #e6edf3;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.48);
+  }
+  .lock-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 800; letter-spacing: 0.04em;
+    background: #1f6feb; color: #fff; flex-shrink: 0;
+  }
+  .hud-title { font-weight: 600; color: #e6edf3; }
+  .hud-btn {
+    padding: 3px 8px; font-size: 11px; border-radius: 5px;
+    background: #1b2840; border: 1px solid #364d73; color: #e6edf3; cursor: pointer;
+  }
+  .hud-btn:hover { border-color: var(--author); background: #243757; }
+  .hud-btn.active { background: #1f6feb; border-color: #58a6ff; color: #fff; }
+  .hud-btn.unlock { border-color: rgba(239,68,68,0.55); color: #fca5a5; }
+  .hud-btn.unlock:hover { background: rgba(239,68,68,0.2); border-color: #ef4444; color: #fff; }
   .stage-legend {
     position: absolute; bottom: 12px; left: 14px; display: flex; gap: 10px; flex-wrap: wrap;
     background: rgba(15,22,35,0.9); border: 1px solid var(--border); border-radius: 8px;
@@ -126,7 +145,8 @@ _PORTFOLIO_TEMPLATE = r"""<!DOCTYPE html>
   }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 4px; vertical-align: middle; }
   #drawer {
-    position: absolute; top: 12px; right: 12px; width: 340px; max-width: calc(100% - 24px);
+    position: absolute; bottom: 54px; right: 14px; z-index: 7; width: 330px; max-width: calc(100% - 28px);
+    max-height: 46%; overflow-y: auto;
     background: rgba(15,22,35,0.97); border: 1px solid var(--author); border-radius: 10px;
     padding: 12px; font-size: 12px; display: none; box-shadow: 0 12px 32px rgba(0,0,0,0.55);
   }
@@ -286,6 +306,7 @@ const state = {
   layout: "layered",   // "layered" | "force"
   search: "",
   selectedId: null,
+  isolate: false,      // true => show only locked lineage path cleanly laid out
 };
 
 function safeUrl(u) {
@@ -362,16 +383,58 @@ const CARD_W = 222, CARD_H = 58;
 const COL_LABELS = ["AUTHOR", "REPOSITORIES", "PRs & ISSUES (HIGHLIGHTS)", "UPSTREAM REVIEWERS"];
 let width = 800, height = 600, panX = 0, panY = 0, scale = 1;
 let nodes = [], edges = [], colMeta = [];
-let hovered = null, selected = null, dragging = null, panning = false, panMoved = false, lastX = 0, lastY = 0;
+let hovered = null, selected = null;
+let dragCandidate = null, dragging = null, dragMoved = false, dragStartX = 0, dragStartY = 0, dragOffX = 0, dragOffY = 0;
+let panning = false, panMoved = false, lastX = 0, lastY = 0;
 let forceAlpha = 0, needsRedraw = true;
+
+function activeLineage() {
+  const spot = selected || hovered;
+  return computeLineage(spot, edges);
+}
 
 function updateStageHud() {
   const hud = document.getElementById("stage-hud");
   if (!hud) return;
+  hud.textContent = "";
   if (selected) {
-    hud.textContent = "Locked on " + selected.title.slice(0, 36) + " · Drag/zoom freely · Click empty canvas or Esc to unlock";
+    hud.classList.add("locked");
+    const badge = document.createElement("span");
+    badge.className = "lock-badge";
+    badge.textContent = "LOCKED";
+    hud.appendChild(badge);
+
+    const ttl = document.createElement("span");
+    ttl.className = "hud-title";
+    ttl.textContent = selected.title.slice(0, 34);
+    hud.appendChild(ttl);
+
+    const isoBtn = document.createElement("button");
+    isoBtn.type = "button";
+    isoBtn.className = "hud-btn" + (state.isolate ? " active" : "");
+    isoBtn.textContent = state.isolate ? "Isolated ✓" : "Isolate Path";
+    isoBtn.title = "Hide unrelated cards and center only this path";
+    isoBtn.addEventListener("click", (ev) => { ev.stopPropagation(); toggleIsolate(); });
+    hud.appendChild(isoBtn);
+
+    const fitBtn = document.createElement("button");
+    fitBtn.type = "button";
+    fitBtn.className = "hud-btn";
+    fitBtn.textContent = "Fit Path";
+    fitBtn.title = "Zoom to frame the full highlighted path";
+    fitBtn.addEventListener("click", (ev) => { ev.stopPropagation(); fitLockedPath(); });
+    hud.appendChild(fitBtn);
+
+    const unBtn = document.createElement("button");
+    unBtn.type = "button";
+    unBtn.className = "hud-btn unlock";
+    unBtn.textContent = "Unlock ×";
+    unBtn.title = "Unlock path (Esc)";
+    unBtn.addEventListener("click", (ev) => { ev.stopPropagation(); unlockSelection(); });
+    hud.appendChild(unBtn);
   } else {
-    hud.textContent = nodes.length + " nodes · " + edges.length + " edges · Scroll or +/− to zoom · Click any card to lock path";
+    hud.classList.remove("locked");
+    hud.textContent = nodes.length + " nodes · " + edges.length + " edges · Hover to preview · Click any card to lock path";
   }
 }
 
@@ -445,23 +508,23 @@ function buildGraphFromState() {
     .map((e) => ({ src: map.get(e.source), dst: map.get(e.target), type: e.type }));
 
   selected = state.selectedId ? (map.get(state.selectedId) || null) : null;
-  if (!selected) { state.selectedId = null; hideDrawer(); }
+  if (!selected) { state.selectedId = null; state.isolate = false; hideDrawer(); }
   updateStageHud();
   applyLayout();
 }
 
-function applyLayout() {
+function layoutNodeList(listToPlace) {
   const cols = new Map();
-  nodes.forEach((n) => {
+  listToPlace.forEach((n) => {
     const c = Number.isInteger(n.column) ? n.column : 1;
     if (!cols.has(c)) cols.set(c, []);
     cols.get(c).push(n);
   });
   const sortedCols = Array.from(cols.keys()).sort((a, b) => a - b);
   const MAX_ROWS = 6;
-  const subGapX = CARD_W + 26;
-  const colGapX = 96;
-  const rowGapY = CARD_H + 14;
+  const subGapX = CARD_W + 34;
+  const colGapX = 116;
+  const rowGapY = CARD_H + 20;
 
   colMeta = [];
   let cursorX = 0;
@@ -485,33 +548,63 @@ function applyLayout() {
     cursorX += groupW + colGapX;
   });
 
-  if (nodes.length) {
+  if (listToPlace.length) {
     let minX = Infinity, maxX = -Infinity;
-    nodes.forEach((n) => { minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x); });
+    listToPlace.forEach((n) => { minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x); });
     const mid = (minX + maxX) / 2;
-    nodes.forEach((n) => { n.x -= mid; });
+    listToPlace.forEach((n) => { n.x -= mid; });
     colMeta.forEach((m) => { m.cx -= mid; });
   }
+}
 
+function applyLayout() {
+  if (state.isolate && selected) {
+    const { litNodes } = computeLineage(selected, edges);
+    const subset = nodes.filter((n) => litNodes.has(n.id));
+    layoutNodeList(subset);
+    forceAlpha = 0;
+    fitNodesToView(subset);
+    return;
+  }
+  layoutNodeList(nodes);
   forceAlpha = state.layout === "force" ? 1.0 : 0;
-  fitToView();
+  fitNodesToView(nodes);
+}
+
+function fitNodesToView(targetNodes) {
+  const list = (targetNodes && targetNodes.length) ? targetNodes : nodes;
+  if (!list.length) return;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  list.forEach((n) => {
+    minX = Math.min(minX, n.x - CARD_W / 2);
+    maxX = Math.max(maxX, n.x + CARD_W / 2);
+    minY = Math.min(minY, n.y - CARD_H / 2 - 34);
+    maxY = Math.max(maxY, n.y + CARD_H / 2);
+  });
+  const padTop = 64, padBottom = 56, padX = 64;
+  const availW = Math.max(240, width - padX * 2);
+  const availH = Math.max(180, height - padTop - padBottom);
+  const bw = Math.max(260, maxX - minX);
+  const bh = Math.max(160, maxY - minY);
+  scale = Math.max(0.28, Math.min(1.12, Math.min(availW / bw, availH / bh)));
+  panX = width / 2 - ((minX + maxX) / 2) * scale;
+  panY = padTop + availH / 2 - ((minY + maxY) / 2) * scale;
+  needsRedraw = true;
 }
 
 function fitToView() {
-  if (!nodes.length) return;
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  nodes.forEach((n) => {
-    minX = Math.min(minX, n.x - CARD_W / 2);
-    maxX = Math.max(maxX, n.x + CARD_W / 2);
-    minY = Math.min(minY, n.y - CARD_H / 2 - 30);
-    maxY = Math.max(maxY, n.y + CARD_H / 2);
-  });
-  const bw = Math.max(260, maxX - minX + 90);
-  const bh = Math.max(200, maxY - minY + 110);
-  scale = Math.max(0.28, Math.min(1.15, Math.min(width / bw, height / bh)));
-  panX = width / 2 - ((minX + maxX) / 2) * scale;
-  panY = height / 2 - ((minY + maxY) / 2) * scale;
-  needsRedraw = true;
+  if (state.isolate && selected) {
+    fitLockedPath();
+  } else {
+    fitNodesToView(nodes);
+  }
+}
+
+function fitLockedPath() {
+  if (!selected) { fitNodesToView(nodes); return; }
+  const { litNodes } = computeLineage(selected, edges);
+  const subset = nodes.filter((n) => litNodes.has(n.id));
+  fitNodesToView(subset.length ? subset : [selected]);
 }
 
 function zoomBy(factor) {
@@ -525,8 +618,10 @@ function zoomBy(factor) {
 
 function toWorld(sx, sy) { return { x: (sx - panX) / scale, y: (sy - panY) / scale }; }
 function hitTest(wx, wy) {
+  const lockedLit = selected ? computeLineage(selected, edges).litNodes : null;
   for (let i = nodes.length - 1; i >= 0; i--) {
     const n = nodes[i];
+    if (lockedLit && !lockedLit.has(n.id)) continue;
     if (Math.abs(wx - n.x) <= CARD_W / 2 && Math.abs(wy - n.y) <= CARD_H / 2) return n;
   }
   return null;
@@ -600,10 +695,7 @@ function showDrawer(n) {
   const closeBtn = document.createElement("button");
   closeBtn.type = "button"; closeBtn.textContent = "×"; closeBtn.title = "Unlock selection (Esc)";
   closeBtn.style.padding = "1px 6px"; closeBtn.style.fontSize = "13px"; closeBtn.style.flexShrink = "0";
-  closeBtn.addEventListener("click", () => {
-    selected = null; state.selectedId = null;
-    hideDrawer(); highlightSelectedCard(); updateStageHud(); needsRedraw = true;
-  });
+  closeBtn.addEventListener("click", unlockSelection);
   topRow.appendChild(closeBtn);
   el.appendChild(topRow);
   const path = lineagePathToOrigin(n, edges);
@@ -658,12 +750,53 @@ function showDrawer(n) {
 }
 function hideDrawer() { document.getElementById("drawer").style.display = "none"; }
 
+function lockNode(target, opts) {
+  if (!target) return;
+  const o = opts || {};
+  state.selectedId = target.id;
+  selected = target;
+  hovered = null;
+  showDrawer(target);
+  highlightSelectedCard();
+  if (state.isolate) {
+    applyLayout();
+  } else if (o.fit) {
+    fitLockedPath();
+  }
+  updateStageHud();
+  needsRedraw = true;
+}
+
+function unlockSelection() {
+  const wasIsolated = state.isolate;
+  selected = null;
+  hovered = null;
+  state.selectedId = null;
+  state.isolate = false;
+  hideDrawer();
+  highlightSelectedCard();
+  if (wasIsolated) {
+    applyLayout();
+  }
+  updateStageHud();
+  needsRedraw = true;
+}
+
+function toggleIsolate() {
+  if (!selected) return;
+  state.isolate = !state.isolate;
+  applyLayout();
+  updateStageHud();
+  needsRedraw = true;
+}
+
 function focusNodeById(nid, fallbackId) {
   let target = nodes.find((n) => n.id === nid);
   if (!target) {
-    const existsInAll = (REPORT.graph.nodes || []).some((n) => n.id === nid);
+    const existsInAll = ((REPORT.subgraph && REPORT.subgraph.nodes) || []).some((n) => n.id === nid);
     if (existsInAll) {
       state.filter = "all";
+      state.isolate = false;
       syncToolbarButtons();
       buildGraphFromState();
       renderSidebar();
@@ -674,15 +807,7 @@ function focusNodeById(nid, fallbackId) {
     target = nodes.find((n) => n.id === fallbackId);
   }
   if (!target) return;
-  state.selectedId = target.id;
-  selected = target;
-  showDrawer(target);
-  scale = Math.max(scale, 0.88);
-  panX = width / 2 - target.x * scale;
-  panY = height / 2 - target.y * scale;
-  highlightSelectedCard();
-  updateStageHud();
-  needsRedraw = true;
+  lockNode(target, { fit: true });
 }
 
 function highlightSelectedCard() {
@@ -696,40 +821,60 @@ canvas.addEventListener("mousedown", (ev) => {
   const w = toWorld(ev.clientX - r.left, ev.clientY - r.top);
   const hit = hitTest(w.x, w.y);
   lastX = ev.clientX; lastY = ev.clientY;
-  panMoved = false;
+  dragStartX = ev.clientX; dragStartY = ev.clientY;
+  panMoved = false; dragMoved = false;
   if (hit) {
-    dragging = hit; selected = hit; state.selectedId = hit.id;
-    showDrawer(hit); highlightSelectedCard(); updateStageHud(); needsRedraw = true;
+    dragCandidate = hit;
+    dragOffX = hit.x - w.x;
+    dragOffY = hit.y - w.y;
   } else {
+    dragCandidate = null;
     panning = true;
+    canvas.style.cursor = "grabbing";
   }
 });
 window.addEventListener("mousemove", (ev) => {
   const r = canvas.getBoundingClientRect();
-  if (dragging) {
-    const w = toWorld(ev.clientX - r.left, ev.clientY - r.top);
-    dragging.x = w.x; dragging.y = w.y; needsRedraw = true;
+  if (dragCandidate) {
+    if (!dragMoved && Math.hypot(ev.clientX - dragStartX, ev.clientY - dragStartY) > 5) {
+      dragMoved = true;
+      dragging = dragCandidate;
+    }
+    if (dragging) {
+      const w = toWorld(ev.clientX - r.left, ev.clientY - r.top);
+      dragging.x = w.x + dragOffX;
+      dragging.y = w.y + dragOffY;
+      needsRedraw = true;
+    }
   } else if (panning) {
     const dx = ev.clientX - lastX, dy = ev.clientY - lastY;
     if (Math.hypot(dx, dy) > 2) panMoved = true;
     panX += dx; panY += dy;
     lastX = ev.clientX; lastY = ev.clientY; needsRedraw = true;
-  } else {
+  } else if (ev.target === canvas) {
     const w = toWorld(ev.clientX - r.left, ev.clientY - r.top);
     const hit = hitTest(w.x, w.y);
-    if (hit !== hovered) {
+    canvas.style.cursor = hit ? "pointer" : "grab";
+    if (!selected && hit !== hovered) {
       hovered = hit;
-      canvas.style.cursor = hit ? "pointer" : "grab";
-      if (!selected) needsRedraw = true;
+      needsRedraw = true;
     }
   }
 });
 window.addEventListener("mouseup", () => {
-  if (panning && !panMoved && selected) {
-    selected = null; state.selectedId = null;
-    hideDrawer(); highlightSelectedCard(); updateStageHud(); needsRedraw = true;
+  if (dragCandidate && !dragMoved) {
+    lockNode(dragCandidate, { fit: false });
   }
-  dragging = null; panning = false; panMoved = false;
+  dragCandidate = null; dragging = null; dragMoved = false;
+  panning = false; panMoved = false;
+  canvas.style.cursor = "grab";
+});
+canvas.addEventListener("dblclick", (ev) => {
+  const r = canvas.getBoundingClientRect();
+  const w = toWorld(ev.clientX - r.left, ev.clientY - r.top);
+  if (!hitTest(w.x, w.y) && selected) {
+    unlockSelection();
+  }
 });
 canvas.addEventListener("wheel", (ev) => {
   ev.preventDefault();
@@ -747,10 +892,7 @@ window.addEventListener("keydown", (ev) => {
   if (ev.key === "+" || ev.key === "=") zoomBy(1.2);
   else if (ev.key === "-") zoomBy(0.83);
   else if (ev.key === "0") fitToView();
-  else if (ev.key === "Escape" && selected) {
-    selected = null; state.selectedId = null;
-    hideDrawer(); highlightSelectedCard(); updateStageHud(); needsRedraw = true;
-  }
+  else if (ev.key === "Escape" && selected) unlockSelection();
 });
 
 function roundRect(x, y, w, h, r) {
@@ -763,7 +905,7 @@ function roundRect(x, y, w, h, r) {
 }
 
 function stepForce() {
-  if (state.layout !== "force" || forceAlpha < 0.015) return;
+  if (state.layout !== "force" || state.isolate || forceAlpha < 0.015) return;
   for (let i = 0; i < nodes.length; i++) {
     for (let j = i + 1; j < nodes.length; j++) {
       const a = nodes[i], b = nodes[j];
@@ -789,102 +931,145 @@ function stepForce() {
   needsRedraw = true;
 }
 
+function drawEdgeCurve(e, isLit, hasSpot) {
+  const sx = e.src.x + (e.dst.x >= e.src.x ? CARD_W / 2 : -CARD_W / 2);
+  const sy = e.src.y;
+  const tx = e.dst.x + (e.dst.x >= e.src.x ? -CARD_W / 2 : CARD_W / 2);
+  const ty = e.dst.y;
+  const midX = (sx + tx) / 2;
+  ctx.beginPath();
+  ctx.moveTo(sx, sy);
+  ctx.bezierCurveTo(midX, sy, midX, ty, tx, ty);
+  ctx.strokeStyle = e.type === "APPROVED" ? "#10b981" : (e.type === "MERGED" ? "#a855f7" : (e.type === "REPORTED" ? "#ef4444" : "#445b82"));
+  ctx.lineWidth = (hasSpot && isLit) ? 2.5 : 1.25;
+  ctx.stroke();
+
+  if (isLit) {
+    const angle = Math.atan2(ty - sy, tx - midX);
+    const ah = 6.5;
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(tx - ah * Math.cos(angle - 0.45), ty - ah * Math.sin(angle - 0.45));
+    ctx.lineTo(tx - ah * Math.cos(angle + 0.45), ty - ah * Math.sin(angle + 0.45));
+    ctx.closePath();
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.fill();
+  }
+}
+
+function drawNodeCard(n) {
+  const x = n.x - CARD_W / 2, y = n.y - CARD_H / 2;
+  const acc = nodeAccent(n);
+
+  roundRect(x, y, CARD_W, CARD_H, 8);
+  ctx.fillStyle = (n === selected || (!selected && n === hovered)) ? "#19263d" : "#111a2b";
+  ctx.fill();
+  ctx.lineWidth = (n === selected || n.focus) ? 2.2 : 1.1;
+  ctx.strokeStyle = (n === selected || (!selected && n === hovered)) ? acc : "#2a3b58";
+  ctx.stroke();
+
+  roundRect(x, y, 5, CARD_H, 3);
+  ctx.fillStyle = acc; ctx.fill();
+
+  ctx.font = "700 9.5px -apple-system, sans-serif";
+  ctx.fillStyle = acc;
+  let badgeTxt = n.label.toUpperCase();
+  if (n.label === "Repo") {
+    if (n.external) badgeTxt = "UPSTREAM OSS";
+    else if (n.tier === "published_package") badgeTxt = "VERIFIED PKG / MCP";
+    else badgeTxt = "PORTFOLIO PROJECT";
+  }
+  if (n.label === "PullRequest") badgeTxt = "PR · " + (n.state || "").toUpperCase();
+  if (n.label === "Person" && n.governance_role) badgeTxt = "REVIEWER · " + n.governance_role.toUpperCase();
+  ctx.fillText(badgeTxt.slice(0, 28), x + 13, y + 16);
+
+  ctx.font = "600 11.5px -apple-system, sans-serif";
+  ctx.fillStyle = "#e6edf3";
+  const tStr = n.title.length > 27 ? n.title.slice(0, 25) + "…" : n.title;
+  ctx.fillText(tStr, x + 13, y + 34);
+
+  ctx.font = "500 10px -apple-system, sans-serif";
+  ctx.fillStyle = "#8b9bb4";
+  let sub = "";
+  if (n.label === "Repo") {
+    sub = [
+      n.latest_tag || n.language,
+      n.merged_prs ? (n.merged_prs + " PRs") : (n.total_commits ? (n.total_commits + " commits") : ""),
+      n.first_date ? ("since " + n.first_date) : "",
+    ].filter(Boolean).join(" · ");
+  } else if (n.created_at) sub = n.created_at;
+  else if (n.prs_reviewed) sub = n.prs_reviewed + " PR(s) reviewed" + (n.approvals ? (" · " + n.approvals + " approved") : "");
+  ctx.fillText(sub.slice(0, 34), x + 13, y + 49);
+}
+
 function draw() {
-  if (state.layout === "force" && forceAlpha >= 0.015) stepForce();
+  if (state.layout === "force" && !state.isolate && forceAlpha >= 0.015) stepForce();
   if (!needsRedraw) { requestAnimationFrame(draw); return; }
   needsRedraw = false;
 
   const spot = selected || hovered;
   const { litNodes, litEdges } = computeLineage(spot, edges);
+  const isolated = !!(state.isolate && selected);
 
   ctx.clearRect(0, 0, width, height);
   ctx.save();
   ctx.translate(panX, panY);
   ctx.scale(scale, scale);
 
-  if (state.layout === "layered" && nodes.length) {
+  const visibleNodes = isolated ? nodes.filter((n) => litNodes.has(n.id)) : nodes;
+  if ((state.layout === "layered" || isolated) && visibleNodes.length) {
     let topY = Infinity;
-    nodes.forEach((n) => { topY = Math.min(topY, n.y - CARD_H / 2); });
+    visibleNodes.forEach((n) => { topY = Math.min(topY, n.y - CARD_H / 2); });
+    ctx.globalAlpha = 1.0;
     ctx.font = "700 11px -apple-system, sans-serif";
-    ctx.fillStyle = "rgba(139,155,180,0.8)";
+    ctx.fillStyle = "rgba(139,155,180,0.85)";
     ctx.textAlign = "center";
     colMeta.forEach((m) => {
       const lbl = COL_LABELS[m.col] || "";
-      if (lbl) ctx.fillText(lbl, m.cx, topY - 16);
+      if (lbl) ctx.fillText(lbl, m.cx, topY - 18);
     });
     ctx.textAlign = "left";
   }
 
+  // Pass 1: Dimmed background edges & nodes (skipped when isolated!)
+  if (spot && !isolated) {
+    ctx.globalAlpha = 0.07;
+    edges.forEach((e) => { if (!litEdges.has(e)) drawEdgeCurve(e, false, true); });
+    ctx.globalAlpha = 0.09;
+    nodes.forEach((n) => { if (!litNodes.has(n.id)) drawNodeCard(n); });
+  }
+
+  // Pass 2: Lit edges
+  ctx.globalAlpha = 0.94;
   edges.forEach((e) => {
     const isLit = !spot || litEdges.has(e);
-    ctx.globalAlpha = isLit ? 0.92 : 0.1;
-    const sx = e.src.x + (e.dst.x >= e.src.x ? CARD_W / 2 : -CARD_W / 2);
-    const tx = e.dst.x + (e.dst.x >= e.src.x ? -CARD_W / 2 : CARD_W / 2);
-    const midX = (sx + tx) / 2;
-    ctx.beginPath();
-    ctx.moveTo(sx, e.src.y);
-    ctx.bezierCurveTo(midX, e.src.y, midX, e.dst.y, tx, e.dst.y);
-    ctx.strokeStyle = e.type === "APPROVED" ? "#10b981" : (e.type === "MERGED" ? "#a855f7" : "#445b82");
-    ctx.lineWidth = (spot && isLit) ? 2.4 : 1.2;
-    ctx.stroke();
-
-    if ((spot && isLit) || edges.length <= 20) {
-      const lx = midX, ly = (e.src.y + e.dst.y) / 2;
-      ctx.font = "600 9.5px -apple-system, sans-serif";
-      const tw = ctx.measureText(e.type).width + 8;
-      roundRect(lx - tw / 2, ly - 8, tw, 16, 4);
-      ctx.fillStyle = "#0b111d"; ctx.fill();
-      ctx.strokeStyle = "rgba(68,91,130,0.65)"; ctx.lineWidth = 0.8; ctx.stroke();
-      ctx.fillStyle = e.type === "APPROVED" ? "#10b981" : "#b8c7de";
-      ctx.textAlign = "center"; ctx.fillText(e.type, lx, ly + 3.2); ctx.textAlign = "left";
-    }
+    if (isLit) drawEdgeCurve(e, true, !!spot);
   });
 
+  // Pass 3: Lit cards
+  ctx.globalAlpha = 1.0;
   nodes.forEach((n) => {
     const isLit = !spot || litNodes.has(n.id);
-    ctx.globalAlpha = isLit ? 1.0 : 0.15;
-    const x = n.x - CARD_W / 2, y = n.y - CARD_H / 2;
-    const acc = nodeAccent(n);
+    if (isLit) drawNodeCard(n);
+  });
 
-    roundRect(x, y, CARD_W, CARD_H, 8);
-    ctx.fillStyle = (n === selected || n === hovered) ? "#19263d" : "#111a2b";
-    ctx.fill();
-    ctx.lineWidth = (n === selected || n.focus) ? 2 : 1.1;
-    ctx.strokeStyle = (n === selected || n === hovered) ? acc : "#2a3b58";
-    ctx.stroke();
-
-    roundRect(x, y, 5, CARD_H, 3);
-    ctx.fillStyle = acc; ctx.fill();
-
+  // Pass 4: Edge label pills rendered ON TOP of everything (never hidden behind cards!)
+  ctx.globalAlpha = 1.0;
+  edges.forEach((e) => {
+    const isLit = !spot || litEdges.has(e);
+    if (!isLit) return;
+    if (!spot && edges.length > 20) return;
+    const sx = e.src.x + (e.dst.x >= e.src.x ? CARD_W / 2 : -CARD_W / 2);
+    const tx = e.dst.x + (e.dst.x >= e.src.x ? -CARD_W / 2 : CARD_W / 2);
+    const lx = (sx + tx) / 2, ly = (e.src.y + e.dst.y) / 2;
     ctx.font = "700 9.5px -apple-system, sans-serif";
-    ctx.fillStyle = acc;
-    let badgeTxt = n.label.toUpperCase();
-    if (n.label === "Repo") {
-      if (n.external) badgeTxt = "UPSTREAM OSS";
-      else if (n.tier === "published_package") badgeTxt = "VERIFIED PKG / MCP";
-      else badgeTxt = "PORTFOLIO PROJECT";
-    }
-    if (n.label === "PullRequest") badgeTxt = "PR · " + (n.state || "").toUpperCase();
-    if (n.label === "Person" && n.governance_role) badgeTxt = "REVIEWER · " + n.governance_role.toUpperCase();
-    ctx.fillText(badgeTxt.slice(0, 28), x + 13, y + 16);
-
-    ctx.font = "600 11.5px -apple-system, sans-serif";
-    ctx.fillStyle = "#e6edf3";
-    const tStr = n.title.length > 27 ? n.title.slice(0, 25) + "…" : n.title;
-    ctx.fillText(tStr, x + 13, y + 34);
-
-    ctx.font = "500 10px -apple-system, sans-serif";
-    ctx.fillStyle = "#8b9bb4";
-    let sub = "";
-    if (n.label === "Repo") {
-      sub = [
-        n.latest_tag || n.language,
-        n.merged_prs ? (n.merged_prs + " PRs") : (n.total_commits ? (n.total_commits + " commits") : ""),
-        n.first_date ? ("since " + n.first_date) : "",
-      ].filter(Boolean).join(" · ");
-    } else if (n.created_at) sub = n.created_at;
-    else if (n.prs_reviewed) sub = n.prs_reviewed + " PR(s) reviewed" + (n.approvals ? (" · " + n.approvals + " approved") : "");
-    ctx.fillText(sub.slice(0, 34), x + 13, y + 49);
+    const tw = ctx.measureText(e.type).width + 10;
+    roundRect(lx - tw / 2, ly - 8.5, tw, 17, 4);
+    ctx.fillStyle = "#0b111d"; ctx.fill();
+    ctx.strokeStyle = e.type === "APPROVED" ? "#10b981" : (e.type === "MERGED" ? "#a855f7" : "rgba(88,166,255,0.55)");
+    ctx.lineWidth = 1.0; ctx.stroke();
+    ctx.fillStyle = e.type === "APPROVED" ? "#10b981" : (e.type === "MERGED" ? "#d8b4fe" : "#dce6f5");
+    ctx.textAlign = "center"; ctx.fillText(e.type, lx, ly + 3.2); ctx.textAlign = "left";
   });
 
   ctx.restore();
@@ -1094,6 +1279,7 @@ document.querySelectorAll("#filter-group button").forEach((btn) => {
   btn.addEventListener("click", () => {
     state.filter = btn.dataset.filter;
     state.selectedId = null;
+    state.isolate = false;
     renderAll();
   });
 });
@@ -1101,8 +1287,10 @@ document.querySelectorAll("#layout-group button").forEach((btn) => {
   btn.addEventListener("click", () => {
     if (state.layout === btn.dataset.layout) return;
     state.layout = btn.dataset.layout;
+    state.isolate = false;
     syncToolbarButtons();
     applyLayout();
+    updateStageHud();
   });
 });
 document.getElementById("sidebar-filter").addEventListener("input", (ev) => {
@@ -1117,6 +1305,7 @@ document.getElementById("btn-reset").addEventListener("click", () => {
   state.layout = "layered";
   state.search = "";
   state.selectedId = null;
+  state.isolate = false;
   document.getElementById("sidebar-filter").value = "";
   hideDrawer();
   renderAll();
