@@ -1,0 +1,38 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.rctruta/contribeross",
+  "title": "contribeross — OSS Preflight & Contributor Graph",
+  "description": "Embedded Relate by Neo4j (.rl) graph preflight for PR conflicts, reviewers, blast radius & security.",
+  "version": "0.2.5",
+  "websiteUrl": "https://github.com/rctruta/contribeross",
+  "repository": {
+    "url": "https://github.com/rctruta/contribeross",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "contribeross",
+      "version": "0.2.5",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Launch the 13-tool read-only FastMCP stdio server."
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "CONTRIBEROSS_DB",
+          "description": "Optional path to a Relate .rl graph file or directory of .rl snapshots to pin read-only MCP queries to.",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

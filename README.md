@@ -1,5 +1,7 @@
 # contribeross
 
+<!-- mcp-name: io.github.rctruta/contribeross -->
+
 [![CI](https://github.com/rctruta/contribeross/actions/workflows/ci.yml/badge.svg)](https://github.com/rctruta/contribeross/actions/workflows/ci.yml)
 [![Security Posture](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/sec-posture.json&cacheSeconds=300)](https://github.com/rctruta/contribeross/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/contribeross/badges/pypi.json&cacheSeconds=300)](https://pypi.org/project/contribeross/)

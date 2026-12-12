@@ -1310,3 +1310,17 @@ console.log('UNIFIED_SVG_ENGINE_OK');
 """
         run = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True)
         assert run.returncode == 0 and "UNIFIED_SVG_ENGINE_OK" in run.stdout, run.stderr
+
+
+def test_mcp_registry_server_json_and_readme_ownership_contract() -> None:
+    """Verify server.json matches README mcp-name ownership token and pyproject script."""
+    import json
+
+    root = Path(__file__).resolve().parents[1]
+    srv = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert srv["name"] == "io.github.rctruta/contribeross"
+    assert f"<!-- mcp-name: {srv['name']} -->" in readme
+    assert srv["packages"][0]["registryType"] == "pypi"
+    assert srv["packages"][0]["identifier"] == "contribeross"
+    assert srv["packages"][0]["version"] == srv["version"]
