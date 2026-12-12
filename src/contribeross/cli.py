@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import shutil
 import sys
+from typing import Any
+from urllib.parse import urlencode
 import webbrowser
 
 import httpx
@@ -17,6 +19,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from contribeross import __version__
+from contribeross.branch_check import check_local_branch, detect_local_git_context
 from contribeross.github_ingest import ingest_repository
 from contribeross.graph import ContriberossGraph, is_valid_repo_slug
 from contribeross.handoff import (
@@ -29,6 +32,7 @@ from contribeross.mcp_server import create_mcp_server
 from contribeross.portfolio_html import write_portfolio_html
 from contribeross.preflight import (
     PreflightReport,
+    conflict_focus,
     contributor_profile,
     repo_hotspots,
     run_preflight,
@@ -737,6 +741,7 @@ def _resolve_ui_targets(
     refresh: bool = False,
     max_prs: int = 40,
     max_issues: int = 40,
+    extra_prs: list[int] | None = None,
     cache_base: str | Path | None = None,
     yes: bool = False,
 ) -> list[str]:
@@ -756,7 +761,18 @@ def _resolve_ui_targets(
             # Clean up any legacy directory left by non-.rl temp suffix in <=0.2.1
             if cache_rl.is_dir():
                 shutil.rmtree(cache_rl)
-            if refresh or not cache_rl.is_file():
+            need_ingest = refresh or not cache_rl.is_file()
+            if not need_ingest and extra_prs:
+                with ContriberossGraph(cache_rl, read_only=True) as g_chk:
+                    for pr_num in extra_prs:
+                        found = g_chk.execute(
+                            "MATCH (p:PullRequest {number: $n}) RETURN p.number AS n LIMIT 1",
+                            {"n": int(pr_num)},
+                        )
+                        if not found:
+                            need_ingest = True
+                            break
+            if need_ingest:
                 console.print(
                     f"[cyan]Ingesting live GitHub repo [bold]{escape_markup(raw)}[/bold] into {cache_rl}...[/cyan]"
                 )
@@ -775,6 +791,7 @@ def _resolve_ui_targets(
                         graph=g,
                         max_prs=max_prs,
                         max_issues=max_issues,
+                        extra_prs=extra_prs,
                     )
                 tmp_rl.replace(cache_rl)
             resolved.append(str(cache_rl))
@@ -789,21 +806,239 @@ def _print_quickstart() -> None:
     console.print(
         Panel(
             "[bold]Embedded OSS Preflight & Contributor Graph powered by Relate by Neo4j[/bold]\n\n"
-            "[bold cyan]1. Launch the OSS Preflight Explorer (prebuilt 3-repo demo):[/bold cyan]\n"
-            "   [green]uvx contribeross ui --demo[/green]  [dim](asks before downloading; add --dir <path> or --yes)[/dim]\n\n"
-            "[bold cyan]2. Explore ANY live GitHub repository in one command:[/bold cyan]\n"
-            "   [green]uvx contribeross ui <owner>/<repo> --open[/green]\n"
-            "   [green]uvx contribeross ui <owner>/<repo> --max-prs 30 --dir ./graphs[/green]\n\n"
+            "[bold cyan]1. Daily PR or Pre-Submission Branch Conflict Check:[/bold cyan]\n"
+            "   [green]uvx contribeross check[/green]                           [dim]# check your local git branch before pushing[/dim]\n"
+            "   [green]uvx contribeross check <owner>/<repo> <pr#>[/green]      [dim]# check a PR for open collisions (--ui to inspect)[/dim]\n\n"
+            "[bold cyan]2. Launch the OSS Preflight Explorer (prebuilt 3-repo demo or live repo):[/bold cyan]\n"
+            "   [green]uvx contribeross ui --demo[/green]  [dim](asks before downloading; add --dir <path> or --yes)[/dim]\n"
+            "   [green]uvx contribeross ui <owner>/<repo> --open[/green]\n\n"
             "[bold cyan]3. Generate a Cross-Repo Contributor Graph Portfolio for ANY GitHub user:[/bold cyan]\n"
             "   [green]uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html[/green]\n\n"
             "[bold cyan]4. Export an Agent Context Brief or run the 13-tool MCP server:[/bold cyan]\n"
             "   [green]uvx contribeross handoff repo.rl --contributor @<github-handle>[/green]\n"
             "   [green]uvx contribeross mcp --db repo.rl[/green]\n\n"
-            "[dim]Run `contribeross --help` for all 14 subcommands and flags.[/dim]",
+            "[dim]Run `contribeross --help` for all subcommands and flags.[/dim]",
             title=f"contribeross v{__version__}",
             border_style="blue",
         )
     )
+
+
+def _launch_ui_focused(
+    db_path: str,
+    *,
+    query_params: dict[str, Any] | None = None,
+    port: int | None = None,
+    open_browser: bool = True,
+) -> int:
+    requested_port = 8765 if port is None else int(port)
+    auto_port = port is None
+    server = create_ui_server([db_path], port=requested_port, auto_port=auto_port)
+    qs = f"?{urlencode(query_params)}" if query_params else ""
+    url = f"http://127.0.0.1:{server.server_port}/{qs}"
+    console.print(
+        Panel(
+            f"Opening focused Relate Preflight Graph at [link={url}][bold cyan]{url}[/bold cyan][/link]\n"
+            "[dim]Open link: Cmd+Click (macOS) or Ctrl+Click (Linux/Windows). Press Ctrl+C to stop.[/dim]",
+            title="contribeross check --ui",
+            border_style="blue",
+        )
+    )
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def _parse_pr_arg(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    cleaned = raw.strip().lstrip("#")
+    return int(cleaned) if cleaned.isdigit() else None
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    """Fast daily check: `contribeross check [<repo|db.rl>] [<pr#>]` or local git branch diff."""
+    target_arg = (args.target or "").strip()
+    pr_arg = _parse_pr_arg(args.pr)
+
+    # Support `contribeross check 227` (single PR number inside a git checkout)
+    if target_arg and pr_arg is None and _parse_pr_arg(target_arg) is not None and not Path(target_arg).exists():
+        pr_arg = _parse_pr_arg(target_arg)
+        target_arg = ""
+
+    # Mode 1: Specific PR check (reviewer / maintainer quick check)
+    if pr_arg is not None:
+        if not target_arg:
+            if args.db:
+                target_arg = str(args.db)
+            else:
+                ctx = detect_local_git_context(args.repo_dir, base_ref=args.base or "")
+                target_arg = ctx["repo_slug"]
+                if not target_arg:
+                    raise ValueError(
+                        "Could not detect a GitHub remote slug from this checkout. "
+                        "Pass `<owner>/<repo>` or `--db <path.rl>` explicitly."
+                    )
+        db_paths = _resolve_ui_targets(
+            [target_arg],
+            refresh=bool(args.refresh),
+            max_prs=int(args.max_prs),
+            max_issues=int(args.max_issues),
+            extra_prs=[pr_arg],
+            cache_base=args.dir,
+            yes=True,
+        )
+        db_path = db_paths[0]
+        with ContriberossGraph(db_path, read_only=True) as g:
+            data = conflict_focus(g, pr_arg)
+
+        if not data.get("found"):
+            console.print(f"[red]PR #{pr_arg} not found in {escape_markup(db_path)}.[/red]")
+            return 1
+
+        if args.json:
+            print(json.dumps(data, indent=2, default=str))
+            return 1 if (args.strict and data["conflicts"]) else 0
+
+        pr = data["pr"]
+        conflicts = data["conflicts"]
+        if not conflicts:
+            console.print(
+                Panel(
+                    f"[bold green]PASS — PR #{pr['number']} has 0 overlapping open PRs[/bold green]\n"
+                    f"[bold]{escape_markup(str(pr['title']))}[/bold] ({escape_markup(str(data['repo']))}, {data['elapsed_ms']} ms)",
+                    title="contribeross check",
+                    border_style="green",
+                )
+            )
+            if args.ui:
+                return _launch_ui_focused(db_path, query_params={"pr": pr_arg}, port=args.port)
+            return 0
+
+        high_n = sum(1 for c in conflicts if c.get("risk") == "HIGH")
+        border = "red" if high_n else "yellow"
+        console.print(
+            Panel(
+                f"[bold {border}]{'STOP' if high_n else 'CAUTION'} — PR #{pr['number']} overlaps with {len(conflicts)} open PR(s)[/bold {border}]\n"
+                f"[bold]{escape_markup(str(pr['title']))}[/bold] ({escape_markup(str(data['repo']))}, {data['elapsed_ms']} ms)\n"
+                f"[dim]Inspect visually: `contribeross check {escape_markup(target_arg)} {pr_arg} --ui`[/dim]",
+                title="contribeross check",
+                border_style=border,
+            )
+        )
+        t = Table(title=f"Open PR Overlaps with PR #{pr['number']}")
+        t.add_column("PR", style="cyan", no_wrap=True)
+        t.add_column("Risk", no_wrap=True)
+        t.add_column("Shared Files & Hunks", overflow="fold", ratio=2)
+        t.add_column("Next Step", overflow="fold", ratio=2)
+        for c in conflicts[:12]:
+            rc = "red" if c["risk"] == "HIGH" else ("yellow" if c["risk"] == "MEDIUM" else "green")
+            files_desc = "; ".join(
+                f"{d['path']}" + (f" [{d['hunk_summary']}]" if d.get("hunk_summary") else "")
+                for d in (c.get("overlap_details") or [])[:3]
+            )
+            t.add_row(
+                f"#{c['number']}" + (" (draft)" if c.get("draft") else ""),
+                f"[{rc}]{c['risk']}[/{rc}]",
+                escape_markup(files_desc),
+                escape_markup(str(c.get("recommendation") or "")),
+            )
+        console.print(t)
+        if args.ui:
+            return _launch_ui_focused(db_path, query_params={"pr": pr_arg}, port=args.port)
+        return 1 if args.strict else 0
+
+    # Mode 2: Local git branch pre-submission check (contributor workflow)
+    ctx = detect_local_git_context(args.repo_dir, base_ref=args.base or "")
+    resolved_target = str(args.db) if args.db else (target_arg or ctx["repo_slug"])
+    if not resolved_target:
+        raise ValueError(
+            "Could not detect a GitHub remote slug from this checkout. "
+            "Pass `<owner>/<repo>` or `--db <path.rl>` explicitly."
+        )
+    db_paths = _resolve_ui_targets(
+        [resolved_target],
+        refresh=bool(args.refresh),
+        max_prs=int(args.max_prs),
+        max_issues=int(args.max_issues),
+        cache_base=args.dir,
+        yes=True,
+    )
+    db_path = db_paths[0]
+    with ContriberossGraph(db_path, read_only=True) as g:
+        report = check_local_branch(
+            g,
+            ctx["files_hunks"],
+            branch=ctx["branch"],
+            base_ref=ctx["base_ref"],
+        )
+
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 1 if (args.strict and report.has_conflicts) else 0
+
+    if not report.has_conflicts and not report.dead_code_warnings:
+        console.print(
+            Panel(
+                f"[bold green]{escape_markup(report.verdict)}[/bold green]\n"
+                f"Branch [bold]{escape_markup(report.branch)}[/bold] vs [dim]{escape_markup(report.base_ref)}[/dim] "
+                f"({len(report.changed_files)} changed file(s), {report.elapsed_ms} ms)",
+                title=f"contribeross check — {escape_markup(report.repo or resolved_target)}",
+                border_style="green",
+            )
+        )
+        if report.reviewers:
+            revs = ", ".join(
+                f"@{r['login']}" + (f" [{r['governance_role']}]" if r.get("governance_role") else "")
+                for r in report.reviewers[:4]
+            )
+            console.print(f"[dim]Likely reviewers: {escape_markup(revs)}[/dim]")
+        if args.ui and report.focus_file:
+            return _launch_ui_focused(db_path, query_params={"file": report.focus_file}, port=args.port)
+        return 0
+
+    border = "red" if report.verdict.startswith("STOP") else "yellow"
+    console.print(
+        Panel(
+            f"[bold {border}]{escape_markup(report.verdict)}[/bold {border}]\n"
+            f"Branch [bold]{escape_markup(report.branch)}[/bold] vs [dim]{escape_markup(report.base_ref)}[/dim] "
+            f"({len(report.changed_files)} changed file(s), {report.elapsed_ms} ms)\n"
+            f"[dim]Inspect visually: `contribeross check --ui`[/dim]",
+            title=f"contribeross check — {escape_markup(report.repo or resolved_target)}",
+            border_style=border,
+        )
+    )
+    if report.conflicts:
+        t = Table(title="Colliding Open PRs Touching Your Local Branch Files")
+        t.add_column("PR", style="cyan", no_wrap=True)
+        t.add_column("Risk", no_wrap=True)
+        t.add_column("File & Hunk Proximity", overflow="fold", ratio=2)
+        t.add_column("Action", overflow="fold", ratio=2)
+        for c in report.conflicts[:12]:
+            rc = "red" if c.risk == "HIGH" else ("yellow" if c.risk == "MEDIUM" else "green")
+            files_desc = "; ".join(
+                f"{d['path']}" + (f" [{d['hunk_summary']}]" if d.get("hunk_summary") else "")
+                for d in c.overlap_details[:3]
+            )
+            t.add_row(
+                f"#{c.number}" + (" (draft)" if c.draft else ""),
+                f"[{rc}]{c.risk}[/{rc}]",
+                escape_markup(files_desc),
+                escape_markup(c.recommendation),
+            )
+        console.print(t)
+    if report.dead_code_warnings:
+        for w in report.dead_code_warnings[:5]:
+            console.print(f"[yellow]Dead-code warning:[/yellow] {escape_markup(w['path'])} — {escape_markup(w['reason'])}")
+    if args.ui and report.focus_file:
+        return _launch_ui_focused(db_path, query_params={"file": report.focus_file}, port=args.port)
+    return 1 if (args.strict and report.has_conflicts) else 0
 
 
 def _cmd_ui(args: argparse.Namespace) -> int:
@@ -977,6 +1212,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_prof.add_argument("--json", action="store_true", help="Output JSON report")
     p_prof.set_defaults(func=_cmd_profile)
+
+    p_chk = sub.add_parser(
+        "check",
+        help="Daily pre-PR branch check (`contribeross check`) or reviewer PR conflict check (`contribeross check <repo> <pr#>`).",
+    )
+    p_chk.add_argument(
+        "target",
+        nargs="?",
+        default="",
+        help="Optional GitHub owner/repo slug, local .rl file, or PR # (auto-detects local git repo if omitted)",
+    )
+    p_chk.add_argument(
+        "pr",
+        nargs="?",
+        default=None,
+        help="Optional PR number to check for overlapping open PRs (omit to check local git branch diff)",
+    )
+    p_chk.add_argument("--db", default=None, help="Existing local Relate .rl snapshot to check against offline")
+    p_chk.add_argument("--base", default="", help="Git base ref for local branch diff (auto-detects upstream/main or origin/main)")
+    p_chk.add_argument("--repo-dir", default=".", help="Local git checkout directory (default: current directory)")
+    p_chk.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
+    p_chk.add_argument("--refresh", action="store_true", help="Re-ingest fresh GitHub data before checking")
+    p_chk.add_argument("--max-prs", type=int, default=40, help="Max recent PRs when auto-ingesting (default: 40)")
+    p_chk.add_argument("--max-issues", type=int, default=40, help="Max recent issues when auto-ingesting (default: 40)")
+    p_chk.add_argument("--ui", action="store_true", help="Launch the interactive Web UI focused directly on the PR or conflicting file")
+    p_chk.add_argument("--port", type=int, default=None, help="Local port for --ui (default: 8765)")
+    p_chk.add_argument("--strict", action="store_true", help="Exit with code 1 when open PR collisions are found (for CI / pre-push hooks)")
+    p_chk.add_argument("--json", action="store_true", help="Output JSON report")
+    p_chk.set_defaults(func=_cmd_check)
 
     p_ui = sub.add_parser("ui", help="Launch live loopback-only interactive Relate web explorer.")
     p_ui.add_argument(

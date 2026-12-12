@@ -1718,7 +1718,32 @@ function loadAllForActiveDb() {
   loadTriage();
 }
 
-loadAllForActiveDb();
+let initialDeepLinkApplied = false;
+async function bootInitialView() {
+  await loadOverview();
+  loadCatalog();
+  loadHotspots();
+  loadSecurity("", false);
+  loadTriage();
+  if (!initialDeepLinkApplied) {
+    initialDeepLinkApplied = true;
+    const qp = new URLSearchParams(window.location.search || "");
+    const prParam = qp.get("pr");
+    const fileParam = qp.get("file");
+    const issueParam = qp.get("issue");
+    if (prParam && /^\d+$/.test(prParam.trim())) {
+      openConflictFocus(Number(prParam.trim()));
+    } else if (fileParam && fileParam.trim()) {
+      document.getElementById("file-input").value = fileParam.trim();
+      runPreflightUI({ file: fileParam.trim() });
+    } else if (issueParam && /^\d+$/.test(issueParam.trim())) {
+      document.getElementById("issue-input").value = "#" + issueParam.trim();
+      runPreflightUI({ issue: Number(issueParam.trim()) });
+    }
+  }
+}
+
+bootInitialView();
 </script>
 </body>
 </html>
