@@ -75,16 +75,21 @@ flowchart LR
 ### Option A — Zero-clone via `uvx` (PyPI)
 
 ```bash
-# 1. Print quickstart commands
-uvx contribeross
+# 1. Daily contributor pre-PR check (checks your local git branch files + hunk lines against open PRs)
+uvx contribeross check                       # auto-detects upstream/origin repo + base branch
+uvx contribeross check --ui                  # open the interactive graph focused on any conflict
 
-# 2. Launch the interactive 3-repo OSS Preflight Explorer (prompts before downloading ~1.7 MB demo .rl files)
+# 2. Daily reviewer/maintainer PR check (green pass if 0 overlaps, or hunk risk table + --ui)
+uvx contribeross check <owner>/<repo> <pr#>
+uvx contribeross check <owner>/<repo> <pr#> --ui
+
+# 3. Launch the interactive 3-repo OSS Preflight Explorer (prompts before downloading ~1.7 MB demo .rl files)
 uvx contribeross ui --demo --open
 
-# 3. Explore ANY live GitHub repository in one command (auto-ingests into a single .rl file + opens Web UI)
+# 4. Explore ANY live GitHub repository in one command (auto-ingests into a single .rl file + opens Web UI)
 uvx contribeross ui <owner>/<repo> --open
 
-# 4. Generate a zero-CDN interactive Contributor Graph Portfolio for ANY GitHub handle
+# 5. Generate a zero-CDN interactive Contributor Graph Portfolio for ANY GitHub handle
 uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html
 ```
 

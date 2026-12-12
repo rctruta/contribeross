@@ -452,7 +452,7 @@ def check_collisions(
                    coalesce(p.updated_at, '') AS updated_at,
                    coalesce(p.url, '') AS url, coalesce(u.login, '') AS author,
                    collect(DISTINCT rev.state) AS rev_states,
-                   collect(DISTINCT {path: f.path, additions: coalesce(t.additions, 0), deletions: coalesce(t.deletions, 0)}) AS overlap_details
+                   collect(DISTINCT {path: f.path, additions: coalesce(t.additions, 0), deletions: coalesce(t.deletions, 0), other_hunks: coalesce(t.hunks, [])}) AS overlap_details
             ORDER BY CASE WHEN p.state = 'open' THEN 0 ELSE 1 END, p.number DESC
             LIMIT 20
             """,

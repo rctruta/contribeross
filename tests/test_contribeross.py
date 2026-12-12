@@ -1366,3 +1366,122 @@ def test_preflight_subgraph_zero_orphans_and_two_axis_security_triage() -> None:
         assert by_path["dev/release/generate-changelog.py"].reachability == "UNREFERENCED_SCRIPT"
         assert by_path["dev/release/download-python-wheels.py"].status == "SKIP — DEAD CODE"
         assert by_path["dev/release/download-python-wheels.py"].reachability == "DELETED_WORKFLOW"
+
+
+def test_daily_check_cli_pr_and_local_branch_hunks(tmp_path: Path) -> None:
+    """Verify `contribeross check` for both reviewer PR checks and contributor local git-branch hunk checks."""
+    import json
+    import subprocess
+
+    from contribeross.branch_check import (
+        check_local_branch,
+        detect_local_git_context,
+        parse_github_remote_slug,
+        parse_unified_diff_hunks,
+    )
+    from contribeross.cli import build_parser
+
+    # 1. Remote slug parser (SSH, HTTPS, rejection of invalid/injection URLs)
+    assert parse_github_remote_slug("git@github.com:apache/datafusion.git") == "apache/datafusion"
+    assert parse_github_remote_slug("https://github.com/datafusion-contrib/datafusion-variant.git") == "datafusion-contrib/datafusion-variant"
+    assert parse_github_remote_slug("https://gitlab.com/org/repo.git") is None
+    assert parse_github_remote_slug("git@github.com:org/repo;rm -rf /") is None
+
+    # 2. Unified diff hunk parser (CRLF, multi-hunk, added file, path traversal rejection)
+    diff_sample = (
+        "diff --git a/src/variant_get.rs b/src/variant_get.rs\r\n"
+        "--- a/src/variant_get.rs\r\n"
+        "+++ b/src/variant_get.rs\r\n"
+        "@@ -370,4 +370,6 @@\r\n"
+        "+let x = 1;\r\n"
+        "@@ -12 +12,2 @@\r\n"
+        "+use std::fmt;\r\n"
+        "diff --git a/../../etc/passwd b/../../etc/passwd\n"
+        "+++ b/../../etc/passwd\n"
+        "@@ -1 +1 @@\n"
+    )
+    parsed = parse_unified_diff_hunks(diff_sample)
+    assert parsed == {"src/variant_get.rs": ["370-373", "12"]}
+
+    # 3. Build a Relate .rl graph with an open PR touching src/variant_get.rs around L371-376
+    rl = tmp_path / "repo.rl"
+    with ContriberossGraph(rl) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/demo")
+        g.upsert_person("bob")
+        g.upsert_file("src/variant_get.rs", category="source", language="rust")
+        g.upsert_file("src/clean.rs", category="source", language="rust")
+        g.upsert_pr("org/demo", 211, "Refactor variant_get", "open", author="bob", url="https://github.com/org/demo/pull/211")
+        g.link_pr_touches("org/demo#211", "src/variant_get.rs", additions=20, deletions=5, hunks=["371-376"])
+        g.upsert_pr("org/demo", 299, "Clean unrelated PR", "open", author="bob", url="https://github.com/org/demo/pull/299")
+        g.link_pr_touches("org/demo#299", "src/clean.rs", additions=3, deletions=0, hunks=["5-7"])
+
+        # Overlapping local hunk -> STOP + HIGH + OVERLAPPING
+        rep_hit = check_local_branch(g, {"src/variant_get.rs": ["372-375"]}, branch="feat/my-fix", base_ref="origin/main")
+        assert rep_hit.has_conflicts
+        assert rep_hit.verdict.startswith("STOP")
+        assert rep_hit.conflicts[0].number == 211
+        assert rep_hit.conflicts[0].risk == "HIGH"
+        assert rep_hit.conflicts[0].hunk_status == "OVERLAPPING"
+
+        # Disjoint local hunk -> LOW risk + DISJOINT
+        rep_disjoint = check_local_branch(g, {"src/variant_get.rs": ["10-12"]}, branch="feat/top", base_ref="origin/main")
+        assert rep_disjoint.has_conflicts
+        assert rep_disjoint.conflicts[0].hunk_status == "DISJOINT"
+        assert rep_disjoint.conflicts[0].risk == "LOW"
+
+        # Clean file -> PASS
+        rep_clean = check_local_branch(g, {"src/brand_new.rs": ["1-20"]}, branch="feat/new", base_ref="origin/main")
+        assert not rep_clean.has_conflicts
+        assert rep_clean.verdict.startswith("PASS")
+
+    # 4. Real local git checkout + CLI end-to-end (`contribeross check --db ... --repo-dir ...`)
+    repo_dir = tmp_path / "checkout"
+    repo_dir.mkdir()
+    git_env = {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+    subprocess.run(["git", "-C", str(repo_dir), "init", "-q", "-b", "main"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo_dir), "remote", "add", "upstream", "https://github.com/org/demo.git"], check=True, env=git_env)
+    src_file = repo_dir / "src" / "variant_get.rs"
+    src_file.parent.mkdir(parents=True)
+    src_file.write_text("\n".join(f"line {i}" for i in range(1, 400)) + "\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "init"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo_dir), "checkout", "-q", "-b", "feat/local-edit"], check=True, env=git_env)
+    lines = src_file.read_text(encoding="utf-8").splitlines()
+    lines[372] = "line 373 modified locally"
+    src_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    ctx = detect_local_git_context(repo_dir, base_ref="main")
+    assert ctx["repo_slug"] == "org/demo"
+    assert ctx["branch"] == "feat/local-edit"
+    assert "src/variant_get.rs" in ctx["files_hunks"]
+
+    parser = build_parser()
+    # Branch check via CLI --strict exits 1 on collision
+    args_strict = parser.parse_args(["check", "--db", str(rl), "--repo-dir", str(repo_dir), "--base", "main", "--strict", "--json"])
+    import io
+    from contextlib import redirect_stdout
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = args_strict.func(args_strict)
+    assert rc == 1
+    payload = json.loads(buf.getvalue())
+    assert payload["has_conflicts"] is True
+    assert payload["conflicts"][0]["number"] == 211
+    assert payload["conflicts"][0]["hunk_status"] == "OVERLAPPING"
+
+    # Reviewer PR check via CLI on clean PR #299 exits 0 with 0 conflicts
+    args_pr = parser.parse_args(["check", str(rl), "299", "--strict", "--json"])
+    buf2 = io.StringIO()
+    with redirect_stdout(buf2):
+        rc2 = args_pr.func(args_pr)
+    assert rc2 == 0
+    payload2 = json.loads(buf2.getvalue())
+    assert payload2["found"] is True and payload2["conflicts"] == []
