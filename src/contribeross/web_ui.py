@@ -333,11 +333,10 @@ __GRAPH_VIEWER_CSS__
 
   <div class="pane active" id="pane-preflight">
     <div class="card" id="guide-card">
-      <h3>How to Explore This Graph</h3>
+      <h3>What Preflight Does</h3>
       <div class="muted" style="line-height:1.5;">
-        <div><strong>Left → Right Flow:</strong> Repository → Contributors → PRs &amp; Issues → Touched Files → Workflows / Reviewers.</div>
-        <div style="margin-top:4px;"><strong>Click to Lock (No Hover Flicker):</strong> Moving your mouse never changes the graph. <strong>Click any card</strong> to lock its full path (then use <em>Isolate Path</em>, <em>Fit Path</em>, or <em>Unlock &times;</em> / <code>Esc</code>).</div>
-        <div style="margin-top:4px;"><strong>Navigation:</strong> Pick a <em>Quick View</em> above, enter an Issue/PR # or File path, or switch tabs — <strong>Contributors</strong>, <strong>Hotspots</strong>, <strong>Security</strong>, <strong>Triage</strong>, or <strong>Cypher</strong>.</div>
+        <div>Before you edit a file or claim an issue, <strong>Preflight</strong> queries the Relate <code>.rl</code> snapshot in &lt;20 ms to answer 4 questions: <strong>(1)</strong> Is an open PR already touching this file? <strong>(2)</strong> Who actually reviews/governs it? <strong>(3)</strong> What workflows/tests depend on it (or is it dead code)? <strong>(4)</strong> How is it linked to other PRs/issues?</div>
+        <div style="margin-top:5px;"><strong>Reading the Graph:</strong> The top pill shows the full <code>.rl</code> database size; the graph shows the focused slice for your active view. <strong>Click any card</strong> to lock its full end-to-end path (use <em>Isolate Path</em>, <em>Fit Path</em>, or <em>Unlock &times;</em>).</div>
       </div>
     </div>
     <div class="card">
@@ -1046,7 +1045,7 @@ async function inspectContributor(login) {
     if (data.hidden_governance_role) hdr.appendChild(makeTag("HIDDEN GOVERNANCE ROLE", "warn"));
     const meta = document.createElement("div");
     meta.className = "muted";
-    meta.textContent = data.authored_prs.length + " PR(s) authored · " + data.reviewed_prs.length + " reviewed · " + data.elapsed_ms + " ms";
+    meta.textContent = data.authored_prs.length + " PR(s) authored · " + data.reviewed_prs.length + " reviewed (in this .rl snapshot) · " + data.elapsed_ms + " ms";
     hdr.appendChild(meta);
     const hdrAct = document.createElement("div");
     hdrAct.className = "action-row";
@@ -1276,7 +1275,10 @@ async function loadCatalog() {
       if (idx < 10) {
         const ch = document.createElement("span");
         ch.className = "chip-btn";
-        ch.textContent = "@" + c.login + " (" + c.authored_prs + ")";
+        const parts = [];
+        if (c.authored_prs) parts.push(c.authored_prs + " PR");
+        if (c.reviewed_prs) parts.push(c.reviewed_prs + " rev");
+        ch.textContent = "@" + c.login + (parts.length ? " (" + parts.join(", ") + ")" : "");
         ch.addEventListener("click", () => inspectContributor(c.login));
         chips.appendChild(ch);
       }
@@ -1305,13 +1307,16 @@ async function loadOverview() {
     activeRepoLabel = data.repo || "Repository";
     const cr = document.getElementById("ctx-repo");
     if (cr) cr.textContent = "Repo: " + activeRepoLabel;
+    const totalN = data.stats.total_nodes || 0;
+    const totalE = data.stats.total_edges || 0;
     document.getElementById("stats-pill").textContent =
-      data.stats.total_nodes + " nodes · " + data.stats.total_edges + " edges";
+      "DB: " + totalN + " nodes · " + totalE + " edges";
     setVerdict("OVERVIEW", data.elapsed_ms);
+    const shownN = ((data.subgraph && data.subgraph.nodes) || []).length;
     loadSubgraph(
       data.subgraph,
       activeRepoLabel + " — Overview",
-      "Click any card to lock & trace its full path. Drag canvas to pan."
+      "Showing " + shownN + " of " + totalN + " DB nodes (sampled snapshot) · Click any card to lock full path"
     );
 
     const presetsEl = document.getElementById("presets");
