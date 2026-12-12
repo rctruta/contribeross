@@ -384,13 +384,14 @@ def build_security_handoff(
         f"> **Summary:** {tri.total_findings} findings overlaid → **{tri.actionable_count} ACTIONABLE**, "
         f"**{tri.low_priority_count} LOW PRIORITY**, "
         f"**{tri.skipped_open_pr_count} SKIP (file touched by open PR)**, "
-        f"**{tri.skipped_dead_code_count} SKIP (dead/orphan code)**.",
+        f"**{tri.unreferenced_script_count} LOW EXPOSURE (unreferenced script)**, "
+        f"**{tri.skipped_dead_code_count} SKIP (deleted-workflow dead code)**.",
         _UNTRUSTED_DATA_NOTICE,
         "",
     ]
     actionable = [f for f in tri.findings if f.status == "ACTIONABLE"]
     low_prio = [f for f in tri.findings if f.status == "LOW PRIORITY"]
-    skipped = [f for f in tri.findings if f.status.startswith("SKIP")]
+    skipped = [f for f in tri.findings if f.status.startswith(("SKIP", "LOW EXPOSURE"))]
 
     if actionable:
         lines.append("## Actionable Findings (Unclaimed & Reachable, MEDIUM+)")

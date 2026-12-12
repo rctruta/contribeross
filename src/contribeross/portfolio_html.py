@@ -116,10 +116,13 @@ __GRAPH_VIEWER_CSS__
   }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 4px; vertical-align: middle; }
   #drawer {
-    position: absolute; bottom: 54px; right: 14px; z-index: 9; width: 330px; max-width: calc(100% - 28px);
-    max-height: 46%; overflow-y: auto;
-    background: rgba(15,22,35,0.97); border: 1px solid var(--author); border-radius: 10px;
-    padding: 12px; font-size: 12px; display: none; box-shadow: 0 12px 32px rgba(0,0,0,0.55);
+    display: none; margin: 0 0 14px;
+    background: #141e30; border: 1px solid var(--author); border-radius: 10px;
+    padding: 11px 12px; font-size: 12px; box-shadow: 0 6px 18px rgba(0,0,0,0.32);
+  }
+  #drawer .drawer-kicker {
+    font-size: 10px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--author); margin-bottom: 4px;
   }
   #drawer h4 { margin: 0 0 6px; font-size: 13px; color: #fff; word-break: break-word; }
   #drawer .muted { color: var(--muted); font-size: 11.5px; margin-bottom: 6px; }
@@ -225,7 +228,6 @@ __GRAPH_VIEWER_CSS__
 
 <main>
   <div id="stage-wrap">
-    <div id="drawer"></div>
     <div class="stage-legend">
       <span><i class="dot" style="background:#58a6ff"></i>Author</span>
       <span><i class="dot" style="background:#f59e0b"></i>Upstream OSS</span>
@@ -241,6 +243,7 @@ __GRAPH_VIEWER_CSS__
     <div class="sidebar-search">
       <input id="sidebar-filter" type="search" placeholder="Search repos, PRs, artifacts, or reviewers..." />
     </div>
+    <div id="drawer"></div>
     <section id="sec-ext">
       <div class="sec-title"><span>Upstream Open-Source Contributions</span><span id="ext-cnt"></span></div>
       <div id="ext-list"></div>
@@ -388,6 +391,10 @@ function nodeSubtitle(n) {
 function showDrawer(n, pathNodes) {
   const el = document.getElementById("drawer");
   el.textContent = "";
+  const kicker = document.createElement("div");
+  kicker.className = "drawer-kicker";
+  kicker.textContent = "Selected Node Inspector";
+  el.appendChild(kicker);
   const topRow = document.createElement("div");
   topRow.style.display = "flex"; topRow.style.justifyContent = "space-between"; topRow.style.alignItems = "flex-start"; topRow.style.gap = "8px";
   const h = document.createElement("h4"); h.textContent = n.title; topRow.appendChild(h);
@@ -446,6 +453,8 @@ function showDrawer(n, pathNodes) {
     el.appendChild(makeLink("Verify live on GitHub ↗", n.url));
   }
   el.style.display = "block";
+  const sb = document.getElementById("sidebar");
+  if (sb) sb.scrollTop = 0;
 }
 function hideDrawer() { document.getElementById("drawer").style.display = "none"; }
 

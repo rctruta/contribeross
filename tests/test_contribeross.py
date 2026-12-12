@@ -1164,8 +1164,10 @@ def test_v022_regressions_verb_edges_selection_freeze_auto_port_and_consent(tmp_
     html_doc = render_portfolio_html(rep)
     assert "<canvas" not in html_doc
     assert "<canvas" not in _WEB_UI_HTML
-    assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in html_doc
-    assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in _WEB_UI_HTML
+    assert ".gv-node.dimmed { opacity: 0.16; cursor: pointer; }" in html_doc
+    assert "this._dimClick" in html_doc
+    assert ".gv-node.dimmed { opacity: 0.16; cursor: pointer; }" in _WEB_UI_HTML
+    assert "this._dimClick" in _WEB_UI_HTML
     assert 'id="context-bar"' in _WEB_UI_HTML
     assert "function focusCanvasNode(" in _WEB_UI_HTML
 
@@ -1254,8 +1256,15 @@ def test_v024_unified_svg_viewer_universal_path_and_js_syntax(tmp_path: Path) ->
         assert "Fit Path" in doc, f"{name} missing Fit Path button"
         assert "Unlock ×" in doc, f"{name} missing Unlock button"
         assert "gv-lock-badge" in doc, f"{name} missing visible LOCKED badge"
-        assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in doc, f"{name} missing CSS dimmed immunity"
+        assert ".gv-node.dimmed { opacity: 0.16; cursor: pointer; }" in doc, f"{name} missing direct-click dimmed CSS"
+        assert "this._dimClick" in doc, f"{name} missing direct-click dimmed node switching"
+        assert "alignTop: !!this.state.isolated" in doc, f"{name} missing top-aligned Isolate Path framing"
+        assert "this._updateColumnHeaders()" in doc, f"{name} missing unified column-header drag tracking"
     assert "REPORT.graph" not in p_html, "Stale REPORT.graph reference would crash sidebar focus"
+    # Portfolio inspector drawer must be docked inside <aside id="sidebar">, never floating over #stage-wrap
+    aside_idx = p_html.find('<aside id="sidebar">')
+    drawer_idx = p_html.find('<div id="drawer"></div>')
+    assert aside_idx != -1 and drawer_idx > aside_idx, "Portfolio #drawer must be docked inside right sidebar"
 
     # Syntax-check both embedded JS bundles with Node + behaviorally prove universal path + Sugiyama layout
     node_bin = shutil.which("node")
@@ -1324,3 +1333,36 @@ def test_mcp_registry_server_json_and_readme_ownership_contract() -> None:
     assert srv["packages"][0]["registryType"] == "pypi"
     assert srv["packages"][0]["identifier"] == "contribeross"
     assert srv["packages"][0]["version"] == srv["version"]
+
+
+def test_preflight_subgraph_zero_orphans_and_two_axis_security_triage() -> None:
+    """Universal invariants: zero disconnected orphan nodes on real Hotspots preflights + two-axis security triage."""
+    from contribeross.preflight import repo_hotspots
+    from contribeross.security_overlay import triage_security_findings
+
+    demo_rl = Path(__file__).resolve().parents[1] / "examples" / "apache-datafusion-demo.rl"
+    if not demo_rl.is_file():
+        pytest.skip("apache-datafusion-demo.rl not present")
+
+    with ContriberossGraph(demo_rl, read_only=True) as g:
+        # 1. Every top Hotspots conflict file preflight must have ZERO disconnected orphan nodes
+        hs = repo_hotspots(g)
+        assert hs.conflict_files, "Expected conflict files in demo snapshot"
+        for cf in hs.conflict_files[:5]:
+            rep = run_preflight(g, target_files=[cf["path"]])
+            nodes = rep.subgraph.nodes
+            edges = rep.subgraph.edges
+            if len(nodes) > 1:
+                connected = {e["source"] for e in edges} | {e["target"] for e in edges}
+                orphans = [n["id"] for n in nodes if n["id"] not in connected]
+                assert not orphans, f"Orphan nodes in preflight for {cf['path']}: {orphans}"
+
+        # 2. Two-axis security triage separates deleted-workflow dead code from unreferenced standalone scripts
+        tri = triage_security_findings(g)
+        assert tri.unreferenced_script_count >= 1
+        assert tri.skipped_dead_code_count >= 1
+        by_path = {f.path: f for f in tri.findings}
+        assert by_path["dev/release/generate-changelog.py"].status == "LOW EXPOSURE — UNREFERENCED SCRIPT"
+        assert by_path["dev/release/generate-changelog.py"].reachability == "UNREFERENCED_SCRIPT"
+        assert by_path["dev/release/download-python-wheels.py"].status == "SKIP — DEAD CODE"
+        assert by_path["dev/release/download-python-wheels.py"].reachability == "DELETED_WORKFLOW"
