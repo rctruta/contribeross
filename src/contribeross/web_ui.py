@@ -213,6 +213,16 @@ __GRAPH_VIEWER_CSS__
   .item:first-of-type { border-top: none; padding-top: 0; }
   .clickable { cursor: pointer; border-radius: 6px; }
   .clickable:hover { background: rgba(88,166,255,0.08); }
+  .clickable .tag { cursor: pointer; }
+  .inspect-cue {
+    float: right; font-size: 10.5px; font-weight: 700; color: var(--accent); opacity: 0.85;
+  }
+  .target-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 8px 10px; margin-bottom: 8px; border-radius: 7px;
+    background: rgba(31,111,235,0.12); border: 1px solid rgba(88,166,255,0.45);
+    font-size: 12px; color: #e6edf3;
+  }
 
   .conflict-box {
     margin-top: 8px; padding: 9px 10px; border-radius: 8px;
@@ -821,16 +831,32 @@ async function openConflictFocus(prNumber) {
   }
 }
 
+let lastDiscoveryTab = "";
+const TAB_LABELS = {
+  hotspots: "Hotspots",
+  security: "Security",
+  triage: "Triage",
+  people: "Contributors",
+};
+
 function renderPreflightReport(rep) {
   setVerdict(rep.verdict, rep.elapsed_ms);
   let title = "Preflight Graph";
+  let targetKind = "";
+  let targetLabel = "";
   if (rep.target_issue) {
     const k = rep.target_issue.kind === "pr" ? "PR" : "Issue";
     title = k + " #" + rep.target_issue.number + " (" + rep.target_issue.state + ")";
+    targetKind = k.toUpperCase() + " TARGET";
+    targetLabel = "#" + rep.target_issue.number + " — " + rep.target_issue.title;
   } else if (rep.target_files && rep.target_files.length) {
     title = rep.target_files[0];
+    targetKind = "FILE TARGET";
+    targetLabel = rep.target_files[0];
   } else if (rep.query_text) {
     title = 'Search: "' + rep.query_text + '"';
+    targetKind = "TOPIC SEARCH";
+    targetLabel = rep.query_text;
   }
   loadSubgraph(
     rep.subgraph,
@@ -841,6 +867,26 @@ function renderPreflightReport(rep) {
 
   const rBox = document.getElementById("verdict-reasons");
   rBox.textContent = "";
+  if (targetLabel) {
+    const tb = document.createElement("div");
+    tb.className = "target-banner";
+    const left = document.createElement("div");
+    left.appendChild(makeTag(targetKind, "purple"));
+    const sp = document.createElement("strong");
+    sp.textContent = targetLabel;
+    left.appendChild(sp);
+    tb.appendChild(left);
+    if (lastDiscoveryTab && TAB_LABELS[lastDiscoveryTab]) {
+      const backTab = lastDiscoveryTab;
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "sm";
+      backBtn.textContent = "← Back to " + TAB_LABELS[backTab];
+      backBtn.addEventListener("click", () => switchTab(backTab));
+      tb.appendChild(backBtn);
+    }
+    rBox.appendChild(tb);
+  }
   if (rep.target_issue) {
     const head = document.createElement("div");
     head.className = "item";
@@ -1173,13 +1219,21 @@ async function loadHotspots() {
     else data.conflict_files.forEach((f) => {
       const d = document.createElement("div");
       d.className = "item clickable";
+      d.title = "Click to run Preflight and view connected PR collision graph for " + f.path;
+      const cue = document.createElement("span"); cue.className = "inspect-cue"; cue.textContent = "Inspect →";
+      d.appendChild(cue);
       d.appendChild(makeTag(f.open_pr_count + " OPEN PRs", "danger"));
       const st = document.createElement("strong"); st.textContent = f.path;
       d.appendChild(st);
       const sub = document.createElement("div"); sub.className = "muted";
       sub.textContent = f.prs.map((p) => "#" + p.number + " " + p.title.slice(0, 32)).join(" · ");
       d.appendChild(sub);
-      d.addEventListener("click", () => { document.getElementById("file-input").value = f.path; runPreflightUI({ file: f.path }); });
+      d.addEventListener("click", () => {
+        lastDiscoveryTab = "hotspots";
+        document.getElementById("issue-input").value = "";
+        document.getElementById("file-input").value = f.path;
+        runPreflightUI({ file: f.path });
+      });
       hc.appendChild(d);
     });
 
@@ -1189,6 +1243,8 @@ async function loadHotspots() {
     else data.dead_code_files.forEach((f) => {
       const d = document.createElement("div");
       d.className = "item clickable";
+      const cue = document.createElement("span"); cue.className = "inspect-cue"; cue.textContent = "Inspect →";
+      d.appendChild(cue);
       d.appendChild(makeTag(f.missing_workflow_ref ? "MISSING WORKFLOW" : "0 REFS", "warn"));
       const st = document.createElement("strong"); st.textContent = f.path;
       d.appendChild(st);
@@ -1197,7 +1253,12 @@ async function loadHotspots() {
         sub.textContent = 'Looks up deleted workflow "' + f.missing_workflow_ref + '"';
         d.appendChild(sub);
       }
-      d.addEventListener("click", () => { document.getElementById("file-input").value = f.path; runPreflightUI({ file: f.path }); });
+      d.addEventListener("click", () => {
+        lastDiscoveryTab = "hotspots";
+        document.getElementById("issue-input").value = "";
+        document.getElementById("file-input").value = f.path;
+        runPreflightUI({ file: f.path });
+      });
       hd.appendChild(d);
     });
 
@@ -1224,9 +1285,16 @@ async function loadHotspots() {
     else data.coupled_pairs.forEach((cp) => {
       const d = document.createElement("div");
       d.className = "item clickable";
+      const cue = document.createElement("span"); cue.className = "inspect-cue"; cue.textContent = "Inspect →";
+      d.appendChild(cue);
       d.appendChild(makeTag(cp.count + "x"));
       d.appendChild(document.createTextNode(cp.file_a + "  ↔  " + cp.file_b));
-      d.addEventListener("click", () => { document.getElementById("file-input").value = cp.file_a; runPreflightUI({ file: cp.file_a }); });
+      d.addEventListener("click", () => {
+        lastDiscoveryTab = "hotspots";
+        document.getElementById("issue-input").value = "";
+        document.getElementById("file-input").value = cp.file_a;
+        runPreflightUI({ file: cp.file_a });
+      });
       hp.appendChild(d);
     });
   } catch (err) {
@@ -1364,6 +1432,7 @@ async function loadTriage() {
       meta.textContent = c.status + " · " + (c.reasons || []).join(" ");
       d.appendChild(meta);
       d.addEventListener("click", () => {
+        lastDiscoveryTab = "triage";
         document.getElementById("file-input").value = "";
         document.getElementById("issue-input").value = "#" + c.number;
         runPreflightUI({ issue: c.number });
@@ -1491,7 +1560,10 @@ async function loadSecurity(ruleId, showOnGraph) {
     }
     sum.appendChild(makeTag(data.actionable_count + " ACTIONABLE", "ok"));
     sum.appendChild(makeTag(data.skipped_open_pr_count + " SKIP: OPEN PR", "danger"));
-    sum.appendChild(makeTag(data.skipped_dead_code_count + " SKIP: DEAD CODE", "warn"));
+    if (data.unreferenced_script_count) {
+      sum.appendChild(makeTag(data.unreferenced_script_count + " LOW EXPOSURE (UNREF SCRIPT)", "warn"));
+    }
+    sum.appendChild(makeTag(data.skipped_dead_code_count + " DEAD CODE", "warn"));
     const ms = document.createElement("span");
     ms.className = "muted";
     ms.textContent = " (" + data.elapsed_ms + " ms)";
@@ -1513,8 +1585,10 @@ async function loadSecurity(ruleId, showOnGraph) {
       const d = document.createElement("div");
       d.className = "item clickable";
       const stCls = f.status === "ACTIONABLE" ? "ok" : (f.status.includes("OPEN PR") ? "danger" : "warn");
-      d.appendChild(makeTag(f.status, stCls));
-      d.appendChild(makeTag(f.severity, f.severity === "CRITICAL" || f.severity === "HIGH" ? "danger" : "muted"));
+      const cue = document.createElement("span"); cue.className = "inspect-cue"; cue.textContent = "Inspect →";
+      d.appendChild(cue);
+      d.appendChild(makeTag("GRAPH: " + f.status, stCls));
+      d.appendChild(makeTag("SCANNER: " + f.severity, f.severity === "CRITICAL" || f.severity === "HIGH" ? "danger" : "muted"));
       const title = document.createElement("strong");
       title.textContent = f.rule_id + " — " + f.path + ":" + f.line;
       d.appendChild(title);
@@ -1527,6 +1601,7 @@ async function loadSecurity(ruleId, showOnGraph) {
       msg.textContent = f.message;
       d.appendChild(msg);
       d.addEventListener("click", () => {
+        lastDiscoveryTab = "security";
         document.getElementById("file-input").value = f.path;
         document.getElementById("issue-input").value = "";
         runPreflightUI({ file: f.path });
@@ -1539,7 +1614,7 @@ async function loadSecurity(ruleId, showOnGraph) {
       loadSubgraph(
         data.subgraph,
         "Security Overlay" + (ruleId ? " — Rule " + ruleId : ""),
-        data.actionable_count + " actionable · " + data.skipped_open_pr_count + " already in open PR · " + data.skipped_dead_code_count + " dead code"
+        data.actionable_count + " actionable · " + data.skipped_open_pr_count + " in open PR · " + (data.unreferenced_script_count || 0) + " unreferenced script · " + data.skipped_dead_code_count + " dead code"
       );
     }
   } catch (err) {

@@ -916,7 +916,9 @@ def trace_lineage(
             edges_seen.add(key)
             edges.append({"source": src, "target": dst, "type": rel, **props})
 
-    # 1. Shortest-path lineage from target issue to touched files / colliding PRs / reviewers
+    focus_id: str | None = None
+
+    # 1. Shortest-path lineage from target issue/PR to touched files / colliding PRs / reviewers
     if issue_number is not None:
         issue_rows = graph.execute(
             "MATCH (i:Issue {number: $n}) RETURN i.key AS key, i.title AS title, i.state AS state, i.url AS url LIMIT 1",
@@ -925,6 +927,7 @@ def trace_lineage(
         if issue_rows:
             i_row = issue_rows[0]
             i_id = f"Issue:{i_row['key']}"
+            focus_id = i_id
             add_node(
                 i_id,
                 "Issue",
@@ -952,11 +955,35 @@ def trace_lineage(
                                 summary=f"Connected in {hops} graph hop(s) via shared files/references.",
                             )
                         )
+        else:
+            pr_rows = graph.execute(
+                "MATCH (p:PullRequest {number: $n}) RETURN p.key AS key, p.title AS title, p.state AS state, p.url AS url LIMIT 1",
+                {"n": int(issue_number)},
+            )
+            if pr_rows:
+                p_row = pr_rows[0]
+                p_id = f"PR:{p_row['key']}"
+                focus_id = p_id
+                add_node(
+                    p_id,
+                    "PullRequest",
+                    f"PR #{issue_number}: {p_row['title']}",
+                    state=p_row["state"],
+                    url=p_row["url"],
+                    focus=True,
+                )
 
     # 2. Shortest-path lineage between target files and governance committers / workflows
     for fp in files[:5]:
         f_id = f"File:{fp}"
+        if focus_id is None:
+            focus_id = f_id
         add_node(f_id, "File", fp, focus=True)
+        if focus_id and focus_id != f_id:
+            if focus_id.startswith("PR:"):
+                add_edge(focus_id, f_id, "TOUCHES")
+            elif focus_id.startswith("Issue:"):
+                add_edge(focus_id, f_id, "MENTIONS_FILE")
         # Workflows calling this file
         for wf in graph.execute(
             "MATCH (w:Workflow)-[:CALLS_FILE]->(f:File {path: $p}) RETURN w.name AS name, w.path AS path",
@@ -1016,11 +1043,33 @@ def trace_lineage(
                     )
                 )
 
-    # 3. Add colliding PRs & Issues into the subgraph
+    # 3. Add colliding PRs & Issues into the subgraph (guaranteeing visible edges to target files/focus)
+    target_file_set = set(files[:5])
     for hit in (collisions or [])[:12]:
+        hit_paths = [
+            str(d["path"])
+            for d in (hit.overlap_details or [])
+            if isinstance(d, dict) and d.get("path")
+        ]
         if hit.kind.endswith("issue"):
             n_id = f"Issue:{hit.key}"
             add_node(n_id, "Issue", f"#{hit.number}: {hit.title}", state=hit.state, url=hit.url)
+            linked = False
+            for fp in hit_paths:
+                if fp in target_file_set or f"File:{fp}" in nodes_map:
+                    add_node(f"File:{fp}", "File", fp)
+                    add_edge(n_id, f"File:{fp}", "MENTIONS_FILE")
+                    linked = True
+            if not linked and target_file_set:
+                for row in graph.execute(
+                    "MATCH (i:Issue {key: $k})-[:MENTIONS_FILE]->(f:File) WHERE f.path IN $fps RETURN f.path AS path",
+                    {"k": hit.key, "fps": list(target_file_set)},
+                ):
+                    add_node(f"File:{row['path']}", "File", str(row["path"]))
+                    add_edge(n_id, f"File:{row['path']}", "MENTIONS_FILE")
+                    linked = True
+            if not linked and focus_id and focus_id != n_id:
+                add_edge(n_id, focus_id, "SIMILAR_TO")
         else:
             n_id = f"PR:{hit.key}"
             add_node(
@@ -1031,13 +1080,20 @@ def trace_lineage(
                 url=hit.url,
                 collision=hit.kind == "open_pr_file_overlap",
             )
-            for row in graph.execute(
-                "MATCH (p:PullRequest {key: $k})-[:TOUCHES]->(f:File) RETURN f.path AS path LIMIT 10",
-                {"k": hit.key},
-            ):
-                if row["path"] in files or f"File:{row['path']}" in nodes_map:
+            linked = False
+            for fp in hit_paths:
+                add_node(f"File:{fp}", "File", fp)
+                add_edge(n_id, f"File:{fp}", "TOUCHES")
+                linked = True
+            # Query specifically against target files (never arbitrary LIMIT 10 that drops collision edges)
+            if target_file_set:
+                for row in graph.execute(
+                    "MATCH (p:PullRequest {key: $k})-[:TOUCHES]->(f:File) WHERE f.path IN $fps RETURN f.path AS path",
+                    {"k": hit.key, "fps": list(target_file_set)},
+                ):
                     add_node(f"File:{row['path']}", "File", str(row["path"]))
                     add_edge(n_id, f"File:{row['path']}", "TOUCHES")
+                    linked = True
             for row in graph.execute(
                 "MATCH (p:PullRequest {key: $k})-[r:CLOSES|MENTIONS]->(i:Issue) RETURN i.key AS ik, i.number AS n, i.title AS t, type(r) AS rt",
                 {"k": hit.key},
@@ -1045,30 +1101,50 @@ def trace_lineage(
                 i_id = f"Issue:{row['ik']}"
                 add_node(i_id, "Issue", f"#{row['n']}: {row['t']}")
                 add_edge(n_id, i_id, str(row["rt"]))
+                linked = True
+            if not linked and focus_id and focus_id != n_id:
+                add_edge(n_id, focus_id, "SIMILAR_TO")
 
-    # 4. Add top reviewers & governance edges into the subgraph
+    # 4. Add top reviewers & governance edges connected cleanly to the main graph
     repo_name = _resolve_repo_name(graph)
-    if repo_name and reviewers:
-        add_node(f"Repo:{repo_name}", "Repo", repo_name)
+    has_gov_reviewer = any(bool(rev.governance_role) for rev in (reviewers or [])[:8])
+    repo_id = f"Repo:{repo_name}" if (repo_name and has_gov_reviewer) else None
+    if repo_id:
+        add_node(repo_id, "Repo", repo_name)
+        if focus_id and focus_id != repo_id:
+            add_edge(repo_id, focus_id, "CONTAINS")
     for rev in (reviewers or [])[:8]:
         u_id = f"Person:{rev.login}"
-        add_node(
-            u_id,
-            "Person",
-            f"@{rev.login}",
-            governance_role=rev.governance_role,
-            github_association=rev.github_association,
-            hidden_governance=rev.hidden_governance_role,
-        )
-        if rev.governance_role and repo_name:
-            add_edge(u_id, f"Repo:{repo_name}", "GOVERNS", role=rev.governance_role)
+        rev_edges: list[tuple[str, str, str, dict[str, Any]]] = []
+        if rev.governance_role and repo_id:
+            rev_edges.append((u_id, repo_id, "GOVERNS", {"role": rev.governance_role}))
         for fp in rev.reviewed_files:
             if f"File:{fp}" in nodes_map:
-                add_edge(u_id, f"File:{fp}", "REVIEWED_AREA")
+                rev_edges.append((u_id, f"File:{fp}", "REVIEWED_AREA", {}))
         if rev.is_codeowner:
             for fp in files:
                 if f"File:{fp}" in nodes_map:
-                    add_edge(u_id, f"File:{fp}", "OWNS_PATH")
+                    rev_edges.append((u_id, f"File:{fp}", "OWNS_PATH", {}))
+        if not rev_edges and focus_id and focus_id != u_id:
+            rev_edges.append((u_id, focus_id, "REVIEWED_AREA", {}))
+        if rev_edges:
+            add_node(
+                u_id,
+                "Person",
+                f"@{rev.login}",
+                governance_role=rev.governance_role,
+                github_association=rev.github_association,
+                hidden_governance=rev.hidden_governance_role,
+            )
+            for src, dst, rel, props in rev_edges:
+                add_edge(src, dst, rel, **props)
+
+    # 5. Final universal invariant: zero disconnected orphan nodes in multi-node subgraphs
+    if len(nodes_map) > 1 and focus_id and focus_id in nodes_map:
+        connected_ids = {e["source"] for e in edges} | {e["target"] for e in edges}
+        for nid in list(nodes_map.keys()):
+            if nid not in connected_ids and nid != focus_id:
+                add_edge(nid, focus_id, "RELATED_TO")
 
     return paths, SubgraphPayload(nodes=list(nodes_map.values()), edges=edges)
 

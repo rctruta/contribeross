@@ -1333,3 +1333,36 @@ def test_mcp_registry_server_json_and_readme_ownership_contract() -> None:
     assert srv["packages"][0]["registryType"] == "pypi"
     assert srv["packages"][0]["identifier"] == "contribeross"
     assert srv["packages"][0]["version"] == srv["version"]
+
+
+def test_preflight_subgraph_zero_orphans_and_two_axis_security_triage() -> None:
+    """Universal invariants: zero disconnected orphan nodes on real Hotspots preflights + two-axis security triage."""
+    from contribeross.preflight import repo_hotspots
+    from contribeross.security_overlay import triage_security_findings
+
+    demo_rl = Path(__file__).resolve().parents[1] / "examples" / "apache-datafusion-demo.rl"
+    if not demo_rl.is_file():
+        pytest.skip("apache-datafusion-demo.rl not present")
+
+    with ContriberossGraph(demo_rl, read_only=True) as g:
+        # 1. Every top Hotspots conflict file preflight must have ZERO disconnected orphan nodes
+        hs = repo_hotspots(g)
+        assert hs.conflict_files, "Expected conflict files in demo snapshot"
+        for cf in hs.conflict_files[:5]:
+            rep = run_preflight(g, target_files=[cf["path"]])
+            nodes = rep.subgraph.nodes
+            edges = rep.subgraph.edges
+            if len(nodes) > 1:
+                connected = {e["source"] for e in edges} | {e["target"] for e in edges}
+                orphans = [n["id"] for n in nodes if n["id"] not in connected]
+                assert not orphans, f"Orphan nodes in preflight for {cf['path']}: {orphans}"
+
+        # 2. Two-axis security triage separates deleted-workflow dead code from unreferenced standalone scripts
+        tri = triage_security_findings(g)
+        assert tri.unreferenced_script_count >= 1
+        assert tri.skipped_dead_code_count >= 1
+        by_path = {f.path: f for f in tri.findings}
+        assert by_path["dev/release/generate-changelog.py"].status == "LOW EXPOSURE — UNREFERENCED SCRIPT"
+        assert by_path["dev/release/generate-changelog.py"].reachability == "UNREFERENCED_SCRIPT"
+        assert by_path["dev/release/download-python-wheels.py"].status == "SKIP — DEAD CODE"
+        assert by_path["dev/release/download-python-wheels.py"].reachability == "DELETED_WORKFLOW"

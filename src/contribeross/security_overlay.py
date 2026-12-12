@@ -39,7 +39,8 @@ class TriagedFinding(BaseModel):
     line: int
     message: str
     remediation: str = ""
-    status: str  # "ACTIONABLE" | "LOW PRIORITY" | "SKIP — OPEN PR" | "SKIP — DEAD CODE"
+    status: str  # "ACTIONABLE" | "LOW PRIORITY" | "SKIP — OPEN PR" | "LOW EXPOSURE — UNREFERENCED SCRIPT" | "SKIP — DEAD CODE"
+    reachability: str = "REPO_FILE"  # "CI_WORKFLOW" | "CODE_REFERENCED" | "OPEN_PR_IN_FLIGHT" | "UNREFERENCED_SCRIPT" | "DELETED_WORKFLOW" | "REPO_FILE"
     reason: str
     open_prs: list[dict[str, Any]] = Field(default_factory=list)
     calling_workflows: list[str] = Field(default_factory=list)
@@ -56,6 +57,7 @@ class SecurityTriageReport(BaseModel):
     actionable_count: int = 0
     low_priority_count: int = 0
     skipped_open_pr_count: int = 0
+    unreferenced_script_count: int = 0
     skipped_dead_code_count: int = 0
     rules: list[dict[str, Any]] = Field(default_factory=list)
     findings: list[TriagedFinding] = Field(default_factory=list)
@@ -239,6 +241,7 @@ def triage_security_findings(
     actionable = 0
     low_priority = 0
     skipped_pr = 0
+    unreferenced_scripts = 0
     skipped_dead = 0
 
     nodes_map: dict[str, dict[str, Any]] = {}
@@ -273,30 +276,38 @@ def triage_security_findings(
 
         if open_prs:
             status = "SKIP — OPEN PR"
+            reachability = "OPEN_PR_IN_FLIGHT"
             pr_nums = ", ".join(f"#{p['number']}" for p in open_prs[:3])
-            reason = f"File already touched by open PR(s): {pr_nums} — verify overlap before opening a duplicate PR."
+            reason = f"Scanner severity: {sev}; file already touched by open PR(s): {pr_nums} — check overlap before duplicating work."
             skipped_pr += 1
         elif missing_wf:
             status = "SKIP — DEAD CODE"
-            reason = f"File references deleted workflow '{missing_wf}' (unreachable dead code)."
+            reachability = "DELETED_WORKFLOW"
+            reason = f"Scanner severity: {sev}, but file references deleted workflow '{missing_wf}' (unreachable dead code)."
             skipped_dead += 1
         elif category == "script" and not workflows and not callers:
-            status = "SKIP — DEAD CODE"
-            reason = "Offline/orphan script with 0 workflow callers and 0 code/doc references."
-            skipped_dead += 1
+            status = "LOW EXPOSURE — UNREFERENCED SCRIPT"
+            reachability = "UNREFERENCED_SCRIPT"
+            reason = (
+                f"Scanner severity: {sev}, but graph shows 0 CI workflows and 0 code callers "
+                "(likely manual maintainer script — verify maintainer ROI before opening an upstream PR)."
+            )
+            unreferenced_scripts += 1
         elif sev in ("LOW", "INFO"):
             status = "LOW PRIORITY"
+            reachability = "CI_WORKFLOW" if workflows else ("CODE_REFERENCED" if callers else "REPO_FILE")
             reason = f"{sev}-severity finding — verify high maintainer ROI before proposing an upstream PR."
             low_priority += 1
         else:
             status = "ACTIONABLE"
+            reachability = "CI_WORKFLOW" if workflows else ("CODE_REFERENCED" if callers else "REPO_FILE")
             reach_parts: list[str] = []
             if workflows:
                 reach_parts.append(f"called by {len(workflows)} workflow(s)")
             if callers:
                 reach_parts.append(f"referenced by {', '.join(callers[:2])}")
             reach_txt = "; ".join(reach_parts) if reach_parts else "reachable repo file"
-            reason = f"No open colliding PR ({reach_txt})."
+            reason = f"Scanner severity: {sev}; no open colliding PR ({reach_txt})."
             actionable += 1
 
         tf = TriagedFinding(
@@ -309,6 +320,7 @@ def triage_security_findings(
             message=str(row["message"]),
             remediation=str(row["remediation"]),
             status=status,
+            reachability=reachability,
             reason=reason,
             open_prs=open_prs,
             calling_workflows=workflows,
@@ -317,9 +329,15 @@ def triage_security_findings(
         )
         findings.append(tf)
 
-    status_rank = {"ACTIONABLE": 0, "LOW PRIORITY": 1, "SKIP — OPEN PR": 2, "SKIP — DEAD CODE": 3}
+    status_rank = {
+        "ACTIONABLE": 0,
+        "LOW PRIORITY": 1,
+        "SKIP — OPEN PR": 2,
+        "LOW EXPOSURE — UNREFERENCED SCRIPT": 3,
+        "SKIP — DEAD CODE": 4,
+    }
     findings.sort(
-        key=lambda f: (status_rank.get(f.status, 3), _SEV_RANK.get(f.severity, 9), f.path, f.line)
+        key=lambda f: (status_rank.get(f.status, 4), _SEV_RANK.get(f.severity, 9), f.path, f.line)
     )
 
     # Build crisp layered subgraph for the top triaged findings
@@ -367,6 +385,7 @@ def triage_security_findings(
         actionable_count=actionable,
         low_priority_count=low_priority,
         skipped_open_pr_count=skipped_pr,
+        unreferenced_script_count=unreferenced_scripts,
         skipped_dead_code_count=skipped_dead,
         rules=rule_rows,
         findings=findings[:limit],

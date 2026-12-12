@@ -477,6 +477,7 @@ def _cmd_security_triage(args: argparse.Namespace) -> int:
             f"[green]Actionable: {report.actionable_count}[/green] | "
             f"[cyan]Low priority: {report.low_priority_count}[/cyan] | "
             f"[red]Skip (open PR): {report.skipped_open_pr_count}[/red] | "
+            f"[yellow]Low exposure (unreferenced script): {report.unreferenced_script_count}[/yellow] | "
             f"[yellow]Skip (dead code): {report.skipped_dead_code_count}[/yellow]",
             title="Graph-Triaged Security Findings",
             border_style="magenta",
