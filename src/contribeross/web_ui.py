@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from contribeross.graph import ContriberossGraph
+from contribeross.graph_viewer import GRAPH_VIEWER_CSS, GRAPH_VIEWER_JS
 from contribeross.handoff import (
     build_contributor_handoff,
     build_pr_handoff,
@@ -44,7 +45,7 @@ def parse_item_number(raw: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-_WEB_UI_HTML = r"""<!DOCTYPE html>
+_WEB_UI_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -152,31 +153,16 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 
   #stage {
     position: relative; width: 100%; height: 100%; overflow: hidden;
-    background:
-      radial-gradient(circle at 20% 20%, rgba(31,111,235,0.06), transparent 45%),
-      radial-gradient(circle at 80% 80%, rgba(163,113,247,0.05), transparent 45%),
-      var(--bg);
   }
-  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
-  canvas:active { cursor: grabbing; }
-
-  #stage-header {
-    position: absolute; left: 16px; top: 14px; max-width: 520px;
-    background: rgba(15,21,33,0.92); backdrop-filter: blur(8px);
-    border: 1px solid var(--border); border-radius: 10px;
-    padding: 9px 14px; pointer-events: none;
-  }
-  #stage-title { font-size: 13px; font-weight: 700; color: var(--text); }
-  #stage-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
-
+__GRAPH_VIEWER_CSS__
   #canvas-controls {
-    position: absolute; right: 16px; top: 14px;
+    position: absolute; right: 16px; top: 14px; z-index: 9;
     background: rgba(15,21,33,0.92); backdrop-filter: blur(8px);
     border: 1px solid var(--border); border-radius: 9px;
     padding: 5px; display: flex; align-items: center; gap: 4px;
   }
   #hud {
-    position: absolute; left: 16px; bottom: 14px;
+    position: absolute; left: 16px; bottom: 14px; z-index: 7;
     background: rgba(15,21,33,0.9); backdrop-filter: blur(8px);
     border: 1px solid var(--border); border-radius: 9px;
     padding: 6px 12px; font-size: 11px; color: var(--muted);
@@ -304,11 +290,6 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div id="stage">
-  <canvas id="graph-canvas"></canvas>
-  <div id="stage-header">
-    <div id="stage-title">Repository Overview</div>
-    <div id="stage-sub">Hover any card to spotlight its connections. Click a card to inspect or drill down.</div>
-  </div>
   <div id="canvas-controls">
     <button class="sm active-mode" id="mode-layered" title="Clean left-to-right layered cards (zero overlap)">Layered</button>
     <button class="sm" id="mode-force" title="Cooled force-directed graph">Force</button>
@@ -330,11 +311,16 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 <aside>
   <div class="tabs">
     <div class="tab active" data-tab="preflight">Preflight</div>
-    <div class="tab" data-tab="people">My PRs</div>
+    <div class="tab" data-tab="people">Contributors</div>
     <div class="tab" data-tab="hotspots">Hotspots</div>
     <div class="tab" data-tab="security">Security</div>
     <div class="tab" data-tab="triage">Triage</div>
     <div class="tab" data-tab="cypher">Cypher</div>
+  </div>
+
+  <div id="context-bar" style="padding:7px 14px;background:#0c121e;border-bottom:1px solid var(--border);font-size:11px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+    <span id="ctx-repo">Repo: loading...</span>
+    <span id="ctx-view" style="color:#9ecbff;font-weight:600;">Overview</span>
   </div>
 
   <div id="node-drawer">
@@ -347,57 +333,56 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 
   <div class="pane active" id="pane-preflight">
     <div class="card" id="guide-card">
-      <h3>How to Read &amp; Explore This Graph</h3>
+      <h3>What Preflight Does</h3>
       <div class="muted" style="line-height:1.5;">
-        <div><strong>Left → Right Flow:</strong> Repository → Contributors → PRs &amp; Issues → Touched Files → Workflows / Reviewers.</div>
-        <div style="margin-top:4px;"><strong>Trace &amp; Lock Paths:</strong> Hover any card to light up its full path back to the focused root; <strong>click any card</strong> to freeze that path while you pan/zoom (click empty canvas, <code>&times;</code>, or <code>Esc</code> to unlock).</div>
-        <div style="margin-top:4px;"><strong>Start Here:</strong> Pick a <em>Quick View</em> above, enter any Issue/PR # or File path, or switch tabs: <strong>My PRs</strong> (live conflict playbooks), <strong>Hotspots</strong>, <strong>Security</strong>, <strong>Triage</strong>, or <strong>Cypher</strong>.</div>
+        <div>Before you edit a file or claim an issue, <strong>Preflight</strong> queries the Relate <code>.rl</code> snapshot in &lt;20 ms to answer 4 questions: <strong>(1)</strong> Is an open PR already touching this file? <strong>(2)</strong> Who actually reviews/governs it? <strong>(3)</strong> What workflows/tests depend on it (or is it dead code)? <strong>(4)</strong> How is it linked to other PRs/issues?</div>
+        <div style="margin-top:5px;"><strong>Reading the Graph:</strong> The top pill shows the full <code>.rl</code> database size; the graph shows the focused slice for your active view. <strong>Click any card</strong> to lock its full end-to-end path (use <em>Isolate Path</em>, <em>Fit Path</em>, or <em>Unlock &times;</em>).</div>
       </div>
     </div>
     <div class="card">
       <h3>Verdict &amp; Action Summary</h3>
-      <div id="verdict-reasons" class="muted">Enter an Issue/PR # or File above (press Enter), or pick a Quick View to run a targeted preflight.</div>
+      <div id="verdict-reasons" class="muted">Pick a Quick View above, or enter an Issue/PR # or File path and click Run Preflight.</div>
     </div>
     <div class="card">
       <h3>1. Conflict &amp; Duplicate Playbook</h3>
-      <div id="collisions-box" class="muted">-</div>
+      <div id="collisions-box" class="muted">Run a preflight above to check overlapping open PRs &amp; hunk ranges.</div>
     </div>
     <div class="card">
       <h3>2. Governance-Aware Reviewers</h3>
-      <div id="reviewers-box" class="muted">-</div>
+      <div id="reviewers-box" class="muted">Run a preflight above to see CODEOWNERS &amp; GOVERNANCE.md reviewers.</div>
     </div>
     <div class="card">
       <h3>3. Blast Radius, Callers, Tests &amp; Dead Code</h3>
-      <div id="blast-box" class="muted">-</div>
+      <div id="blast-box" class="muted">Run a preflight above to trace inbound workflows, callers &amp; tests.</div>
     </div>
     <div class="card">
       <h3>4. Relate SHORTEST 1 Lineage</h3>
-      <div id="lineage-box" class="muted">-</div>
+      <div id="lineage-box" class="muted">Run a preflight above to inspect multi-hop Cypher shortest paths.</div>
     </div>
   </div>
 
   <div class="pane" id="pane-people">
     <div class="card">
-      <h3>Contributor / My PRs</h3>
+      <h3>Contributors in This Repository</h3>
       <div style="display:flex;gap:6px;margin-bottom:8px;">
         <input id="author-input" list="dl-authors" type="text" placeholder="GitHub handle (<github-handle>)" style="flex:1">
         <datalist id="dl-authors"></datalist>
         <button class="primary" id="author-btn">Inspect</button>
       </div>
       <div id="author-chips" style="margin-bottom:6px;"></div>
-      <div id="author-header" class="muted">Pick a handle to see authored PRs, actionable conflict playbooks, reviewers &amp; adjacent open issues.</div>
+      <div id="author-header" class="muted">Click any contributor above to load their PRs, conflict playbooks &amp; ego-graph.</div>
     </div>
     <div class="card">
       <h3>Authored PRs &amp; Actionable Conflict Playbooks</h3>
-      <div id="author-prs" class="muted">-</div>
+      <div id="author-prs" class="muted">Select a contributor above to see their PRs and live overlaps.</div>
     </div>
     <div class="card">
-      <h3>Adjacent Open Issues (Files You Already Know)</h3>
-      <div id="author-adj" class="muted">-</div>
+      <h3>Adjacent Open Issues (Files They Already Know)</h3>
+      <div id="author-adj" class="muted">Select a contributor above to see unclaimed open issues on touched files.</div>
     </div>
     <div class="card">
       <h3>PRs Reviewed &amp; Authored Issues</h3>
-      <div id="author-other" class="muted">-</div>
+      <div id="author-other" class="muted">Select a contributor above to see review &amp; issue history.</div>
     </div>
   </div>
 
@@ -463,6 +448,8 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 </aside>
 
 <script>
+__GRAPH_VIEWER_JS__
+
 const COLORS = {
   File: "#38bdf8",
   PullRequest: "#a855f7",
@@ -473,52 +460,11 @@ const COLORS = {
   Repo: "#94a3b8",
 };
 
-const CARD_W = 196, CARD_H = 48;
 let activeDb = "";
+let activeRepoLabel = "";
+let catalogContributors = [];
+let lastInspectedAuthor = "";
 let layoutMode = "layered"; // "layered" | "force"
-let forceAlpha = 0;
-let defaultStageSub = "Hover any card to trace full path to focus. Click a card to lock path; drag/zoom freely.";
-
-const canvas = document.getElementById("graph-canvas");
-const ctx = canvas.getContext("2d");
-let width = 800, height = 600, dpr = window.devicePixelRatio || 1;
-let scale = 1, panX = 0, panY = 0;
-let nodes = [], edges = [], colMeta = [];
-let dragging = null, selected = null, hovered = null, panning = false, panMoved = false, lastX = 0, lastY = 0;
-let needsRedraw = true;
-
-function updateStageSub() {
-  const el = document.getElementById("stage-sub");
-  if (!el) return;
-  if (selected) {
-    el.textContent = "Locked on " + String(selected.title).slice(0, 42) + " · Drag/zoom freely · Click empty canvas, ×, or Esc to unlock";
-  } else {
-    el.textContent = defaultStageSub;
-  }
-}
-
-function focusCanvasNode(matchFn) {
-  const target = nodes.find(matchFn);
-  if (!target) return false;
-  selected = target;
-  showDrawer(target);
-  scale = Math.max(scale, 0.92);
-  panX = width / 2 - target.x * scale;
-  panY = height / 2 - target.y * scale;
-  updateStageSub();
-  needsRedraw = true;
-  return true;
-}
-
-function resize() {
-  const rect = canvas.parentElement.getBoundingClientRect();
-  width = rect.width; height = rect.height;
-  canvas.width = width * dpr; canvas.height = height * dpr;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  needsRedraw = true;
-}
-resize();
-window.addEventListener("resize", resize);
 
 function apiUrl(path, paramsObj) {
   const params = new URLSearchParams();
@@ -560,92 +506,64 @@ function inferColumnHeading(list) {
   return "";
 }
 
-function applyLayeredLayout() {
-  const cols = new Map();
-  nodes.forEach((n) => {
-    const c = defaultColumnFor(n);
-    if (!cols.has(c)) cols.set(c, []);
-    cols.get(c).push(n);
-  });
-  const colKeys = Array.from(cols.keys()).sort((a, b) => a - b);
-  const MAX_ROWS = 7;
-  const subGapX = CARD_W + 24;
-  const colGapX = 92;
-  const rowGapY = CARD_H + 18;
-  colMeta = [];
-  let cursorX = 0;
+const viewer = new ContriberossGraphViewer(document.getElementById("stage"), {
+  cardW: 208,
+  cardH: 52,
+  maxRows: 10,
+  colGapX: 118,
+  padTop: 78,
+  padBottom: 58,
+  padX: 48,
+  colHeadingFn: (_ck, list) => inferColumnHeading(list),
+  onSelect: (node, info) => showDrawer(node, info.path),
+  onUnlock: () => closeDrawer(),
+});
 
-  colKeys.forEach((ck) => {
-    const list = cols.get(ck);
-    list.sort((a, b) => (b.focus ? 1 : 0) - (a.focus ? 1 : 0) || String(a.title).localeCompare(String(b.title)));
-    const subCols = Math.max(1, Math.ceil(list.length / MAX_ROWS));
-    const perSub = Math.ceil(list.length / subCols);
-    const groupW = (subCols - 1) * subGapX + CARD_W;
-    const groupStartX = cursorX + CARD_W / 2;
-    colMeta.push({ cx: cursorX + groupW / 2, label: inferColumnHeading(list) });
-
-    list.forEach((n, idx) => {
-      const sc = Math.floor(idx / perSub);
-      const ri = idx % perSub;
-      const rowsInSub = Math.min(perSub, list.length - sc * perSub);
-      const totalH = (rowsInSub - 1) * rowGapY;
-      n.x = groupStartX + sc * subGapX;
-      n.y = ri * rowGapY - totalH / 2;
-      n.vx = 0; n.vy = 0;
-    });
-    cursorX += groupW + colGapX;
-  });
-  forceAlpha = 0;
-  fitToView();
+function focusCanvasNode(matchFn) {
+  const target = viewer.nodes.find(matchFn);
+  if (!target) return false;
+  return viewer.selectNode(target.id, { fit: true });
 }
 
-function startForceLayout() {
-  const r = Math.max(180, nodes.length * 14);
-  nodes.forEach((n, i) => {
-    const angle = (i / Math.max(1, nodes.length)) * Math.PI * 2;
-    n.x = Math.cos(angle) * r;
-    n.y = Math.sin(angle) * r;
-    n.vx = 0; n.vy = 0;
-  });
-  forceAlpha = 1.0;
-  needsRedraw = true;
+function nodeAccentFor(n) {
+  if (n.collision) return "#ef4444";
+  if (n.category === "test") return "#10b981";
+  return COLORS[n.label] || "#38bdf8";
 }
 
-function fitToView() {
-  if (!nodes.length) { scale = 1; panX = width / 2; panY = height / 2; needsRedraw = true; return; }
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  nodes.forEach((n) => {
-    minX = Math.min(minX, n.x - CARD_W / 2);
-    maxX = Math.max(maxX, n.x + CARD_W / 2);
-    minY = Math.min(minY, n.y - CARD_H / 2);
-    maxY = Math.max(maxY, n.y + CARD_H / 2);
-  });
-  const padX = 80, padTop = 95, padBottom = 70;
-  const boxW = Math.max(200, maxX - minX);
-  const boxH = Math.max(120, maxY - minY);
-  const sx = (width - padX * 2) / boxW;
-  const sy = (height - padTop - padBottom) / boxH;
-  scale = Math.max(0.35, Math.min(1.15, Math.min(sx, sy)));
-  const cx = (minX + maxX) / 2;
-  const cy = (minY + maxY) / 2;
-  panX = width / 2 - cx * scale;
-  panY = (padTop + (height - padTop - padBottom) / 2) - cy * scale;
-  needsRedraw = true;
+function nodeBadgeFor(n) {
+  const parts = [String(n.label || "").toUpperCase()];
+  if (n.state) parts.push(String(n.state).toUpperCase());
+  if (n.risk) parts.push(n.risk + " RISK");
+  if (n.governance_role) parts.push(String(n.governance_role).toUpperCase());
+  return parts.join(" · ");
 }
 
 function loadSubgraph(sub, bannerTitle, bannerSub) {
-  selected = null; hovered = null;
   closeDrawer();
-  if (bannerTitle) document.getElementById("stage-title").textContent = bannerTitle;
-  if (bannerSub) defaultStageSub = bannerSub;
-  updateStageSub();
+  if (bannerTitle) {
+    const cv = document.getElementById("ctx-view");
+    if (cv) cv.textContent = bannerTitle.length > 38 ? bannerTitle.slice(0, 36) + "…" : bannerTitle;
+  }
   const rawNodes = (sub && sub.nodes) || [];
   const rawEdges = (sub && sub.edges) || [];
-  nodes = rawNodes.map((n) => ({ ...n, x: 0, y: 0, vx: 0, vy: 0 }));
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  edges = rawEdges.map((e) => ({ ...e, src: byId.get(e.source), dst: byId.get(e.target) })).filter((e) => e.src && e.dst);
-  if (layoutMode === "layered") applyLayeredLayout();
-  else startForceLayout();
+  const styledNodes = rawNodes.map((n) => Object.assign({}, n, {
+    column: defaultColumnFor(n),
+    accent: nodeAccentFor(n),
+    badge: nodeBadgeFor(n),
+  }));
+  const nodeById = new Map(styledNodes.map((n) => [n.id, n]));
+  const styledEdges = rawEdges
+    .filter((e) => nodeById.has(e.source) && nodeById.has(e.target))
+    .map((e) => {
+      const src = nodeById.get(e.source), dst = nodeById.get(e.target);
+      const isConflict = !!(src.collision || dst.collision || String(e.type || "").startsWith("+"));
+      return Object.assign({}, e, {
+        accent: isConflict ? "#ef4444" : (e.type === "TESTS" ? "#10b981" : null),
+      });
+    });
+  viewer.state.layout = layoutMode;
+  viewer.setData(styledNodes, styledEdges, { bannerTitle: bannerTitle || "", bannerSub: bannerSub || "" });
 }
 
 function setVerdict(verdict, elapsedMs) {
@@ -660,11 +578,18 @@ function setVerdict(verdict, elapsedMs) {
   }
 }
 
-function switchTab(name) {
+function switchTab(name, fromUserClick) {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
   document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + name));
+  if (fromUserClick) {
+    if (name === "people" && !lastInspectedAuthor && catalogContributors.length) {
+      inspectContributor(catalogContributors[0].login);
+    } else if (name === "security" && lastSecurityData && lastSecurityData.total_findings) {
+      loadSecurity("", true);
+    }
+  }
 }
-document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => switchTab(t.dataset.tab)));
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => switchTab(t.dataset.tab, true)));
 
 function makeTag(text, cls) {
   const s = document.createElement("span");
@@ -1120,13 +1045,14 @@ async function inspectContributor(login) {
     if (data.hidden_governance_role) hdr.appendChild(makeTag("HIDDEN GOVERNANCE ROLE", "warn"));
     const meta = document.createElement("div");
     meta.className = "muted";
-    meta.textContent = data.authored_prs.length + " PR(s) authored · " + data.reviewed_prs.length + " reviewed · " + data.elapsed_ms + " ms";
+    meta.textContent = data.authored_prs.length + " PR(s) authored · " + data.reviewed_prs.length + " reviewed (in this .rl snapshot) · " + data.elapsed_ms + " ms";
     hdr.appendChild(meta);
     const hdrAct = document.createElement("div");
     hdrAct.className = "action-row";
     hdrAct.appendChild(makeAgentBriefButton("Copy Agent Brief (All Open PRs)", { mode: "contributor", login: data.login }));
     hdr.appendChild(hdrAct);
 
+    lastInspectedAuthor = data.login;
     setVerdict("@" + data.login.toUpperCase(), data.elapsed_ms);
     loadSubgraph(
       data.subgraph,
@@ -1340,7 +1266,8 @@ async function loadCatalog() {
     const chips = document.getElementById("author-chips");
     dlAuthors.textContent = "";
     chips.textContent = "";
-    (cat.contributors || []).forEach((c, idx) => {
+    catalogContributors = cat.contributors || [];
+    catalogContributors.forEach((c, idx) => {
       const opt = document.createElement("option");
       opt.value = c.login;
       opt.label = c.authored_prs + " PRs, " + c.reviewed_prs + " reviews" + (c.role ? " [" + c.role + "]" : "");
@@ -1348,7 +1275,10 @@ async function loadCatalog() {
       if (idx < 10) {
         const ch = document.createElement("span");
         ch.className = "chip-btn";
-        ch.textContent = "@" + c.login + " (" + c.authored_prs + ")";
+        const parts = [];
+        if (c.authored_prs) parts.push(c.authored_prs + " PR");
+        if (c.reviewed_prs) parts.push(c.reviewed_prs + " rev");
+        ch.textContent = "@" + c.login + (parts.length ? " (" + parts.join(", ") + ")" : "");
         ch.addEventListener("click", () => inspectContributor(c.login));
         chips.appendChild(ch);
       }
@@ -1374,13 +1304,19 @@ async function loadOverview() {
       activeDb = data.db_id;
     }
 
+    activeRepoLabel = data.repo || "Repository";
+    const cr = document.getElementById("ctx-repo");
+    if (cr) cr.textContent = "Repo: " + activeRepoLabel;
+    const totalN = data.stats.total_nodes || 0;
+    const totalE = data.stats.total_edges || 0;
     document.getElementById("stats-pill").textContent =
-      data.stats.total_nodes + " nodes · " + data.stats.total_edges + " edges";
+      "DB: " + totalN + " nodes · " + totalE + " edges";
     setVerdict("OVERVIEW", data.elapsed_ms);
+    const shownN = ((data.subgraph && data.subgraph.nodes) || []).length;
     loadSubgraph(
       data.subgraph,
-      (data.repo || "Repository") + " — Overview",
-      "Layered view (zero overlap). Hover any card to spotlight connections; click to inspect."
+      activeRepoLabel + " — Overview",
+      "Showing " + shownN + " of " + totalN + " DB nodes (sampled snapshot) · Click any card to lock full path"
     );
 
     const presetsEl = document.getElementById("presets");
@@ -1442,41 +1378,15 @@ async function loadTriage() {
 function closeDrawer() {
   document.getElementById("node-drawer").classList.remove("open");
 }
-document.getElementById("drawer-close").addEventListener("click", () => { selected = null; closeDrawer(); updateStageSub(); needsRedraw = true; });
+document.getElementById("drawer-close").addEventListener("click", () => viewer.unlock());
 
-function shortestPathToFocus(target, nodeList, edgeList) {
-  if (!target || target.focus) return [];
-  const anchors = new Set(nodeList.filter((n) => n.focus).map((n) => n.id));
-  if (!anchors.size) return [];
-  const parent = new Map([[target.id, null]]);
-  const q = [target];
-  let hit = null;
-  while (q.length) {
-    const cur = q.shift();
-    if (anchors.has(cur.id)) { hit = cur; break; }
-    for (const e of edgeList) {
-      const nxt = e.src === cur ? e.dst : (e.dst === cur ? e.src : null);
-      if (nxt && !parent.has(nxt.id)) {
-        parent.set(nxt.id, cur);
-        q.push(nxt);
-      }
-    }
-  }
-  if (!hit) return [];
-  const chain = [];
-  let cur = hit;
-  while (cur) { chain.push(cur); cur = parent.get(cur.id); }
-  return chain;
-}
-
-function showDrawer(n) {
+function showDrawer(n, pathNodes) {
   const drawer = document.getElementById("node-drawer");
   document.getElementById("drawer-title").textContent = n.label + " — " + n.title;
   const body = document.getElementById("drawer-body");
   body.textContent = "";
 
-  const pathNodes = shortestPathToFocus(n, nodes, edges);
-  if (pathNodes.length > 1) {
+  if (pathNodes && pathNodes.length > 1) {
     const lp = document.createElement("div");
     lp.className = "muted";
     lp.style.marginBottom = "6px";
@@ -1521,7 +1431,7 @@ function showDrawer(n) {
   }
   body.appendChild(actions);
 
-  const rels = edges.filter((e) => e.src === n || e.dst === n);
+  const rels = viewer.edges.filter((e) => e.source === n.id || e.target === n.id);
   const meta = document.createElement("div");
   meta.className = "muted";
   const extras = [];
@@ -1533,14 +1443,16 @@ function showDrawer(n) {
   body.appendChild(meta);
 
   rels.slice(0, 10).forEach((e) => {
-    const other = e.src === n ? e.dst : e.src;
-    const arrow = e.src === n ? " —[" + e.type + "]→ " : " ←[" + e.type + "]— ";
+    const otherId = e.source === n.id ? e.target : e.source;
+    const other = viewer.nodeById.get(otherId);
+    if (!other) return;
+    const arrow = e.source === n.id ? " —[" + e.type + "]→ " : " ←[" + e.type + "]— ";
     const row = document.createElement("div");
     row.className = "item clickable";
     row.style.padding = "4px 4px";
     row.appendChild(makeTag(other.label, "muted"));
     row.appendChild(document.createTextNode(arrow + other.title));
-    row.addEventListener("click", () => { selected = other; showDrawer(other); needsRedraw = true; });
+    row.addEventListener("click", () => viewer.selectNode(other.id, { fit: false }));
     body.appendChild(row);
   });
 
@@ -1692,17 +1604,17 @@ document.getElementById("mode-layered").addEventListener("click", () => {
   layoutMode = "layered";
   document.getElementById("mode-layered").classList.add("active-mode");
   document.getElementById("mode-force").classList.remove("active-mode");
-  applyLayeredLayout();
+  viewer.setLayout("layered");
 });
 document.getElementById("mode-force").addEventListener("click", () => {
   layoutMode = "force";
   document.getElementById("mode-force").classList.add("active-mode");
   document.getElementById("mode-layered").classList.remove("active-mode");
-  startForceLayout();
+  viewer.setLayout("force");
 });
-document.getElementById("btn-fit").addEventListener("click", fitToView);
-document.getElementById("btn-zoom-in").addEventListener("click", () => { scale = Math.min(2.5, scale * 1.18); needsRedraw = true; });
-document.getElementById("btn-zoom-out").addEventListener("click", () => { scale = Math.max(0.25, scale / 1.18); needsRedraw = true; });
+document.getElementById("btn-fit").addEventListener("click", () => viewer.fitToView());
+document.getElementById("btn-zoom-in").addEventListener("click", () => viewer.zoomBy(1.2));
+document.getElementById("btn-zoom-out").addEventListener("click", () => viewer.zoomBy(0.83));
 
 document.getElementById("cypher-btn").addEventListener("click", async () => {
   const cypher = document.getElementById("cypher-input").value;
@@ -1721,299 +1633,9 @@ document.getElementById("cypher-btn").addEventListener("click", async () => {
   }
 });
 
-function toWorld(cx, cy) { return { x: (cx - panX) / scale, y: (cy - panY) / scale }; }
-function pickNode(wx, wy) {
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    const n = nodes[i];
-    if (wx >= n.x - CARD_W / 2 && wx <= n.x + CARD_W / 2 && wy >= n.y - CARD_H / 2 && wy <= n.y + CARD_H / 2) {
-      return n;
-    }
-  }
-  return null;
-}
-
-canvas.addEventListener("mousedown", (ev) => {
-  const rect = canvas.getBoundingClientRect();
-  const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-  const hit = pickNode(w.x, w.y);
-  lastX = ev.clientX; lastY = ev.clientY;
-  panMoved = false;
-  if (hit) { dragging = hit; selected = hit; showDrawer(hit); updateStageSub(); needsRedraw = true; }
-  else { panning = true; }
-});
-canvas.addEventListener("mousemove", (ev) => {
-  if (dragging || panning) return;
-  const rect = canvas.getBoundingClientRect();
-  const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-  const hit = pickNode(w.x, w.y);
-  if (hit !== hovered) {
-    hovered = hit;
-    canvas.style.cursor = hit ? "pointer" : "grab";
-    if (!selected) needsRedraw = true;
-  }
-});
-window.addEventListener("mousemove", (ev) => {
-  if (dragging) {
-    const rect = canvas.getBoundingClientRect();
-    const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-    dragging.x = w.x; dragging.y = w.y; dragging.vx = 0; dragging.vy = 0;
-    needsRedraw = true;
-  } else if (panning) {
-    const dx = ev.clientX - lastX, dy = ev.clientY - lastY;
-    if (Math.hypot(dx, dy) > 2) panMoved = true;
-    panX += dx; panY += dy;
-    lastX = ev.clientX; lastY = ev.clientY;
-    needsRedraw = true;
-  }
-});
-window.addEventListener("mouseup", () => {
-  if (panning && !panMoved && selected) {
-    selected = null; closeDrawer(); updateStageSub(); needsRedraw = true;
-  }
-  dragging = null; panning = false; panMoved = false;
-});
-window.addEventListener("keydown", (ev) => {
-  if (document.activeElement && (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "TEXTAREA")) return;
-  if (ev.key === "+" || ev.key === "=") { scale = Math.min(2.5, scale * 1.18); needsRedraw = true; }
-  else if (ev.key === "-") { scale = Math.max(0.25, scale * 0.85); needsRedraw = true; }
-  else if (ev.key === "0") { fitToView(); }
-  else if (ev.key === "Escape" && selected) {
-    selected = null; closeDrawer(); updateStageSub(); needsRedraw = true;
-  }
-});
-canvas.addEventListener("wheel", (ev) => {
-  ev.preventDefault();
-  const rect = canvas.getBoundingClientRect();
-  const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
-  const factor = ev.deltaY < 0 ? 1.1 : 0.9;
-  const nextScale = Math.max(0.25, Math.min(2.5, scale * factor));
-  panX = mx - (mx - panX) * (nextScale / scale);
-  panY = my - (my - panY) * (nextScale / scale);
-  scale = nextScale;
-  needsRedraw = true;
-}, { passive: false });
-
-function roundRectPath(x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + w - r, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-  ctx.lineTo(x + w, y + h - r);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-  ctx.lineTo(x + r, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-  ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
-  ctx.closePath();
-}
-
-function stepForce() {
-  if (layoutMode !== "force" || forceAlpha < 0.015) return;
-  for (let i = 0; i < nodes.length; i++) {
-    for (let j = i + 1; j < nodes.length; j++) {
-      const a = nodes[i], b = nodes[j];
-      const dx = b.x - a.x, dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const minD = 220;
-      const rep = (dist < minD ? 36000 : 12000) / (dist * dist);
-      const fx = (dx / dist) * rep * forceAlpha, fy = (dy / dist) * rep * forceAlpha;
-      a.vx -= fx; a.vy -= fy; b.vx += fx; b.vy += fy;
-    }
-  }
-  for (const e of edges) {
-    const dx = e.dst.x - e.src.x, dy = e.dst.y - e.src.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    const force = (dist - 240) * 0.025 * forceAlpha;
-    const fx = (dx / dist) * force, fy = (dy / dist) * force;
-    e.src.vx += fx; e.src.vy += fy; e.dst.vx -= fx; e.dst.vy -= fy;
-  }
-  for (const n of nodes) {
-    if (n === dragging) continue;
-    n.vx += (0 - n.x) * 0.006 * forceAlpha;
-    n.vy += (0 - n.y) * 0.006 * forceAlpha;
-    n.vx *= 0.78; n.vy *= 0.78;
-    n.x += n.vx; n.y += n.vy;
-  }
-  forceAlpha *= 0.965;
-  needsRedraw = true;
-  if (forceAlpha < 0.015) fitToView();
-}
-
-function computeFocusLineage(spotlight, nodeList, edgeList) {
-  const litIds = new Set();
-  const litEdges = new Set();
-  if (!spotlight) return { litIds, litEdges };
-  litIds.add(spotlight.id);
-
-  // Always include immediate 1-hop neighbors
-  edgeList.forEach((e) => {
-    if (e.src === spotlight) { litIds.add(e.dst.id); litEdges.add(e); }
-    else if (e.dst === spotlight) { litIds.add(e.src.id); litEdges.add(e); }
-  });
-
-  // Also trace ALL shortest paths back to every focus anchor node (zero cycle explosion)
-  const anchors = nodeList.filter((n) => n.focus && n.id !== spotlight.id);
-  if (!anchors.length) return { litIds, litEdges };
-
-  const dist = new Map([[spotlight.id, 0]]);
-  const queue = [spotlight];
-  while (queue.length) {
-    const cur = queue.shift();
-    const d = dist.get(cur.id);
-    edgeList.forEach((e) => {
-      const nxt = e.src === cur ? e.dst : (e.dst === cur ? e.src : null);
-      if (nxt && !dist.has(nxt.id)) {
-        dist.set(nxt.id, d + 1);
-        queue.push(nxt);
-      }
-    });
-  }
-
-  const backVisited = new Set();
-  const backQueue = [];
-  anchors.forEach((a) => {
-    if (dist.has(a.id)) {
-      litIds.add(a.id);
-      backVisited.add(a.id);
-      backQueue.push(a);
-    }
-  });
-  while (backQueue.length) {
-    const cur = backQueue.shift();
-    const d = dist.get(cur.id);
-    if (!d) continue;
-    edgeList.forEach((e) => {
-      const prev = e.src === cur ? e.dst : (e.dst === cur ? e.src : null);
-      if (prev && dist.get(prev.id) === d - 1) {
-        litEdges.add(e);
-        litIds.add(prev.id);
-        if (!backVisited.has(prev.id)) {
-          backVisited.add(prev.id);
-          backQueue.push(prev);
-        }
-      }
-    });
-  }
-
-  return { litIds, litEdges };
-}
-
-function draw() {
-  if (layoutMode === "force" && forceAlpha >= 0.015) stepForce();
-  if (!needsRedraw) { requestAnimationFrame(draw); return; }
-  needsRedraw = false;
-
-  const spotlight = selected || hovered;
-  const { litIds, litEdges } = computeFocusLineage(spotlight, nodes, edges);
-
-  ctx.clearRect(0, 0, width, height);
-  ctx.save();
-  ctx.translate(panX, panY);
-  ctx.scale(scale, scale);
-
-  // Semantic column headings in Layered mode
-  if (layoutMode === "layered" && nodes.length && colMeta.length) {
-    let topY = Infinity;
-    nodes.forEach((n) => { topY = Math.min(topY, n.y - CARD_H / 2); });
-    ctx.globalAlpha = 1.0;
-    ctx.font = "700 10.5px -apple-system, sans-serif";
-    ctx.fillStyle = "rgba(139,156,182,0.85)";
-    ctx.textAlign = "center";
-    colMeta.forEach((m) => {
-      if (m.label) ctx.fillText(m.label, m.cx, topY - 16);
-    });
-    ctx.textAlign = "left";
-  }
-
-  // Curved Bezier edges with directional arrowheads
-  for (const e of edges) {
-    const isLit = !spotlight || litEdges.has(e);
-    ctx.globalAlpha = isLit ? 0.92 : 0.14;
-    const sx = e.src.x + (e.dst.x >= e.src.x ? CARD_W / 2 : -CARD_W / 2);
-    const sy = e.src.y;
-    const tx = e.dst.x + (e.dst.x >= e.src.x ? -CARD_W / 2 : CARD_W / 2);
-    const ty = e.dst.y;
-    const midX = (sx + tx) / 2;
-
-    ctx.beginPath();
-    ctx.moveTo(sx, sy);
-    ctx.bezierCurveTo(midX, sy, midX, ty, tx, ty);
-    const isConflictEdge = e.src.collision || e.dst.collision || e.type.startsWith("+");
-    ctx.strokeStyle = isConflictEdge ? "#ef4444" : (e.type === "TESTS" ? "#10b981" : "#4b6187");
-    ctx.lineWidth = isLit && spotlight ? 2.1 : 1.35;
-    ctx.stroke();
-
-    // Arrowhead
-    const angle = Math.atan2(ty - sy, tx - midX);
-    const ah = 6.5;
-    ctx.beginPath();
-    ctx.moveTo(tx, ty);
-    ctx.lineTo(tx - ah * Math.cos(angle - 0.45), ty - ah * Math.sin(angle - 0.45));
-    ctx.lineTo(tx - ah * Math.cos(angle + 0.45), ty - ah * Math.sin(angle + 0.45));
-    ctx.closePath();
-    ctx.fillStyle = ctx.strokeStyle;
-    ctx.fill();
-
-    // Edge pill label when highlighted or small graph
-    if ((spotlight && isLit) || edges.length <= 22) {
-      const lx = (sx + tx) / 2, ly = (sy + ty) / 2;
-      ctx.font = "600 9.5px -apple-system, sans-serif";
-      const tw = ctx.measureText(e.type).width + 8;
-      roundRectPath(lx - tw / 2, ly - 8, tw, 16, 4);
-      ctx.fillStyle = "#0f1521";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(75,97,135,0.6)";
-      ctx.lineWidth = 0.8;
-      ctx.stroke();
-      ctx.fillStyle = isConflictEdge ? "#ff9b95" : "#a9bad6";
-      ctx.textAlign = "center";
-      ctx.fillText(e.type, lx, ly + 3.2);
-      ctx.textAlign = "left";
-    }
-  }
-
-  // Crisp Rounded Card Nodes
-  for (const n of nodes) {
-    const isLit = !spotlight || litIds.has(n.id);
-    ctx.globalAlpha = isLit ? 1.0 : 0.18;
-    const x = n.x - CARD_W / 2, y = n.y - CARD_H / 2;
-    const accent = n.collision ? "#ef4444" : (n.category === "test" ? "#10b981" : (COLORS[n.label] || "#38bdf8"));
-
-    roundRectPath(x, y, CARD_W, CARD_H, 8);
-    ctx.fillStyle = (n === selected || n === hovered) ? "#1b263b" : "#131b2a";
-    ctx.fill();
-    ctx.lineWidth = (n.focus || n === selected || n === hovered) ? 2.0 : 1.0;
-    ctx.strokeStyle = (n === selected || n === hovered) ? "#ffffff" : (n.focus ? accent : "#2a3954");
-    ctx.stroke();
-
-    // Left colored stripe
-    roundRectPath(x, y, 5, CARD_H, 3);
-    ctx.fillStyle = accent;
-    ctx.fill();
-
-    // Top micro-meta line
-    ctx.font = "700 9.5px -apple-system, sans-serif";
-    ctx.fillStyle = accent;
-    const badgeParts = [n.label.toUpperCase()];
-    if (n.state) badgeParts.push(String(n.state).toUpperCase());
-    if (n.risk) badgeParts.push(n.risk + " RISK");
-    if (n.governance_role) badgeParts.push(String(n.governance_role).toUpperCase());
-    ctx.fillText(badgeParts.join(" · ").slice(0, 28), x + 13, y + 16);
-
-    // Main title
-    ctx.font = "600 11.5px -apple-system, sans-serif";
-    ctx.fillStyle = "#eef2f8";
-    const cleanTitle = String(n.title || "");
-    const shown = cleanTitle.length > 26 ? cleanTitle.slice(0, 24) + "…" : cleanTitle;
-    ctx.fillText(shown, x + 13, y + 34);
-  }
-
-  ctx.globalAlpha = 1.0;
-  ctx.restore();
-  requestAnimationFrame(draw);
-}
-
 function loadAllForActiveDb() {
+  lastInspectedAuthor = "";
+  catalogContributors = [];
   loadOverview();
   loadCatalog();
   loadHotspots();
@@ -2021,12 +1643,15 @@ function loadAllForActiveDb() {
   loadTriage();
 }
 
-draw();
 loadAllForActiveDb();
 </script>
 </body>
 </html>
 """
+
+_WEB_UI_HTML = _WEB_UI_HTML_TEMPLATE.replace("__GRAPH_VIEWER_CSS__", GRAPH_VIEWER_CSS).replace(
+    "__GRAPH_VIEWER_JS__", GRAPH_VIEWER_JS
+)
 
 
 def _detect_presets(graph: ContriberossGraph) -> list[dict[str, Any]]:

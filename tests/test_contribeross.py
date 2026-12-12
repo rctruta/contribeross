@@ -1107,12 +1107,14 @@ def test_portfolio_data_contract_invariants(tmp_path: Path) -> None:
         assert "Showing latest " in html_doc
         assert "--issue: #ef4444;" in html_doc
         assert "--reviewer: #e2e8f0;" in html_doc
-        assert "function computeLineage(" in html_doc
-        assert "function lineagePathToOrigin(" in html_doc
+        assert "class ContriberossGraphViewer" in html_doc
+        assert "function computeFullPath(" in html_doc
+        assert "function computeOriginBreadcrumb(" in html_doc
 
-    # Verify single-repo Web UI also exposes full shortest-path lineage highlighting
+    # Verify single-repo Web UI shares the exact same unified SVG Graph Viewer engine
     from contribeross.web_ui import _WEB_UI_HTML
-    assert "function computeFocusLineage(" in _WEB_UI_HTML
+    assert "class ContriberossGraphViewer" in _WEB_UI_HTML
+    assert "function computeFullPath(" in _WEB_UI_HTML
 
 
 def test_cli_zero_args_quickstart_and_ui_target_resolution(tmp_path: Path) -> None:
@@ -1160,13 +1162,12 @@ def test_v022_regressions_verb_edges_selection_freeze_auto_port_and_consent(tmp_
     assert "OPENED" in edge_types
 
     html_doc = render_portfolio_html(rep)
-    assert "const spot = selected || hovered;" in html_doc
-    assert "const spot = hovered || selected;" not in html_doc
-    assert "const spotlight = selected || hovered;" in _WEB_UI_HTML
-    assert "const spotlight = hovered || selected;" not in _WEB_UI_HTML
+    assert "<canvas" not in html_doc
+    assert "<canvas" not in _WEB_UI_HTML
+    assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in html_doc
+    assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in _WEB_UI_HTML
+    assert 'id="context-bar"' in _WEB_UI_HTML
     assert "function focusCanvasNode(" in _WEB_UI_HTML
-    assert "function shortestPathToFocus(" in _WEB_UI_HTML
-    assert "function updateStageSub()" in _WEB_UI_HTML
 
     # 2. Auto-port fallback when default port is already in use + friendly error when explicit port is busy
     srv1 = create_ui_server(final_rl, port=0)
@@ -1221,3 +1222,91 @@ def test_overview_graph_connected_multi_hop_even_with_zero_open_prs(tmp_path: Pa
         assert ("Person:alice", "PR:org/app#10", "MERGED") in edge_pairs
         assert ("PR:org/app#10", "File:src/engine.py", "TOUCHES") in edge_pairs
         assert ("File:src/engine.py", "Workflow:.github/workflows/ci.yml", "CALLED_BY") in edge_pairs
+
+
+def test_v024_unified_svg_viewer_universal_path_and_js_syntax(tmp_path: Path) -> None:
+    """Verify unified SVG ContriberossGraphViewer, universal end-to-end path traversal, Sugiyama layout, and JS syntax."""
+    import shutil
+    import subprocess
+
+    from contribeross.graph_viewer import GRAPH_VIEWER_JS
+    from contribeross.portfolio_html import render_portfolio_html
+    from contribeross.profile import build_portfolio_report
+    from contribeross.web_ui import _WEB_UI_HTML
+
+    rl = tmp_path / "ui_test.rl"
+    with ContriberossGraph(rl) as g:
+        g.ensure_schema()
+        g.upsert_person("alice")
+        g.upsert_repo("org/a", tier="upstream_oss")
+        g.upsert_repo("org/b", tier="upstream_oss")
+        g.link_contributed_to("alice", "org/a", external=True, first_activity="2026-12-01T00:00:00Z")
+        g.link_contributed_to("alice", "org/b", external=True, first_activity="2026-12-02T00:00:00Z")
+        rep = build_portfolio_report(g, "alice", policy="curated")
+
+    p_html = render_portfolio_html(rep)
+
+    # Structural invariants in BOTH templates (unified engine, zero hand-rolled canvas)
+    for doc, name in [(p_html, "portfolio_html"), (_WEB_UI_HTML, "web_ui")]:
+        assert "<canvas" not in doc, f"{name} still has legacy canvas"
+        assert "class ContriberossGraphViewer" in doc, f"{name} missing unified viewer"
+        assert "Isolate Path" in doc, f"{name} missing Isolate Path button"
+        assert "Fit Path" in doc, f"{name} missing Fit Path button"
+        assert "Unlock ×" in doc, f"{name} missing Unlock button"
+        assert "gv-lock-badge" in doc, f"{name} missing visible LOCKED badge"
+        assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in doc, f"{name} missing CSS dimmed immunity"
+    assert "REPORT.graph" not in p_html, "Stale REPORT.graph reference would crash sidebar focus"
+
+    # Syntax-check both embedded JS bundles with Node + behaviorally prove universal path + Sugiyama layout
+    node_bin = shutil.which("node")
+    if node_bin:
+        for idx, doc in enumerate([p_html, _WEB_UI_HTML]):
+            start_tag = "<script>"
+            end_tag = "</script>"
+            s_idx = doc.find(start_tag)
+            e_idx = doc.rfind(end_tag)
+            assert s_idx != -1 and e_idx > s_idx
+            js_file = tmp_path / f"bundle_{idx}.js"
+            js_file.write_text(doc[s_idx + len(start_tag) : e_idx], encoding="utf-8")
+            res = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
+            assert res.returncode == 0, f"JS syntax error in bundle {idx}: {res.stderr}"
+
+        # Behavioral execution test of computeFullPath on a 5-column repo graph:
+        # Clicking ANY node in ANY column (col 0, 1, 2, 3, or 4) must light up the ENTIRE chain 0->1->2->3->4!
+        harness = f"""
+{GRAPH_VIEWER_JS}
+const nodes = [
+  {{ id: 'Repo:r', column: 0, focus: true, title: 'r' }},
+  {{ id: 'Person:a', column: 1, title: 'a' }},
+  {{ id: 'Person:b', column: 1, title: 'b' }},
+  {{ id: 'PR:1', column: 2, title: '#1' }},
+  {{ id: 'PR:2', column: 2, title: '#2' }},
+  {{ id: 'File:x', column: 3, title: 'x.py' }},
+  {{ id: 'File:y', column: 3, title: 'y.py' }},
+  {{ id: 'Wf:ci', column: 4, title: 'ci.yml' }},
+];
+const edges = [
+  {{ source: 'Repo:r', target: 'Person:a', type: 'CONTRIBUTES' }},
+  {{ source: 'Repo:r', target: 'Person:b', type: 'CONTRIBUTES' }},
+  {{ source: 'Person:a', target: 'PR:1', type: 'OPENED' }},
+  {{ source: 'Person:b', target: 'PR:2', type: 'OPENED' }},
+  {{ source: 'PR:1', target: 'File:x', type: 'TOUCHES' }},
+  {{ source: 'PR:2', target: 'File:y', type: 'TOUCHES' }},
+  {{ source: 'File:x', target: 'Wf:ci', type: 'CALLED_BY' }},
+];
+const expectedChainA = ['Repo:r', 'Person:a', 'PR:1', 'File:x', 'Wf:ci'];
+for (const pick of ['Person:a', 'PR:1', 'File:x', 'Wf:ci']) {{
+  const {{ litNodes }} = computeFullPath(pick, nodes, edges);
+  for (const req of expectedChainA) {{
+    if (!litNodes.has(req)) throw new Error('Clicking ' + pick + ' missed ' + req);
+  }}
+  if (litNodes.has('Person:b') || litNodes.has('PR:2') || litNodes.has('File:y')) {{
+    throw new Error('Clicking ' + pick + ' leaked unrelated branch!');
+  }}
+}}
+const meta = computeSugiyamaLayout(nodes, edges);
+if (meta.length !== 5) throw new Error('Expected 5 columns, got ' + meta.length);
+console.log('UNIFIED_SVG_ENGINE_OK');
+"""
+        run = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True)
+        assert run.returncode == 0 and "UNIFIED_SVG_ENGINE_OK" in run.stdout, run.stderr
