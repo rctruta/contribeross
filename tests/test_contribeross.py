@@ -1226,7 +1226,6 @@ def test_overview_graph_connected_multi_hop_even_with_zero_open_prs(tmp_path: Pa
 
 def test_v024_unified_svg_viewer_universal_path_and_js_syntax(tmp_path: Path) -> None:
     """Verify unified SVG ContriberossGraphViewer, universal end-to-end path traversal, Sugiyama layout, and JS syntax."""
-    import re
     import shutil
     import subprocess
 
@@ -1262,10 +1261,13 @@ def test_v024_unified_svg_viewer_universal_path_and_js_syntax(tmp_path: Path) ->
     node_bin = shutil.which("node")
     if node_bin:
         for idx, doc in enumerate([p_html, _WEB_UI_HTML]):
-            m = re.search(r"<script>([\s\S]*?)</script>", doc)
-            assert m is not None
+            start_tag = "<script>"
+            end_tag = "</script>"
+            s_idx = doc.find(start_tag)
+            e_idx = doc.rfind(end_tag)
+            assert s_idx != -1 and e_idx > s_idx
             js_file = tmp_path / f"bundle_{idx}.js"
-            js_file.write_text(m.group(1), encoding="utf-8")
+            js_file.write_text(doc[s_idx + len(start_tag) : e_idx], encoding="utf-8")
             res = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
             assert res.returncode == 0, f"JS syntax error in bundle {idx}: {res.stderr}"
 
