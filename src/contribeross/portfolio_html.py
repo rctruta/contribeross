@@ -381,7 +381,7 @@ const canvas = document.getElementById("graph");
 const ctx = canvas.getContext("2d");
 const CARD_W = 222, CARD_H = 58;
 const COL_LABELS = ["AUTHOR", "REPOSITORIES", "PRs & ISSUES (HIGHLIGHTS)", "UPSTREAM REVIEWERS"];
-let width = 800, height = 600, panX = 0, panY = 0, scale = 1;
+let width = 800, height = 600, dpr = window.devicePixelRatio || 1, panX = 0, panY = 0, scale = 1;
 let nodes = [], edges = [], colMeta = [];
 let hovered = null, selected = null;
 let dragCandidate = null, dragging = null, dragMoved = false, dragStartX = 0, dragStartY = 0, dragOffX = 0, dragOffY = 0;
@@ -389,8 +389,7 @@ let panning = false, panMoved = false, lastX = 0, lastY = 0;
 let forceAlpha = 0, needsRedraw = true;
 
 function activeLineage() {
-  const spot = selected || hovered;
-  return computeLineage(spot, edges);
+  return computeLineage(selected, edges);
 }
 
 function updateStageHud() {
@@ -434,12 +433,12 @@ function updateStageHud() {
     hud.appendChild(unBtn);
   } else {
     hud.classList.remove("locked");
-    hud.textContent = nodes.length + " nodes · " + edges.length + " edges · Hover to preview · Click any card to lock path";
+    hud.textContent = nodes.length + " nodes · " + edges.length + " edges · Click any card to lock path · Drag canvas to pan";
   }
 }
 
 function resize() {
-  const dpr = window.devicePixelRatio || 1;
+  dpr = window.devicePixelRatio || 1;
   const r = canvas.parentElement.getBoundingClientRect();
   width = r.width; height = r.height;
   canvas.width = Math.max(1, Math.floor(width * dpr));
@@ -869,6 +868,9 @@ window.addEventListener("mouseup", () => {
   panning = false; panMoved = false;
   canvas.style.cursor = "grab";
 });
+canvas.addEventListener("mouseleave", () => {
+  if (hovered) { hovered = null; needsRedraw = true; }
+});
 canvas.addEventListener("dblclick", (ev) => {
   const r = canvas.getBoundingClientRect();
   const w = toWorld(ev.clientX - r.left, ev.clientY - r.top);
@@ -1007,11 +1009,14 @@ function draw() {
   if (!needsRedraw) { requestAnimationFrame(draw); return; }
   needsRedraw = false;
 
-  const spot = selected || hovered;
+  // Hovering NEVER dims the graph or switches paths — only explicit click/selection locks a path!
+  const spot = selected;
   const { litNodes, litEdges } = computeLineage(spot, edges);
   const isolated = !!(state.isolate && selected);
 
-  ctx.clearRect(0, 0, width, height);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.save();
   ctx.translate(panX, panY);
   ctx.scale(scale, scale);

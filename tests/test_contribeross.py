@@ -1160,10 +1160,13 @@ def test_v022_regressions_verb_edges_selection_freeze_auto_port_and_consent(tmp_
     assert "OPENED" in edge_types
 
     html_doc = render_portfolio_html(rep)
-    assert "const spot = selected || hovered;" in html_doc
+    assert "const spot = selected;" in html_doc
     assert "const spot = hovered || selected;" not in html_doc
-    assert "const spotlight = selected || hovered;" in _WEB_UI_HTML
+    assert "const spotlight = selected;" in _WEB_UI_HTML
     assert "const spotlight = hovered || selected;" not in _WEB_UI_HTML
+    assert 'addEventListener("mouseleave"' in html_doc
+    assert 'addEventListener("mouseleave"' in _WEB_UI_HTML
+    assert 'id="context-bar"' in _WEB_UI_HTML
     assert "function focusCanvasNode(" in _WEB_UI_HTML
     assert "function shortestPathToFocus(" in _WEB_UI_HTML
     assert "function updateStageSub()" in _WEB_UI_HTML

@@ -328,7 +328,7 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
   <canvas id="graph-canvas"></canvas>
   <div id="stage-header">
     <div id="stage-title">Repository Overview</div>
-    <div id="stage-sub">Hover any card to spotlight its path. Click a card to lock &amp; isolate.</div>
+    <div id="stage-sub">Click any card to lock &amp; trace its path. Drag canvas to pan.</div>
     <div id="lock-bar"></div>
   </div>
   <div id="canvas-controls">
@@ -352,11 +352,16 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 <aside>
   <div class="tabs">
     <div class="tab active" data-tab="preflight">Preflight</div>
-    <div class="tab" data-tab="people">My PRs</div>
+    <div class="tab" data-tab="people">Contributors</div>
     <div class="tab" data-tab="hotspots">Hotspots</div>
     <div class="tab" data-tab="security">Security</div>
     <div class="tab" data-tab="triage">Triage</div>
     <div class="tab" data-tab="cypher">Cypher</div>
+  </div>
+
+  <div id="context-bar" style="padding:7px 14px;background:#0c121e;border-bottom:1px solid var(--border);font-size:11px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+    <span id="ctx-repo">Repo: loading...</span>
+    <span id="ctx-view" style="color:#9ecbff;font-weight:600;">Overview</span>
   </div>
 
   <div id="node-drawer">
@@ -369,57 +374,57 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 
   <div class="pane active" id="pane-preflight">
     <div class="card" id="guide-card">
-      <h3>How to Read &amp; Explore This Graph</h3>
+      <h3>How to Explore This Graph</h3>
       <div class="muted" style="line-height:1.5;">
         <div><strong>Left → Right Flow:</strong> Repository → Contributors → PRs &amp; Issues → Touched Files → Workflows / Reviewers.</div>
-        <div style="margin-top:4px;"><strong>Trace &amp; Lock Paths:</strong> Hover any card to light up its full path back to focus; <strong>click any card</strong> to lock that path (use <em>Isolate Path</em>, <em>Fit Path</em>, or <em>Unlock &times;</em> / <code>Esc</code>). While locked, dimmed cards cannot be accidentally grabbed so you can pan freely.</div>
-        <div style="margin-top:4px;"><strong>Start Here:</strong> Pick a <em>Quick View</em> above, enter any Issue/PR # or File path, or switch tabs: <strong>My PRs</strong> (live conflict playbooks), <strong>Hotspots</strong>, <strong>Security</strong>, <strong>Triage</strong>, or <strong>Cypher</strong>.</div>
+        <div style="margin-top:4px;"><strong>Click to Lock (No Hover Flicker):</strong> Moving your mouse never changes the graph. <strong>Click any card</strong> to lock its full path (then use <em>Isolate Path</em>, <em>Fit Path</em>, or <em>Unlock &times;</em> / <code>Esc</code>).</div>
+        <div style="margin-top:4px;"><strong>Navigation:</strong> Pick a <em>Quick View</em> above, enter an Issue/PR # or File path, or switch tabs — <strong>Contributors</strong>, <strong>Hotspots</strong>, <strong>Security</strong>, <strong>Triage</strong>, or <strong>Cypher</strong>.</div>
       </div>
     </div>
     <div class="card">
       <h3>Verdict &amp; Action Summary</h3>
-      <div id="verdict-reasons" class="muted">Enter an Issue/PR # or File above (press Enter), or pick a Quick View to run a targeted preflight.</div>
+      <div id="verdict-reasons" class="muted">Pick a Quick View above, or enter an Issue/PR # or File path and click Run Preflight.</div>
     </div>
     <div class="card">
       <h3>1. Conflict &amp; Duplicate Playbook</h3>
-      <div id="collisions-box" class="muted">-</div>
+      <div id="collisions-box" class="muted">Run a preflight above to check overlapping open PRs &amp; hunk ranges.</div>
     </div>
     <div class="card">
       <h3>2. Governance-Aware Reviewers</h3>
-      <div id="reviewers-box" class="muted">-</div>
+      <div id="reviewers-box" class="muted">Run a preflight above to see CODEOWNERS &amp; GOVERNANCE.md reviewers.</div>
     </div>
     <div class="card">
       <h3>3. Blast Radius, Callers, Tests &amp; Dead Code</h3>
-      <div id="blast-box" class="muted">-</div>
+      <div id="blast-box" class="muted">Run a preflight above to trace inbound workflows, callers &amp; tests.</div>
     </div>
     <div class="card">
       <h3>4. Relate SHORTEST 1 Lineage</h3>
-      <div id="lineage-box" class="muted">-</div>
+      <div id="lineage-box" class="muted">Run a preflight above to inspect multi-hop Cypher shortest paths.</div>
     </div>
   </div>
 
   <div class="pane" id="pane-people">
     <div class="card">
-      <h3>Contributor / My PRs</h3>
+      <h3>Contributors in This Repository</h3>
       <div style="display:flex;gap:6px;margin-bottom:8px;">
         <input id="author-input" list="dl-authors" type="text" placeholder="GitHub handle (<github-handle>)" style="flex:1">
         <datalist id="dl-authors"></datalist>
         <button class="primary" id="author-btn">Inspect</button>
       </div>
       <div id="author-chips" style="margin-bottom:6px;"></div>
-      <div id="author-header" class="muted">Pick a handle to see authored PRs, actionable conflict playbooks, reviewers &amp; adjacent open issues.</div>
+      <div id="author-header" class="muted">Click any contributor above to load their PRs, conflict playbooks &amp; ego-graph.</div>
     </div>
     <div class="card">
       <h3>Authored PRs &amp; Actionable Conflict Playbooks</h3>
-      <div id="author-prs" class="muted">-</div>
+      <div id="author-prs" class="muted">Select a contributor above to see their PRs and live overlaps.</div>
     </div>
     <div class="card">
-      <h3>Adjacent Open Issues (Files You Already Know)</h3>
-      <div id="author-adj" class="muted">-</div>
+      <h3>Adjacent Open Issues (Files They Already Know)</h3>
+      <div id="author-adj" class="muted">Select a contributor above to see unclaimed open issues on touched files.</div>
     </div>
     <div class="card">
       <h3>PRs Reviewed &amp; Authored Issues</h3>
-      <div id="author-other" class="muted">-</div>
+      <div id="author-other" class="muted">Select a contributor above to see review &amp; issue history.</div>
     </div>
   </div>
 
@@ -497,10 +502,13 @@ const COLORS = {
 
 const CARD_W = 196, CARD_H = 48;
 let activeDb = "";
+let activeRepoLabel = "";
+let catalogContributors = [];
+let lastInspectedAuthor = "";
 let layoutMode = "layered"; // "layered" | "force"
 let isolateMode = false;
 let forceAlpha = 0;
-let defaultStageSub = "Hover any card to trace full path to focus. Click a card to lock & isolate.";
+let defaultStageSub = "Click any card to lock & trace its full path. Drag canvas to pan.";
 
 const canvas = document.getElementById("graph-canvas");
 const ctx = canvas.getContext("2d");
@@ -762,7 +770,11 @@ function fitLockedPath() {
 function loadSubgraph(sub, bannerTitle, bannerSub) {
   selected = null; hovered = null; isolateMode = false;
   closeDrawer();
-  if (bannerTitle) document.getElementById("stage-title").textContent = bannerTitle;
+  if (bannerTitle) {
+    document.getElementById("stage-title").textContent = bannerTitle;
+    const cv = document.getElementById("ctx-view");
+    if (cv) cv.textContent = bannerTitle.length > 38 ? bannerTitle.slice(0, 36) + "…" : bannerTitle;
+  }
   if (bannerSub) defaultStageSub = bannerSub;
   updateStageSub();
   const rawNodes = (sub && sub.nodes) || [];
@@ -786,11 +798,18 @@ function setVerdict(verdict, elapsedMs) {
   }
 }
 
-function switchTab(name) {
+function switchTab(name, fromUserClick) {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
   document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + name));
+  if (fromUserClick) {
+    if (name === "people" && !lastInspectedAuthor && catalogContributors.length) {
+      inspectContributor(catalogContributors[0].login);
+    } else if (name === "security" && lastSecurityData && lastSecurityData.total_findings) {
+      loadSecurity("", true);
+    }
+  }
 }
-document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => switchTab(t.dataset.tab)));
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => switchTab(t.dataset.tab, true)));
 
 function makeTag(text, cls) {
   const s = document.createElement("span");
@@ -1253,6 +1272,7 @@ async function inspectContributor(login) {
     hdrAct.appendChild(makeAgentBriefButton("Copy Agent Brief (All Open PRs)", { mode: "contributor", login: data.login }));
     hdr.appendChild(hdrAct);
 
+    lastInspectedAuthor = data.login;
     setVerdict("@" + data.login.toUpperCase(), data.elapsed_ms);
     loadSubgraph(
       data.subgraph,
@@ -1466,7 +1486,8 @@ async function loadCatalog() {
     const chips = document.getElementById("author-chips");
     dlAuthors.textContent = "";
     chips.textContent = "";
-    (cat.contributors || []).forEach((c, idx) => {
+    catalogContributors = cat.contributors || [];
+    catalogContributors.forEach((c, idx) => {
       const opt = document.createElement("option");
       opt.value = c.login;
       opt.label = c.authored_prs + " PRs, " + c.reviewed_prs + " reviews" + (c.role ? " [" + c.role + "]" : "");
@@ -1500,13 +1521,16 @@ async function loadOverview() {
       activeDb = data.db_id;
     }
 
+    activeRepoLabel = data.repo || "Repository";
+    const cr = document.getElementById("ctx-repo");
+    if (cr) cr.textContent = "Repo: " + activeRepoLabel;
     document.getElementById("stats-pill").textContent =
       data.stats.total_nodes + " nodes · " + data.stats.total_edges + " edges";
     setVerdict("OVERVIEW", data.elapsed_ms);
     loadSubgraph(
       data.subgraph,
-      (data.repo || "Repository") + " — Overview",
-      "Layered view (zero overlap). Hover any card to spotlight connections; click to inspect."
+      activeRepoLabel + " — Overview",
+      "Click any card to lock & trace its full path. Drag canvas to pan."
     );
 
     const presetsEl = document.getElementById("presets");
@@ -1917,6 +1941,9 @@ window.addEventListener("mouseup", () => {
   panning = false; panMoved = false;
   canvas.style.cursor = "grab";
 });
+canvas.addEventListener("mouseleave", () => {
+  if (hovered) { hovered = null; needsRedraw = true; }
+});
 canvas.addEventListener("dblclick", (ev) => {
   const rect = canvas.getBoundingClientRect();
   const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
@@ -2111,11 +2138,14 @@ function draw() {
   if (!needsRedraw) { requestAnimationFrame(draw); return; }
   needsRedraw = false;
 
-  const spotlight = selected || hovered;
+  // Hovering NEVER dims the graph or switches paths — only explicit click/selection locks a path!
+  const spotlight = selected;
   const { litIds, litEdges } = computeFocusLineage(spotlight, nodes, edges);
   const isolated = !!(isolateMode && selected);
 
-  ctx.clearRect(0, 0, width, height);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.save();
   ctx.translate(panX, panY);
   ctx.scale(scale, scale);
@@ -2188,6 +2218,8 @@ function draw() {
 }
 
 function loadAllForActiveDb() {
+  lastInspectedAuthor = "";
+  catalogContributors = [];
   loadOverview();
   loadCatalog();
   loadHotspots();
