@@ -7,6 +7,7 @@ Stdlib-only so it runs cleanly in release.yml before dependencies are installed.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -59,6 +60,36 @@ def sync_versions(version: str, root: Path = ROOT) -> list[str]:
     if old_init is not None:
         init_py.write_text(new_init, encoding="utf-8")
         changes.append(f"src/contribeross/__init__.py: {old_init} -> {ver}")
+
+    server_json = root / "server.json"
+    try:
+        raw_srv = server_json.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw_srv = None
+    if raw_srv is not None:
+        payload = json.loads(raw_srv)
+        old_srv = payload.get("version")
+        updated = False
+        if old_srv != ver:
+            payload["version"] = ver
+            updated = True
+        for pkg in payload.get("packages", []):
+            if pkg.get("version") != ver:
+                pkg["version"] = ver
+                updated = True
+        if updated:
+            server_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            changes.append(f"server.json: {old_srv} -> {ver}")
+
+        mcp_name = payload.get("name", "")
+        if mcp_name:
+            try:
+                readme_txt = (root / "README.md").read_text(encoding="utf-8")
+            except FileNotFoundError:
+                readme_txt = ""
+            token = f"mcp-name: {mcp_name}"
+            if readme_txt and token not in readme_txt:
+                raise ValueError(f"README.md is missing required MCP ownership token {token!r}.")
 
     return changes
 
