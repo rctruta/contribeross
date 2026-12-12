@@ -1107,12 +1107,14 @@ def test_portfolio_data_contract_invariants(tmp_path: Path) -> None:
         assert "Showing latest " in html_doc
         assert "--issue: #ef4444;" in html_doc
         assert "--reviewer: #e2e8f0;" in html_doc
-        assert "function computeLineage(" in html_doc
-        assert "function lineagePathToOrigin(" in html_doc
+        assert "class ContriberossGraphViewer" in html_doc
+        assert "function computeFullPath(" in html_doc
+        assert "function computeOriginBreadcrumb(" in html_doc
 
-    # Verify single-repo Web UI also exposes full shortest-path lineage highlighting
+    # Verify single-repo Web UI shares the exact same unified SVG Graph Viewer engine
     from contribeross.web_ui import _WEB_UI_HTML
-    assert "function computeFocusLineage(" in _WEB_UI_HTML
+    assert "class ContriberossGraphViewer" in _WEB_UI_HTML
+    assert "function computeFullPath(" in _WEB_UI_HTML
 
 
 def test_cli_zero_args_quickstart_and_ui_target_resolution(tmp_path: Path) -> None:
@@ -1160,16 +1162,12 @@ def test_v022_regressions_verb_edges_selection_freeze_auto_port_and_consent(tmp_
     assert "OPENED" in edge_types
 
     html_doc = render_portfolio_html(rep)
-    assert "const spot = selected;" in html_doc
-    assert "const spot = hovered || selected;" not in html_doc
-    assert "const spotlight = selected;" in _WEB_UI_HTML
-    assert "const spotlight = hovered || selected;" not in _WEB_UI_HTML
-    assert 'addEventListener("mouseleave"' in html_doc
-    assert 'addEventListener("mouseleave"' in _WEB_UI_HTML
+    assert "<canvas" not in html_doc
+    assert "<canvas" not in _WEB_UI_HTML
+    assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in html_doc
+    assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in _WEB_UI_HTML
     assert 'id="context-bar"' in _WEB_UI_HTML
     assert "function focusCanvasNode(" in _WEB_UI_HTML
-    assert "function shortestPathToFocus(" in _WEB_UI_HTML
-    assert "function updateStageSub()" in _WEB_UI_HTML
 
     # 2. Auto-port fallback when default port is already in use + friendly error when explicit port is busy
     srv1 = create_ui_server(final_rl, port=0)
@@ -1226,12 +1224,13 @@ def test_overview_graph_connected_multi_hop_even_with_zero_open_prs(tmp_path: Pa
         assert ("File:src/engine.py", "Workflow:.github/workflows/ci.yml", "CALLED_BY") in edge_pairs
 
 
-def test_v024_ui_lock_isolation_hit_test_and_js_syntax(tmp_path: Path) -> None:
-    """Verify interactive Lock Bar, dimmed-node hit-test immunity, Isolate Path, and valid JS syntax in both UIs."""
+def test_v024_unified_svg_viewer_universal_path_and_js_syntax(tmp_path: Path) -> None:
+    """Verify unified SVG ContriberossGraphViewer, universal end-to-end path traversal, Sugiyama layout, and JS syntax."""
     import re
     import shutil
     import subprocess
 
+    from contribeross.graph_viewer import GRAPH_VIEWER_JS
     from contribeross.portfolio_html import render_portfolio_html
     from contribeross.profile import build_portfolio_report
     from contribeross.web_ui import _WEB_UI_HTML
@@ -1248,19 +1247,18 @@ def test_v024_ui_lock_isolation_hit_test_and_js_syntax(tmp_path: Path) -> None:
 
     p_html = render_portfolio_html(rep)
 
-    # Structural invariants in BOTH templates
+    # Structural invariants in BOTH templates (unified engine, zero hand-rolled canvas)
     for doc, name in [(p_html, "portfolio_html"), (_WEB_UI_HTML, "web_ui")]:
+        assert "<canvas" not in doc, f"{name} still has legacy canvas"
+        assert "class ContriberossGraphViewer" in doc, f"{name} missing unified viewer"
         assert "Isolate Path" in doc, f"{name} missing Isolate Path button"
         assert "Fit Path" in doc, f"{name} missing Fit Path button"
         assert "Unlock ×" in doc, f"{name} missing Unlock button"
-        assert "lock-badge" in doc, f"{name} missing visible LOCKED badge"
-        assert "function fitLockedPath()" in doc, f"{name} missing fitLockedPath"
-        assert "function toggleIsolate()" in doc, f"{name} missing toggleIsolate"
-        assert "function unlockSelection()" in doc, f"{name} missing unlockSelection"
-        assert "if (lockedLit && !lockedLit.has(n.id)) continue;" in doc, f"{name} missing dimmed-node immunity"
+        assert "gv-lock-badge" in doc, f"{name} missing visible LOCKED badge"
+        assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in doc, f"{name} missing CSS dimmed immunity"
     assert "REPORT.graph" not in p_html, "Stale REPORT.graph reference would crash sidebar focus"
 
-    # Syntax-check both embedded JS bundles with Node + behaviorally prove locked hitTest ignores dimmed nodes
+    # Syntax-check both embedded JS bundles with Node + behaviorally prove universal path + Sugiyama layout
     node_bin = shutil.which("node")
     if node_bin:
         for idx, doc in enumerate([p_html, _WEB_UI_HTML]):
@@ -1271,26 +1269,42 @@ def test_v024_ui_lock_isolation_hit_test_and_js_syntax(tmp_path: Path) -> None:
             res = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
             assert res.returncode == 0, f"JS syntax error in bundle {idx}: {res.stderr}"
 
-        # Behavioral execution test of computeLineage + locked hitTest immunity
-        m_lin = re.search(r"function computeLineage\(spot, edgeList\) \{[\s\S]*?\n\}", p_html)
-        m_hit = re.search(r"function hitTest\(wx, wy\) \{[\s\S]*?\n\}", p_html)
-        assert m_lin and m_hit
+        # Behavioral execution test of computeFullPath on a 5-column repo graph:
+        # Clicking ANY node in ANY column (col 0, 1, 2, 3, or 4) must light up the ENTIRE chain 0->1->2->3->4!
         harness = f"""
-const CARD_W = 222, CARD_H = 58;
-const author = {{ id: 'Person:alice', focus: true, x: 0, y: 0 }};
-const repoA = {{ id: 'Repo:org/a', x: 300, y: -100 }};
-const repoB = {{ id: 'Repo:org/b', x: 300, y: 100 }};
-const nodes = [author, repoA, repoB];
-const edges = [{{ src: author, dst: repoA, type: 'CONTRIBUTED' }}, {{ src: author, dst: repoB, type: 'CONTRIBUTED' }}];
-let selected = repoA;
-{m_lin.group(0)}
-{m_hit.group(0)}
-if (hitTest(300, 100) !== null) throw new Error('Dimmed node was hit while locked!');
-if (hitTest(300, -100) !== repoA) throw new Error('Lit node was NOT hit while locked!');
-if (hitTest(0, 0) !== author) throw new Error('Lit upstream origin was NOT hit while locked!');
-selected = null;
-if (hitTest(300, 100) !== repoB) throw new Error('Unlocked hitTest failed to hit node!');
-console.log('LOCKED_HITTEST_OK');
+{GRAPH_VIEWER_JS}
+const nodes = [
+  {{ id: 'Repo:r', column: 0, focus: true, title: 'r' }},
+  {{ id: 'Person:a', column: 1, title: 'a' }},
+  {{ id: 'Person:b', column: 1, title: 'b' }},
+  {{ id: 'PR:1', column: 2, title: '#1' }},
+  {{ id: 'PR:2', column: 2, title: '#2' }},
+  {{ id: 'File:x', column: 3, title: 'x.py' }},
+  {{ id: 'File:y', column: 3, title: 'y.py' }},
+  {{ id: 'Wf:ci', column: 4, title: 'ci.yml' }},
+];
+const edges = [
+  {{ source: 'Repo:r', target: 'Person:a', type: 'CONTRIBUTES' }},
+  {{ source: 'Repo:r', target: 'Person:b', type: 'CONTRIBUTES' }},
+  {{ source: 'Person:a', target: 'PR:1', type: 'OPENED' }},
+  {{ source: 'Person:b', target: 'PR:2', type: 'OPENED' }},
+  {{ source: 'PR:1', target: 'File:x', type: 'TOUCHES' }},
+  {{ source: 'PR:2', target: 'File:y', type: 'TOUCHES' }},
+  {{ source: 'File:x', target: 'Wf:ci', type: 'CALLED_BY' }},
+];
+const expectedChainA = ['Repo:r', 'Person:a', 'PR:1', 'File:x', 'Wf:ci'];
+for (const pick of ['Person:a', 'PR:1', 'File:x', 'Wf:ci']) {{
+  const {{ litNodes }} = computeFullPath(pick, nodes, edges);
+  for (const req of expectedChainA) {{
+    if (!litNodes.has(req)) throw new Error('Clicking ' + pick + ' missed ' + req);
+  }}
+  if (litNodes.has('Person:b') || litNodes.has('PR:2') || litNodes.has('File:y')) {{
+    throw new Error('Clicking ' + pick + ' leaked unrelated branch!');
+  }}
+}}
+const meta = computeSugiyamaLayout(nodes, edges);
+if (meta.length !== 5) throw new Error('Expected 5 columns, got ' + meta.length);
+console.log('UNIFIED_SVG_ENGINE_OK');
 """
         run = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True)
-        assert run.returncode == 0 and "LOCKED_HITTEST_OK" in run.stdout, run.stderr
+        assert run.returncode == 0 and "UNIFIED_SVG_ENGINE_OK" in run.stdout, run.stderr

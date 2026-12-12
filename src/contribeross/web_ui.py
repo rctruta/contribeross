@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from contribeross.graph import ContriberossGraph
+from contribeross.graph_viewer import GRAPH_VIEWER_CSS, GRAPH_VIEWER_JS
 from contribeross.handoff import (
     build_contributor_handoff,
     build_pr_handoff,
@@ -44,7 +45,7 @@ def parse_item_number(raw: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-_WEB_UI_HTML = r"""<!DOCTYPE html>
+_WEB_UI_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -152,52 +153,16 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 
   #stage {
     position: relative; width: 100%; height: 100%; overflow: hidden;
-    background:
-      radial-gradient(circle at 20% 20%, rgba(31,111,235,0.06), transparent 45%),
-      radial-gradient(circle at 80% 80%, rgba(163,113,247,0.05), transparent 45%),
-      var(--bg);
   }
-  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
-  canvas:active { cursor: grabbing; }
-
-  #stage-header {
-    position: absolute; left: 16px; top: 14px; max-width: calc(100% - 260px); z-index: 6;
-    background: rgba(15,21,33,0.94); backdrop-filter: blur(8px);
-    border: 1px solid var(--border); border-radius: 10px;
-    padding: 9px 14px; pointer-events: auto;
-  }
-  #stage-header.locked {
-    background: rgba(16,30,56,0.96); border-color: #388bfd;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.48);
-  }
-  #stage-title { font-size: 13px; font-weight: 700; color: var(--text); }
-  #stage-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
-  #lock-bar {
-    display: none; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 7px;
-  }
-  #lock-bar.active { display: flex; }
-  .lock-badge {
-    display: inline-flex; align-items: center;
-    padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 800; letter-spacing: 0.04em;
-    background: #1f6feb; color: #fff; flex-shrink: 0;
-  }
-  .hud-btn {
-    padding: 3px 8px; font-size: 11px; border-radius: 5px;
-    background: #1b2840; border: 1px solid #364d73; color: #e6edf3; cursor: pointer;
-  }
-  .hud-btn:hover { border-color: var(--accent); background: #243757; }
-  .hud-btn.active { background: #1f6feb; border-color: #58a6ff; color: #fff; }
-  .hud-btn.unlock { border-color: rgba(239,68,68,0.55); color: #fca5a5; }
-  .hud-btn.unlock:hover { background: rgba(239,68,68,0.2); border-color: #ef4444; color: #fff; }
-
+__GRAPH_VIEWER_CSS__
   #canvas-controls {
-    position: absolute; right: 16px; top: 14px;
+    position: absolute; right: 16px; top: 14px; z-index: 9;
     background: rgba(15,21,33,0.92); backdrop-filter: blur(8px);
     border: 1px solid var(--border); border-radius: 9px;
     padding: 5px; display: flex; align-items: center; gap: 4px;
   }
   #hud {
-    position: absolute; left: 16px; bottom: 14px;
+    position: absolute; left: 16px; bottom: 14px; z-index: 7;
     background: rgba(15,21,33,0.9); backdrop-filter: blur(8px);
     border: 1px solid var(--border); border-radius: 9px;
     padding: 6px 12px; font-size: 11px; color: var(--muted);
@@ -325,12 +290,6 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div id="stage">
-  <canvas id="graph-canvas"></canvas>
-  <div id="stage-header">
-    <div id="stage-title">Repository Overview</div>
-    <div id="stage-sub">Click any card to lock &amp; trace its path. Drag canvas to pan.</div>
-    <div id="lock-bar"></div>
-  </div>
   <div id="canvas-controls">
     <button class="sm active-mode" id="mode-layered" title="Clean left-to-right layered cards (zero overlap)">Layered</button>
     <button class="sm" id="mode-force" title="Cooled force-directed graph">Force</button>
@@ -490,6 +449,8 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
 </aside>
 
 <script>
+__GRAPH_VIEWER_JS__
+
 const COLORS = {
   File: "#38bdf8",
   PullRequest: "#a855f7",
@@ -500,132 +461,11 @@ const COLORS = {
   Repo: "#94a3b8",
 };
 
-const CARD_W = 196, CARD_H = 48;
 let activeDb = "";
 let activeRepoLabel = "";
 let catalogContributors = [];
 let lastInspectedAuthor = "";
 let layoutMode = "layered"; // "layered" | "force"
-let isolateMode = false;
-let forceAlpha = 0;
-let defaultStageSub = "Click any card to lock & trace its full path. Drag canvas to pan.";
-
-const canvas = document.getElementById("graph-canvas");
-const ctx = canvas.getContext("2d");
-let width = 800, height = 600, dpr = window.devicePixelRatio || 1;
-let scale = 1, panX = 0, panY = 0;
-let nodes = [], edges = [], colMeta = [];
-let dragCandidate = null, dragging = null, dragMoved = false, dragStartX = 0, dragStartY = 0, dragOffX = 0, dragOffY = 0;
-let selected = null, hovered = null, panning = false, panMoved = false, lastX = 0, lastY = 0;
-let needsRedraw = true;
-
-function updateStageSub() {
-  const hdr = document.getElementById("stage-header");
-  const el = document.getElementById("stage-sub");
-  const bar = document.getElementById("lock-bar");
-  if (!el || !bar || !hdr) return;
-  bar.textContent = "";
-  if (selected) {
-    hdr.classList.add("locked");
-    bar.classList.add("active");
-    el.textContent = "Dimmed cards are frozen so you can pan freely · Drag any lit card to adjust";
-
-    const badge = document.createElement("span");
-    badge.className = "lock-badge";
-    badge.textContent = "LOCKED";
-    bar.appendChild(badge);
-
-    const ttl = document.createElement("span");
-    ttl.style.fontWeight = "600";
-    ttl.style.fontSize = "11.5px";
-    ttl.style.color = "#eef2f8";
-    ttl.textContent = String(selected.title || "").slice(0, 34);
-    bar.appendChild(ttl);
-
-    const isoBtn = document.createElement("button");
-    isoBtn.type = "button";
-    isoBtn.className = "hud-btn" + (isolateMode ? " active" : "");
-    isoBtn.textContent = isolateMode ? "Isolated ✓" : "Isolate Path";
-    isoBtn.title = "Hide unrelated cards and center only this path";
-    isoBtn.addEventListener("click", (ev) => { ev.stopPropagation(); toggleIsolate(); });
-    bar.appendChild(isoBtn);
-
-    const fitBtn = document.createElement("button");
-    fitBtn.type = "button";
-    fitBtn.className = "hud-btn";
-    fitBtn.textContent = "Fit Path";
-    fitBtn.title = "Zoom to frame the entire highlighted path";
-    fitBtn.addEventListener("click", (ev) => { ev.stopPropagation(); fitLockedPath(); });
-    bar.appendChild(fitBtn);
-
-    const unBtn = document.createElement("button");
-    unBtn.type = "button";
-    unBtn.className = "hud-btn unlock";
-    unBtn.textContent = "Unlock ×";
-    unBtn.title = "Unlock path (Esc)";
-    unBtn.addEventListener("click", (ev) => { ev.stopPropagation(); unlockSelection(); });
-    bar.appendChild(unBtn);
-  } else {
-    hdr.classList.remove("locked");
-    bar.classList.remove("active");
-    el.textContent = defaultStageSub;
-  }
-}
-
-function lockNode(target, opts) {
-  if (!target) return;
-  const o = opts || {};
-  selected = target;
-  hovered = null;
-  showDrawer(target);
-  if (isolateMode) {
-    applyLayeredLayout();
-  } else if (o.fit) {
-    fitLockedPath();
-  }
-  updateStageSub();
-  needsRedraw = true;
-}
-
-function unlockSelection() {
-  const wasIso = isolateMode;
-  selected = null;
-  hovered = null;
-  isolateMode = false;
-  closeDrawer();
-  if (wasIso) {
-    if (layoutMode === "layered") applyLayeredLayout();
-    else startForceLayout();
-  }
-  updateStageSub();
-  needsRedraw = true;
-}
-
-function toggleIsolate() {
-  if (!selected) return;
-  isolateMode = !isolateMode;
-  if (isolateMode || layoutMode === "layered") applyLayeredLayout();
-  else startForceLayout();
-  updateStageSub();
-  needsRedraw = true;
-}
-
-function focusCanvasNode(matchFn) {
-  const target = nodes.find(matchFn);
-  if (!target) return false;
-  lockNode(target, { fit: true });
-  return true;
-}
-
-function resize() {
-  const rect = canvas.parentElement.getBoundingClientRect();
-  width = rect.width; height = rect.height;
-  canvas.width = width * dpr; canvas.height = height * dpr;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  needsRedraw = true;
-}
-resize();
-window.addEventListener("resize", resize);
 
 function apiUrl(path, paramsObj) {
   const params = new URLSearchParams();
@@ -667,123 +507,64 @@ function inferColumnHeading(list) {
   return "";
 }
 
-function layoutNodeList(listToPlace) {
-  const cols = new Map();
-  listToPlace.forEach((n) => {
-    const c = defaultColumnFor(n);
-    if (!cols.has(c)) cols.set(c, []);
-    cols.get(c).push(n);
-  });
-  const colKeys = Array.from(cols.keys()).sort((a, b) => a - b);
-  const MAX_ROWS = 7;
-  const subGapX = CARD_W + 30;
-  const colGapX = 112;
-  const rowGapY = CARD_H + 22;
-  colMeta = [];
-  let cursorX = 0;
+const viewer = new ContriberossGraphViewer(document.getElementById("stage"), {
+  cardW: 208,
+  cardH: 52,
+  maxRows: 10,
+  colGapX: 118,
+  padTop: 78,
+  padBottom: 58,
+  padX: 48,
+  colHeadingFn: (_ck, list) => inferColumnHeading(list),
+  onSelect: (node, info) => showDrawer(node, info.path),
+  onUnlock: () => closeDrawer(),
+});
 
-  colKeys.forEach((ck) => {
-    const list = cols.get(ck);
-    list.sort((a, b) => (b.focus ? 1 : 0) - (a.focus ? 1 : 0) || String(a.title).localeCompare(String(b.title)));
-    const subCols = Math.max(1, Math.ceil(list.length / MAX_ROWS));
-    const perSub = Math.ceil(list.length / subCols);
-    const groupW = (subCols - 1) * subGapX + CARD_W;
-    const groupStartX = cursorX + CARD_W / 2;
-    colMeta.push({ cx: cursorX + groupW / 2, label: inferColumnHeading(list) });
-
-    list.forEach((n, idx) => {
-      const sc = Math.floor(idx / perSub);
-      const ri = idx % perSub;
-      const rowsInSub = Math.min(perSub, list.length - sc * perSub);
-      const totalH = (rowsInSub - 1) * rowGapY;
-      n.x = groupStartX + sc * subGapX;
-      n.y = ri * rowGapY - totalH / 2;
-      n.vx = 0; n.vy = 0;
-    });
-    cursorX += groupW + colGapX;
-  });
+function focusCanvasNode(matchFn) {
+  const target = viewer.nodes.find(matchFn);
+  if (!target) return false;
+  return viewer.selectNode(target.id, { fit: true });
 }
 
-function applyLayeredLayout() {
-  if (isolateMode && selected) {
-    const { litIds } = computeFocusLineage(selected, nodes, edges);
-    const subset = nodes.filter((n) => litIds.has(n.id));
-    layoutNodeList(subset);
-    forceAlpha = 0;
-    fitNodesToView(subset);
-    return;
-  }
-  layoutNodeList(nodes);
-  forceAlpha = 0;
-  fitNodesToView(nodes);
+function nodeAccentFor(n) {
+  if (n.collision) return "#ef4444";
+  if (n.category === "test") return "#10b981";
+  return COLORS[n.label] || "#38bdf8";
 }
 
-function startForceLayout() {
-  isolateMode = false;
-  const r = Math.max(180, nodes.length * 14);
-  nodes.forEach((n, i) => {
-    const angle = (i / Math.max(1, nodes.length)) * Math.PI * 2;
-    n.x = Math.cos(angle) * r;
-    n.y = Math.sin(angle) * r;
-    n.vx = 0; n.vy = 0;
-  });
-  forceAlpha = 1.0;
-  updateStageSub();
-  needsRedraw = true;
-}
-
-function fitNodesToView(targetNodes) {
-  const list = (targetNodes && targetNodes.length) ? targetNodes : nodes;
-  if (!list.length) { scale = 1; panX = width / 2; panY = height / 2; needsRedraw = true; return; }
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  list.forEach((n) => {
-    minX = Math.min(minX, n.x - CARD_W / 2);
-    maxX = Math.max(maxX, n.x + CARD_W / 2);
-    minY = Math.min(minY, n.y - CARD_H / 2 - 28);
-    maxY = Math.max(maxY, n.y + CARD_H / 2);
-  });
-  const padX = 76, padTop = 112, padBottom = 68;
-  const boxW = Math.max(200, maxX - minX);
-  const boxH = Math.max(120, maxY - minY);
-  const sx = Math.max(180, width - padX * 2) / boxW;
-  const sy = Math.max(160, height - padTop - padBottom) / boxH;
-  scale = Math.max(0.32, Math.min(1.12, Math.min(sx, sy)));
-  const cx = (minX + maxX) / 2;
-  const cy = (minY + maxY) / 2;
-  panX = width / 2 - cx * scale;
-  panY = (padTop + (height - padTop - padBottom) / 2) - cy * scale;
-  needsRedraw = true;
-}
-
-function fitToView() {
-  if (isolateMode && selected) fitLockedPath();
-  else fitNodesToView(nodes);
-}
-
-function fitLockedPath() {
-  if (!selected) { fitNodesToView(nodes); return; }
-  const { litIds } = computeFocusLineage(selected, nodes, edges);
-  const subset = nodes.filter((n) => litIds.has(n.id));
-  fitNodesToView(subset.length ? subset : [selected]);
+function nodeBadgeFor(n) {
+  const parts = [String(n.label || "").toUpperCase()];
+  if (n.state) parts.push(String(n.state).toUpperCase());
+  if (n.risk) parts.push(n.risk + " RISK");
+  if (n.governance_role) parts.push(String(n.governance_role).toUpperCase());
+  return parts.join(" · ");
 }
 
 function loadSubgraph(sub, bannerTitle, bannerSub) {
-  selected = null; hovered = null; isolateMode = false;
   closeDrawer();
   if (bannerTitle) {
-    document.getElementById("stage-title").textContent = bannerTitle;
     const cv = document.getElementById("ctx-view");
     if (cv) cv.textContent = bannerTitle.length > 38 ? bannerTitle.slice(0, 36) + "…" : bannerTitle;
   }
-  if (bannerSub) defaultStageSub = bannerSub;
-  updateStageSub();
   const rawNodes = (sub && sub.nodes) || [];
   const rawEdges = (sub && sub.edges) || [];
-  nodes = rawNodes.map((n) => ({ ...n, x: 0, y: 0, vx: 0, vy: 0 }));
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  edges = rawEdges.map((e) => ({ ...e, src: byId.get(e.source), dst: byId.get(e.target) })).filter((e) => e.src && e.dst);
-  if (layoutMode === "layered") applyLayeredLayout();
-  else startForceLayout();
+  const styledNodes = rawNodes.map((n) => Object.assign({}, n, {
+    column: defaultColumnFor(n),
+    accent: nodeAccentFor(n),
+    badge: nodeBadgeFor(n),
+  }));
+  const nodeById = new Map(styledNodes.map((n) => [n.id, n]));
+  const styledEdges = rawEdges
+    .filter((e) => nodeById.has(e.source) && nodeById.has(e.target))
+    .map((e) => {
+      const src = nodeById.get(e.source), dst = nodeById.get(e.target);
+      const isConflict = !!(src.collision || dst.collision || String(e.type || "").startsWith("+"));
+      return Object.assign({}, e, {
+        accent: isConflict ? "#ef4444" : (e.type === "TESTS" ? "#10b981" : null),
+      });
+    });
+  viewer.state.layout = layoutMode;
+  viewer.setData(styledNodes, styledEdges, { bannerTitle: bannerTitle || "", bannerSub: bannerSub || "" });
 }
 
 function setVerdict(verdict, elapsedMs) {
@@ -1592,41 +1373,15 @@ async function loadTriage() {
 function closeDrawer() {
   document.getElementById("node-drawer").classList.remove("open");
 }
-document.getElementById("drawer-close").addEventListener("click", unlockSelection);
+document.getElementById("drawer-close").addEventListener("click", () => viewer.unlock());
 
-function shortestPathToFocus(target, nodeList, edgeList) {
-  if (!target || target.focus) return [];
-  const anchors = new Set(nodeList.filter((n) => n.focus).map((n) => n.id));
-  if (!anchors.size) return [];
-  const parent = new Map([[target.id, null]]);
-  const q = [target];
-  let hit = null;
-  while (q.length) {
-    const cur = q.shift();
-    if (anchors.has(cur.id)) { hit = cur; break; }
-    for (const e of edgeList) {
-      const nxt = e.src === cur ? e.dst : (e.dst === cur ? e.src : null);
-      if (nxt && !parent.has(nxt.id)) {
-        parent.set(nxt.id, cur);
-        q.push(nxt);
-      }
-    }
-  }
-  if (!hit) return [];
-  const chain = [];
-  let cur = hit;
-  while (cur) { chain.push(cur); cur = parent.get(cur.id); }
-  return chain;
-}
-
-function showDrawer(n) {
+function showDrawer(n, pathNodes) {
   const drawer = document.getElementById("node-drawer");
   document.getElementById("drawer-title").textContent = n.label + " — " + n.title;
   const body = document.getElementById("drawer-body");
   body.textContent = "";
 
-  const pathNodes = shortestPathToFocus(n, nodes, edges);
-  if (pathNodes.length > 1) {
+  if (pathNodes && pathNodes.length > 1) {
     const lp = document.createElement("div");
     lp.className = "muted";
     lp.style.marginBottom = "6px";
@@ -1671,7 +1426,7 @@ function showDrawer(n) {
   }
   body.appendChild(actions);
 
-  const rels = edges.filter((e) => e.src === n || e.dst === n);
+  const rels = viewer.edges.filter((e) => e.source === n.id || e.target === n.id);
   const meta = document.createElement("div");
   meta.className = "muted";
   const extras = [];
@@ -1683,14 +1438,16 @@ function showDrawer(n) {
   body.appendChild(meta);
 
   rels.slice(0, 10).forEach((e) => {
-    const other = e.src === n ? e.dst : e.src;
-    const arrow = e.src === n ? " —[" + e.type + "]→ " : " ←[" + e.type + "]— ";
+    const otherId = e.source === n.id ? e.target : e.source;
+    const other = viewer.nodeById.get(otherId);
+    if (!other) return;
+    const arrow = e.source === n.id ? " —[" + e.type + "]→ " : " ←[" + e.type + "]— ";
     const row = document.createElement("div");
     row.className = "item clickable";
     row.style.padding = "4px 4px";
     row.appendChild(makeTag(other.label, "muted"));
     row.appendChild(document.createTextNode(arrow + other.title));
-    row.addEventListener("click", () => lockNode(other, { fit: false }));
+    row.addEventListener("click", () => viewer.selectNode(other.id, { fit: false }));
     body.appendChild(row);
   });
 
@@ -1842,17 +1599,17 @@ document.getElementById("mode-layered").addEventListener("click", () => {
   layoutMode = "layered";
   document.getElementById("mode-layered").classList.add("active-mode");
   document.getElementById("mode-force").classList.remove("active-mode");
-  applyLayeredLayout();
+  viewer.setLayout("layered");
 });
 document.getElementById("mode-force").addEventListener("click", () => {
   layoutMode = "force";
   document.getElementById("mode-force").classList.add("active-mode");
   document.getElementById("mode-layered").classList.remove("active-mode");
-  startForceLayout();
+  viewer.setLayout("force");
 });
-document.getElementById("btn-fit").addEventListener("click", fitToView);
-document.getElementById("btn-zoom-in").addEventListener("click", () => { scale = Math.min(2.5, scale * 1.18); needsRedraw = true; });
-document.getElementById("btn-zoom-out").addEventListener("click", () => { scale = Math.max(0.25, scale / 1.18); needsRedraw = true; });
+document.getElementById("btn-fit").addEventListener("click", () => viewer.fitToView());
+document.getElementById("btn-zoom-in").addEventListener("click", () => viewer.zoomBy(1.2));
+document.getElementById("btn-zoom-out").addEventListener("click", () => viewer.zoomBy(0.83));
 
 document.getElementById("cypher-btn").addEventListener("click", async () => {
   const cypher = document.getElementById("cypher-input").value;
@@ -1871,352 +1628,6 @@ document.getElementById("cypher-btn").addEventListener("click", async () => {
   }
 });
 
-function toWorld(cx, cy) { return { x: (cx - panX) / scale, y: (cy - panY) / scale }; }
-function pickNode(wx, wy) {
-  const lockedLit = selected ? computeFocusLineage(selected, nodes, edges).litIds : null;
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    const n = nodes[i];
-    if (lockedLit && !lockedLit.has(n.id)) continue;
-    if (wx >= n.x - CARD_W / 2 && wx <= n.x + CARD_W / 2 && wy >= n.y - CARD_H / 2 && wy <= n.y + CARD_H / 2) {
-      return n;
-    }
-  }
-  return null;
-}
-
-canvas.addEventListener("mousedown", (ev) => {
-  const rect = canvas.getBoundingClientRect();
-  const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-  const hit = pickNode(w.x, w.y);
-  lastX = ev.clientX; lastY = ev.clientY;
-  dragStartX = ev.clientX; dragStartY = ev.clientY;
-  panMoved = false; dragMoved = false;
-  if (hit) {
-    dragCandidate = hit;
-    dragOffX = hit.x - w.x;
-    dragOffY = hit.y - w.y;
-  } else {
-    dragCandidate = null;
-    panning = true;
-    canvas.style.cursor = "grabbing";
-  }
-});
-canvas.addEventListener("mousemove", (ev) => {
-  if (dragCandidate || dragging || panning) return;
-  const rect = canvas.getBoundingClientRect();
-  const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-  const hit = pickNode(w.x, w.y);
-  canvas.style.cursor = hit ? "pointer" : "grab";
-  if (!selected && hit !== hovered) {
-    hovered = hit;
-    needsRedraw = true;
-  }
-});
-window.addEventListener("mousemove", (ev) => {
-  if (dragCandidate) {
-    if (!dragMoved && Math.hypot(ev.clientX - dragStartX, ev.clientY - dragStartY) > 5) {
-      dragMoved = true;
-      dragging = dragCandidate;
-    }
-    if (dragging) {
-      const rect = canvas.getBoundingClientRect();
-      const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-      dragging.x = w.x + dragOffX; dragging.y = w.y + dragOffY;
-      dragging.vx = 0; dragging.vy = 0;
-      needsRedraw = true;
-    }
-  } else if (panning) {
-    const dx = ev.clientX - lastX, dy = ev.clientY - lastY;
-    if (Math.hypot(dx, dy) > 2) panMoved = true;
-    panX += dx; panY += dy;
-    lastX = ev.clientX; lastY = ev.clientY;
-    needsRedraw = true;
-  }
-});
-window.addEventListener("mouseup", () => {
-  if (dragCandidate && !dragMoved) {
-    lockNode(dragCandidate, { fit: false });
-  }
-  dragCandidate = null; dragging = null; dragMoved = false;
-  panning = false; panMoved = false;
-  canvas.style.cursor = "grab";
-});
-canvas.addEventListener("mouseleave", () => {
-  if (hovered) { hovered = null; needsRedraw = true; }
-});
-canvas.addEventListener("dblclick", (ev) => {
-  const rect = canvas.getBoundingClientRect();
-  const w = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-  if (!pickNode(w.x, w.y) && selected) {
-    unlockSelection();
-  }
-});
-window.addEventListener("keydown", (ev) => {
-  if (document.activeElement && (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "TEXTAREA")) return;
-  if (ev.key === "+" || ev.key === "=") { scale = Math.min(2.5, scale * 1.18); needsRedraw = true; }
-  else if (ev.key === "-") { scale = Math.max(0.25, scale * 0.85); needsRedraw = true; }
-  else if (ev.key === "0") { fitToView(); }
-  else if (ev.key === "Escape" && selected) { unlockSelection(); }
-});
-canvas.addEventListener("wheel", (ev) => {
-  ev.preventDefault();
-  const rect = canvas.getBoundingClientRect();
-  const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
-  const factor = ev.deltaY < 0 ? 1.1 : 0.9;
-  const nextScale = Math.max(0.25, Math.min(2.5, scale * factor));
-  panX = mx - (mx - panX) * (nextScale / scale);
-  panY = my - (my - panY) * (nextScale / scale);
-  scale = nextScale;
-  needsRedraw = true;
-}, { passive: false });
-
-function roundRectPath(x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + w - r, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-  ctx.lineTo(x + w, y + h - r);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-  ctx.lineTo(x + r, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-  ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
-  ctx.closePath();
-}
-
-function stepForce() {
-  if (layoutMode !== "force" || isolateMode || forceAlpha < 0.015) return;
-  for (let i = 0; i < nodes.length; i++) {
-    for (let j = i + 1; j < nodes.length; j++) {
-      const a = nodes[i], b = nodes[j];
-      const dx = b.x - a.x, dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const minD = 220;
-      const rep = (dist < minD ? 36000 : 12000) / (dist * dist);
-      const fx = (dx / dist) * rep * forceAlpha, fy = (dy / dist) * rep * forceAlpha;
-      a.vx -= fx; a.vy -= fy; b.vx += fx; b.vy += fy;
-    }
-  }
-  for (const e of edges) {
-    const dx = e.dst.x - e.src.x, dy = e.dst.y - e.src.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    const force = (dist - 240) * 0.025 * forceAlpha;
-    const fx = (dx / dist) * force, fy = (dy / dist) * force;
-    e.src.vx += fx; e.src.vy += fy; e.dst.vx -= fx; e.dst.vy -= fy;
-  }
-  for (const n of nodes) {
-    if (n === dragging) continue;
-    n.vx += (0 - n.x) * 0.006 * forceAlpha;
-    n.vy += (0 - n.y) * 0.006 * forceAlpha;
-    n.vx *= 0.78; n.vy *= 0.78;
-    n.x += n.vx; n.y += n.vy;
-  }
-  forceAlpha *= 0.965;
-  needsRedraw = true;
-  if (forceAlpha < 0.015) fitToView();
-}
-
-function computeFocusLineage(spotlight, nodeList, edgeList) {
-  const litIds = new Set();
-  const litEdges = new Set();
-  if (!spotlight) return { litIds, litEdges };
-  litIds.add(spotlight.id);
-
-  // Always include immediate 1-hop neighbors
-  edgeList.forEach((e) => {
-    if (e.src === spotlight) { litIds.add(e.dst.id); litEdges.add(e); }
-    else if (e.dst === spotlight) { litIds.add(e.src.id); litEdges.add(e); }
-  });
-
-  // Also trace ALL shortest paths back to every focus anchor node (zero cycle explosion)
-  const anchors = nodeList.filter((n) => n.focus && n.id !== spotlight.id);
-  if (!anchors.length) return { litIds, litEdges };
-
-  const dist = new Map([[spotlight.id, 0]]);
-  const queue = [spotlight];
-  while (queue.length) {
-    const cur = queue.shift();
-    const d = dist.get(cur.id);
-    edgeList.forEach((e) => {
-      const nxt = e.src === cur ? e.dst : (e.dst === cur ? e.src : null);
-      if (nxt && !dist.has(nxt.id)) {
-        dist.set(nxt.id, d + 1);
-        queue.push(nxt);
-      }
-    });
-  }
-
-  const backVisited = new Set();
-  const backQueue = [];
-  anchors.forEach((a) => {
-    if (dist.has(a.id)) {
-      litIds.add(a.id);
-      backVisited.add(a.id);
-      backQueue.push(a);
-    }
-  });
-  while (backQueue.length) {
-    const cur = backQueue.shift();
-    const d = dist.get(cur.id);
-    if (!d) continue;
-    edgeList.forEach((e) => {
-      const prev = e.src === cur ? e.dst : (e.dst === cur ? e.src : null);
-      if (prev && dist.get(prev.id) === d - 1) {
-        litEdges.add(e);
-        litIds.add(prev.id);
-        if (!backVisited.has(prev.id)) {
-          backVisited.add(prev.id);
-          backQueue.push(prev);
-        }
-      }
-    });
-  }
-
-  return { litIds, litEdges };
-}
-
-function drawEdgeCurve(e, isLit, hasSpot) {
-  const sx = e.src.x + (e.dst.x >= e.src.x ? CARD_W / 2 : -CARD_W / 2);
-  const sy = e.src.y;
-  const tx = e.dst.x + (e.dst.x >= e.src.x ? -CARD_W / 2 : CARD_W / 2);
-  const ty = e.dst.y;
-  const midX = (sx + tx) / 2;
-
-  ctx.beginPath();
-  ctx.moveTo(sx, sy);
-  ctx.bezierCurveTo(midX, sy, midX, ty, tx, ty);
-  const isConflictEdge = e.src.collision || e.dst.collision || e.type.startsWith("+");
-  ctx.strokeStyle = isConflictEdge ? "#ef4444" : (e.type === "TESTS" ? "#10b981" : "#4b6187");
-  ctx.lineWidth = (isLit && hasSpot) ? 2.2 : 1.35;
-  ctx.stroke();
-
-  if (isLit) {
-    const angle = Math.atan2(ty - sy, tx - midX);
-    const ah = 6.5;
-    ctx.beginPath();
-    ctx.moveTo(tx, ty);
-    ctx.lineTo(tx - ah * Math.cos(angle - 0.45), ty - ah * Math.sin(angle - 0.45));
-    ctx.lineTo(tx - ah * Math.cos(angle + 0.45), ty - ah * Math.sin(angle + 0.45));
-    ctx.closePath();
-    ctx.fillStyle = ctx.strokeStyle;
-    ctx.fill();
-  }
-}
-
-function drawNodeCard(n) {
-  const x = n.x - CARD_W / 2, y = n.y - CARD_H / 2;
-  const accent = n.collision ? "#ef4444" : (n.category === "test" ? "#10b981" : (COLORS[n.label] || "#38bdf8"));
-
-  roundRectPath(x, y, CARD_W, CARD_H, 8);
-  ctx.fillStyle = (n === selected || (!selected && n === hovered)) ? "#1b263b" : "#131b2a";
-  ctx.fill();
-  ctx.lineWidth = (n.focus || n === selected || (!selected && n === hovered)) ? 2.1 : 1.0;
-  ctx.strokeStyle = (n === selected || (!selected && n === hovered)) ? "#ffffff" : (n.focus ? accent : "#2a3954");
-  ctx.stroke();
-
-  roundRectPath(x, y, 5, CARD_H, 3);
-  ctx.fillStyle = accent;
-  ctx.fill();
-
-  ctx.font = "700 9.5px -apple-system, sans-serif";
-  ctx.fillStyle = accent;
-  const badgeParts = [n.label.toUpperCase()];
-  if (n.state) badgeParts.push(String(n.state).toUpperCase());
-  if (n.risk) badgeParts.push(n.risk + " RISK");
-  if (n.governance_role) badgeParts.push(String(n.governance_role).toUpperCase());
-  ctx.fillText(badgeParts.join(" · ").slice(0, 28), x + 13, y + 16);
-
-  ctx.font = "600 11.5px -apple-system, sans-serif";
-  ctx.fillStyle = "#eef2f8";
-  const cleanTitle = String(n.title || "");
-  const shown = cleanTitle.length > 26 ? cleanTitle.slice(0, 24) + "…" : cleanTitle;
-  ctx.fillText(shown, x + 13, y + 34);
-}
-
-function draw() {
-  if (layoutMode === "force" && !isolateMode && forceAlpha >= 0.015) stepForce();
-  if (!needsRedraw) { requestAnimationFrame(draw); return; }
-  needsRedraw = false;
-
-  // Hovering NEVER dims the graph or switches paths — only explicit click/selection locks a path!
-  const spotlight = selected;
-  const { litIds, litEdges } = computeFocusLineage(spotlight, nodes, edges);
-  const isolated = !!(isolateMode && selected);
-
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.save();
-  ctx.translate(panX, panY);
-  ctx.scale(scale, scale);
-
-  const visibleNodes = isolated ? nodes.filter((n) => litIds.has(n.id)) : nodes;
-  if ((layoutMode === "layered" || isolated) && visibleNodes.length && colMeta.length) {
-    let topY = Infinity;
-    visibleNodes.forEach((n) => { topY = Math.min(topY, n.y - CARD_H / 2); });
-    ctx.globalAlpha = 1.0;
-    ctx.font = "700 10.5px -apple-system, sans-serif";
-    ctx.fillStyle = "rgba(139,156,182,0.85)";
-    ctx.textAlign = "center";
-    colMeta.forEach((m) => {
-      if (m.label) ctx.fillText(m.label, m.cx, topY - 16);
-    });
-    ctx.textAlign = "left";
-  }
-
-  // Pass 1: Dimmed background edges & nodes (hidden when isolated!)
-  if (spotlight && !isolated) {
-    ctx.globalAlpha = 0.07;
-    for (const e of edges) { if (!litEdges.has(e)) drawEdgeCurve(e, false, true); }
-    ctx.globalAlpha = 0.09;
-    for (const n of nodes) { if (!litIds.has(n.id)) drawNodeCard(n); }
-  }
-
-  // Pass 2: Lit edges
-  ctx.globalAlpha = 0.94;
-  for (const e of edges) {
-    const isLit = !spotlight || litEdges.has(e);
-    if (isLit) drawEdgeCurve(e, true, !!spotlight);
-  }
-
-  // Pass 3: Lit cards
-  ctx.globalAlpha = 1.0;
-  for (const n of nodes) {
-    const isLit = !spotlight || litIds.has(n.id);
-    if (isLit) drawNodeCard(n);
-  }
-
-  // Pass 4: Edge label pills rendered ON TOP of everything
-  ctx.globalAlpha = 1.0;
-  for (const e of edges) {
-    const isLit = !spotlight || litEdges.has(e);
-    if (!isLit) continue;
-    if (!spotlight && edges.length > 22) continue;
-    const sx = e.src.x + (e.dst.x >= e.src.x ? CARD_W / 2 : -CARD_W / 2);
-    const sy = e.src.y;
-    const tx = e.dst.x + (e.dst.x >= e.src.x ? -CARD_W / 2 : CARD_W / 2);
-    const ty = e.dst.y;
-    const lx = (sx + tx) / 2, ly = (sy + ty) / 2;
-    const isConflictEdge = e.src.collision || e.dst.collision || e.type.startsWith("+");
-    ctx.font = "700 9.5px -apple-system, sans-serif";
-    const tw = ctx.measureText(e.type).width + 10;
-    roundRectPath(lx - tw / 2, ly - 8.5, tw, 17, 4);
-    ctx.fillStyle = "#0f1521";
-    ctx.fill();
-    ctx.strokeStyle = isConflictEdge ? "#ef4444" : "rgba(88,166,255,0.55)";
-    ctx.lineWidth = 1.0;
-    ctx.stroke();
-    ctx.fillStyle = isConflictEdge ? "#ff9b95" : "#dce6f5";
-    ctx.textAlign = "center";
-    ctx.fillText(e.type, lx, ly + 3.2);
-    ctx.textAlign = "left";
-  }
-
-  ctx.globalAlpha = 1.0;
-  ctx.restore();
-  requestAnimationFrame(draw);
-}
-
 function loadAllForActiveDb() {
   lastInspectedAuthor = "";
   catalogContributors = [];
@@ -2227,12 +1638,15 @@ function loadAllForActiveDb() {
   loadTriage();
 }
 
-draw();
 loadAllForActiveDb();
 </script>
 </body>
 </html>
 """
+
+_WEB_UI_HTML = _WEB_UI_HTML_TEMPLATE.replace("__GRAPH_VIEWER_CSS__", GRAPH_VIEWER_CSS).replace(
+    "__GRAPH_VIEWER_JS__", GRAPH_VIEWER_JS
+)
 
 
 def _detect_presets(graph: ContriberossGraph) -> list[dict[str, Any]]:
