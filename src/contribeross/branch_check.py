@@ -189,6 +189,7 @@ def check_local_branch(
     *,
     branch: str = "",
     base_ref: str = "",
+    exclude_pr: int | None = None,
 ) -> BranchCheckReport:
     """Compare local branch changed files + hunk line ranges against open PRs in a Relate graph."""
     t0 = time.perf_counter()
@@ -211,7 +212,16 @@ def check_local_branch(
             has_conflicts=False,
         )
 
-    rep: PreflightReport = run_preflight(graph, target_files=changed_files)
+    effective_exclude = exclude_pr
+    if effective_exclude is None and branch and branch not in ("main", "master", "HEAD"):
+        own_pr = graph.execute(
+            "MATCH (p:PullRequest {state: 'open'}) WHERE coalesce(p.head_ref, '') = $br RETURN p.number AS n LIMIT 1",
+            {"br": branch},
+        )
+        if own_pr and own_pr[0].get("n") is not None:
+            effective_exclude = int(own_pr[0]["n"])
+
+    rep: PreflightReport = run_preflight(graph, target_files=changed_files, exclude_pr=effective_exclude)
     conflicts: list[BranchConflictSummary] = []
 
     for hit in rep.collisions:
@@ -286,7 +296,7 @@ def check_local_branch(
             "login": r.login,
             "governance_role": r.governance_role,
             "is_codeowner": r.is_codeowner,
-            "reviews_in_area": r.reviews_in_area,
+            "prs_reviewed": r.prs_reviewed,
         }
         for r in rep.reviewers[:5]
     ]
