@@ -977,6 +977,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             ctx["files_hunks"],
             branch=ctx["branch"],
             base_ref=ctx["base_ref"],
+            exclude_pr=args.exclude_pr,
         )
 
     if args.json:
@@ -1093,7 +1094,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="contribeross",
         description="Embedded graph preflight for open-source contributors, powered by Relate by Neo4j.",
     )
-    parser.add_argument("--version", action="version", version=f"contribeross {__version__}")
+    parser.add_argument("-V", "--version", action="version", version=f"contribeross {__version__}")
     sub = parser.add_subparsers(dest="command", required=False)
 
     p_ing = sub.add_parser("ingest", help="Ingest a GitHub repo (+ optional local checkout) into a Relate .rl graph.")
@@ -1231,6 +1232,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_chk.add_argument("--db", default=None, help="Existing local Relate .rl snapshot to check against offline")
     p_chk.add_argument("--base", default="", help="Git base ref for local branch diff (auto-detects upstream/main or origin/main)")
+    p_chk.add_argument("--exclude-pr", type=int, default=None, help="Exclude a specific PR number (auto-excluded if head_ref matches local branch)")
     p_chk.add_argument("--repo-dir", default=".", help="Local git checkout directory (default: current directory)")
     p_chk.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
     p_chk.add_argument("--refresh", action="store_true", help="Re-ingest fresh GitHub data before checking")

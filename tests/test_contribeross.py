@@ -1411,18 +1411,27 @@ def test_daily_check_cli_pr_and_local_branch_hunks(tmp_path: Path) -> None:
         g.upsert_person("bob")
         g.upsert_file("src/variant_get.rs", category="source", language="rust")
         g.upsert_file("src/clean.rs", category="source", language="rust")
-        g.upsert_pr("org/demo", 211, "Refactor variant_get", "open", author="bob", url="https://github.com/org/demo/pull/211")
+        g.upsert_pr("org/demo", 211, "Refactor variant_get", "open", author="bob", url="https://github.com/org/demo/pull/211", head_ref="bob/refactor-variant")
         g.link_pr_touches("org/demo#211", "src/variant_get.rs", additions=20, deletions=5, hunks=["371-376"])
+        g.upsert_person("carol")
+        g.link_governs("carol", "org/demo", "Committer", "GOVERNANCE.md")
+        g.link_reviewed("carol", "org/demo#211", state="APPROVED")
         g.upsert_pr("org/demo", 299, "Clean unrelated PR", "open", author="bob", url="https://github.com/org/demo/pull/299")
         g.link_pr_touches("org/demo#299", "src/clean.rs", additions=3, deletions=0, hunks=["5-7"])
 
-        # Overlapping local hunk -> STOP + HIGH + OVERLAPPING
+        # Same branch as PR #211 -> auto-excluded so contributor doesn't collide with their own open PR
+        rep_self = check_local_branch(g, {"src/variant_get.rs": ["372-375"]}, branch="bob/refactor-variant", base_ref="origin/main")
+        assert not rep_self.has_conflicts and rep_self.verdict.startswith("PASS")
+
+        # Overlapping local hunk -> STOP + HIGH + OVERLAPPING + reviewer metadata populated
         rep_hit = check_local_branch(g, {"src/variant_get.rs": ["372-375"]}, branch="feat/my-fix", base_ref="origin/main")
         assert rep_hit.has_conflicts
         assert rep_hit.verdict.startswith("STOP")
         assert rep_hit.conflicts[0].number == 211
         assert rep_hit.conflicts[0].risk == "HIGH"
         assert rep_hit.conflicts[0].hunk_status == "OVERLAPPING"
+        assert rep_hit.reviewers and rep_hit.reviewers[0]["login"] == "carol"
+        assert rep_hit.reviewers[0]["prs_reviewed"] == 1
 
         # Disjoint local hunk -> LOW risk + DISJOINT
         rep_disjoint = check_local_branch(g, {"src/variant_get.rs": ["10-12"]}, branch="feat/top", base_ref="origin/main")

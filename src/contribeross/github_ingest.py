@@ -437,6 +437,8 @@ def ingest_repository(
 
             base_obj = pr.get("base")
             base_ref = str(base_obj.get("ref") or "") if isinstance(base_obj, dict) else ""
+            head_obj = pr.get("head")
+            head_ref = str(head_obj.get("ref") or "") if isinstance(head_obj, dict) else ""
             graph.upsert_pr(
                 repo=repo,
                 number=num,
@@ -452,6 +454,7 @@ def ingest_repository(
                 author_association=str(pr.get("author_association") or ""),
                 draft=bool(pr.get("draft", False)),
                 base_ref=base_ref,
+                head_ref=head_ref,
                 files=file_paths,
             )
             pr_key = f"{repo}#{num}"

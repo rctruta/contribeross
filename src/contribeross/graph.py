@@ -435,6 +435,7 @@ class ContriberossGraph:
         author_association: str = "",
         draft: bool = False,
         base_ref: str = "",
+        head_ref: str = "",
         files: list[str] | None = None,
     ) -> None:
         key = f"{repo}#{number}"
@@ -457,6 +458,7 @@ class ContriberossGraph:
                 p.state = $state,
                 p.draft = $draft,
                 p.base_ref = $base_ref,
+                p.head_ref = $head_ref,
                 p.labels = $labels,
                 p.url = $url,
                 p.created_at = $created_at,
@@ -473,6 +475,7 @@ class ContriberossGraph:
                 "state": norm_state,
                 "draft": bool(draft),
                 "base_ref": base_ref.strip(),
+                "head_ref": head_ref.strip(),
                 "labels": label_list,
                 "url": safe_url,
                 "created_at": created_at,
