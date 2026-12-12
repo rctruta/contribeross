@@ -46,7 +46,8 @@ GRAPH_VIEWER_CSS = """
     font-size: 9.5px; font-weight: 700; text-anchor: middle; dominant-baseline: central;
   }
   .gv-node { cursor: pointer; transition: opacity 0.14s ease; }
-  .gv-node.dimmed { opacity: 0.10; pointer-events: none; }
+  .gv-node.dimmed { opacity: 0.16; cursor: pointer; }
+  .gv-node.dimmed:hover { opacity: 0.62; }
   .gv-node .gv-card-bg {
     fill: #111a2b; stroke: #2a3b58; stroke-width: 1.25; rx: 8; ry: 8;
     transition: fill 0.12s ease, stroke 0.12s ease, stroke-width 0.12s ease;
@@ -375,13 +376,16 @@ class ContriberossGraphViewer {
 
     this.nodes = [];
     this.edges = [];
+    this.visNodes = [];
     this.nodeById = new Map();
     this.colMeta = [];
+    this.domColHeaders = new Map();
     this.domNodes = new Map();
     this.domEdges = [];
     this.domLabels = [];
     this._drag = null;
     this._pan = null;
+    this._dimClick = null;
 
     this._initDom();
     this._bindEvents();
@@ -443,6 +447,11 @@ class ContriberossGraphViewer {
         };
         try { this.svg.setPointerCapture(ev.pointerId); } catch (_) {}
       } else {
+        // Clicking a dimmed node switches the lock directly without requiring Unlock first;
+        // dragging starting on a dimmed node pans the whole graph cleanly instead of moving dimmed cards.
+        this._dimClick = (nodeG && nodeG.classList.contains("dimmed"))
+          ? { id: nodeG.dataset.id, startX: ev.clientX, startY: ev.clientY }
+          : null;
         this._pan = { startX: ev.clientX, startY: ev.clientY, origTx: this.state.tx, origTy: this.state.ty, moved: false };
         this.svg.classList.add("panning");
         try { this.svg.setPointerCapture(ev.pointerId); } catch (_) {}
@@ -459,11 +468,15 @@ class ContriberossGraphViewer {
           this._drag.node.y = pt.y + this._drag.offY;
           this._updateNodePosition(this._drag.node);
           this._updateAllEdgeGeometries();
+          this._updateColumnHeaders();
         }
       } else if (this._pan) {
         const dx = ev.clientX - this._pan.startX;
         const dy = ev.clientY - this._pan.startY;
-        if (Math.hypot(dx, dy) > 2) this._pan.moved = true;
+        if (Math.hypot(dx, dy) > 5) {
+          this._pan.moved = true;
+          this._dimClick = null;
+        }
         this.state.tx = this._pan.origTx + dx;
         this.state.ty = this._pan.origTy + dy;
         this._applyTransform();
@@ -479,8 +492,13 @@ class ContriberossGraphViewer {
         }
       }
       if (this._pan) {
+        const dc = this._dimClick;
+        this._dimClick = null;
         this._pan = null;
         this.svg.classList.remove("panning");
+        if (dc && dc.id) {
+          this.selectNode(dc.id, { fit: false });
+        }
       }
     };
     this.svg.addEventListener("pointerup", endPointer);
@@ -612,7 +630,8 @@ class ContriberossGraphViewer {
     this._applyTransform();
   }
 
-  fitNodes(subset) {
+  fitNodes(subset, opts) {
+    const o = opts || {};
     const list = (subset && subset.length) ? subset : this.nodes;
     const rect = this.svg.getBoundingClientRect();
     const w = rect.width || 900, h = rect.height || 600;
@@ -635,7 +654,12 @@ class ContriberossGraphViewer {
     const bh = Math.max(150, maxY - minY);
     this.state.scale = Math.max(0.26, Math.min(1.12, Math.min(availW / bw, availH / bh)));
     this.state.tx = w / 2 - ((minX + maxX) / 2) * this.state.scale;
-    this.state.ty = this.opts.padTop + availH / 2 - ((minY + maxY) / 2) * this.state.scale;
+    if (o.alignTop) {
+      // Frame isolated paths cleanly right beneath the top LOCKED HUD bar
+      this.state.ty = this.opts.padTop + 14 - minY * this.state.scale;
+    } else {
+      this.state.ty = this.opts.padTop + availH / 2 - ((minY + maxY) / 2) * this.state.scale;
+    }
     this._applyTransform();
   }
 
@@ -651,7 +675,7 @@ class ContriberossGraphViewer {
     if (!this.state.selectedId) { this.fitNodes(this.nodes); return; }
     const { litNodes } = computeFullPath(this.state.selectedId, this.nodes, this.edges);
     const sub = this.nodes.filter((n) => litNodes.has(n.id));
-    this.fitNodes(sub.length ? sub : this.nodes);
+    this.fitNodes(sub.length ? sub : this.nodes, { alignTop: !!this.state.isolated });
   }
 
   _activeSubset() {
@@ -697,21 +721,30 @@ class ContriberossGraphViewer {
     this.layerEdges.textContent = "";
     this.layerNodes.textContent = "";
     this.layerLabels.textContent = "";
+    this.visNodes = visNodes;
+    this.domColHeaders.clear();
     this.domNodes.clear();
     this.domEdges = [];
     this.domLabels = [];
 
     const cw = this.opts.cardW, ch = this.opts.cardH;
 
-    // 1. Column headings
+    // 1. Column headings (bound to live column card geometry so they move together on drag)
     if (this.colMeta.length && visNodes.length) {
       let topY = Infinity;
       visNodes.forEach((n) => { topY = Math.min(topY, n.y - ch / 2); });
+      const headerY = topY - 18;
       this.colMeta.forEach((m) => {
         if (!m.label) return;
-        const t = svgEl("text", { class: "gv-col-header", x: m.cx, y: topY - 18 });
+        const colNodes = visNodes.filter((n) => (Number.isInteger(n.column) ? n.column : 0) === m.col);
+        let colMinY = topY;
+        if (colNodes.length) {
+          colMinY = Math.min(...colNodes.map((n) => n.y - ch / 2));
+        }
+        const t = svgEl("text", { class: "gv-col-header", x: m.cx, y: headerY });
         t.textContent = m.label;
         this.layerHeaders.appendChild(t);
+        this.domColHeaders.set(m.col, { el: t, offsetY: headerY - colMinY });
       });
     }
 
@@ -793,6 +826,29 @@ class ContriberossGraphViewer {
   _updateNodePosition(n) {
     const g = this.domNodes.get(n.id);
     if (g) g.setAttribute("transform", "translate(" + n.x.toFixed(1) + "," + n.y.toFixed(1) + ")");
+  }
+
+  _updateColumnHeaders() {
+    if (!this.domColHeaders.size || !this.visNodes.length) return;
+    const ch = this.opts.cardH;
+    const byCol = new Map();
+    this.visNodes.forEach((n) => {
+      const c = Number.isInteger(n.column) ? n.column : 0;
+      if (!byCol.has(c)) byCol.set(c, []);
+      byCol.get(c).push(n);
+    });
+    this.domColHeaders.forEach((entry, col) => {
+      const list = byCol.get(col);
+      if (!list || !list.length) return;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity;
+      list.forEach((n) => {
+        minX = Math.min(minX, n.x);
+        maxX = Math.max(maxX, n.x);
+        minY = Math.min(minY, n.y - ch / 2);
+      });
+      entry.el.setAttribute("x", ((minX + maxX) / 2).toFixed(1));
+      entry.el.setAttribute("y", (minY + entry.offsetY).toFixed(1));
+    });
   }
 
   _updateAllEdgeGeometries() {
@@ -899,7 +955,7 @@ class ContriberossGraphViewer {
       }
       const s = document.createElement("span");
       s.className = "gv-hud-sub";
-      s.textContent = this.state.bannerSub || (this.nodes.length + " nodes · " + this.edges.length + " edges · Click any card to lock full path · Drag to pan");
+      s.textContent = this.state.bannerSub || (this.nodes.length + " nodes · " + this.edges.length + " edges · Click any card to lock or switch directly · Drag background to pan");
       hud.appendChild(s);
     }
   }

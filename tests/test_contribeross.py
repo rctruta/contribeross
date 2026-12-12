@@ -1164,8 +1164,10 @@ def test_v022_regressions_verb_edges_selection_freeze_auto_port_and_consent(tmp_
     html_doc = render_portfolio_html(rep)
     assert "<canvas" not in html_doc
     assert "<canvas" not in _WEB_UI_HTML
-    assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in html_doc
-    assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in _WEB_UI_HTML
+    assert ".gv-node.dimmed { opacity: 0.16; cursor: pointer; }" in html_doc
+    assert "this._dimClick" in html_doc
+    assert ".gv-node.dimmed { opacity: 0.16; cursor: pointer; }" in _WEB_UI_HTML
+    assert "this._dimClick" in _WEB_UI_HTML
     assert 'id="context-bar"' in _WEB_UI_HTML
     assert "function focusCanvasNode(" in _WEB_UI_HTML
 
@@ -1254,8 +1256,15 @@ def test_v024_unified_svg_viewer_universal_path_and_js_syntax(tmp_path: Path) ->
         assert "Fit Path" in doc, f"{name} missing Fit Path button"
         assert "Unlock ×" in doc, f"{name} missing Unlock button"
         assert "gv-lock-badge" in doc, f"{name} missing visible LOCKED badge"
-        assert ".gv-node.dimmed { opacity: 0.10; pointer-events: none; }" in doc, f"{name} missing CSS dimmed immunity"
+        assert ".gv-node.dimmed { opacity: 0.16; cursor: pointer; }" in doc, f"{name} missing direct-click dimmed CSS"
+        assert "this._dimClick" in doc, f"{name} missing direct-click dimmed node switching"
+        assert "alignTop: !!this.state.isolated" in doc, f"{name} missing top-aligned Isolate Path framing"
+        assert "this._updateColumnHeaders()" in doc, f"{name} missing unified column-header drag tracking"
     assert "REPORT.graph" not in p_html, "Stale REPORT.graph reference would crash sidebar focus"
+    # Portfolio inspector drawer must be docked inside <aside id="sidebar">, never floating over #stage-wrap
+    aside_idx = p_html.find('<aside id="sidebar">')
+    drawer_idx = p_html.find('<div id="drawer"></div>')
+    assert aside_idx != -1 and drawer_idx > aside_idx, "Portfolio #drawer must be docked inside right sidebar"
 
     # Syntax-check both embedded JS bundles with Node + behaviorally prove universal path + Sugiyama layout
     node_bin = shutil.which("node")
