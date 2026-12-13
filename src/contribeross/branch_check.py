@@ -21,6 +21,7 @@ from contribeross.graph import ContriberossGraph, is_valid_repo_slug, normalize_
 from contribeross.preflight import (
     PreflightReport,
     compare_hunk_ranges,
+    normalize_iso_utc,
     run_preflight,
 )
 
@@ -38,6 +39,7 @@ class BranchConflictSummary(BaseModel):
     draft: bool = False
     author: str = ""
     url: str = ""
+    merged_at: str = ""
     risk: str = "MEDIUM"
     hunk_status: str = "unknown"
     recommendation: str = ""
@@ -48,11 +50,14 @@ class BranchCheckReport(BaseModel):
     repo: str = ""
     branch: str = ""
     base_ref: str = ""
+    merge_base_date: str = ""
     elapsed_ms: float = 0.0
     changed_files: list[str] = Field(default_factory=list)
     verdict: str = "PASS — NO OPEN PR COLLISIONS"
     has_conflicts: bool = False
+    has_merge_lag: bool = False
     conflicts: list[BranchConflictSummary] = Field(default_factory=list)
+    recent_merged_conflicts: list[BranchConflictSummary] = Field(default_factory=list)
     dead_code_warnings: list[dict[str, str]] = Field(default_factory=list)
     reviewers: list[dict[str, Any]] = Field(default_factory=list)
     focus_file: str = ""
@@ -169,6 +174,8 @@ def detect_local_git_context(
     # Use merge-base so we capture both committed branch edits and uncommitted working-tree edits
     mb_res = _run_git(root, ["merge-base", resolved_base, "HEAD"])
     diff_anchor = mb_res.stdout.strip() if mb_res.returncode == 0 and mb_res.stdout.strip() else resolved_base
+    mb_date_res = _run_git(root, ["show", "-s", "--format=%cI", diff_anchor])
+    merge_base_date = normalize_iso_utc(mb_date_res.stdout) if mb_date_res.returncode == 0 else ""
     diff_res = _run_git(root, ["diff", "--unified=0", diff_anchor])
     if diff_res.returncode != 0:
         raise ValueError(f"git diff failed against {resolved_base}: {diff_res.stderr.strip()}")
@@ -179,6 +186,7 @@ def detect_local_git_context(
         "repo_slug": repo_slug or "",
         "branch": branch,
         "base_ref": resolved_base,
+        "merge_base_date": merge_base_date,
         "files_hunks": files_hunks,
     }
 
@@ -189,10 +197,12 @@ def check_local_branch(
     *,
     branch: str = "",
     base_ref: str = "",
+    merge_base_date: str = "",
     exclude_pr: int | None = None,
 ) -> BranchCheckReport:
-    """Compare local branch changed files + hunk line ranges against open PRs in a Relate graph."""
+    """Compare local branch changed files + hunk line ranges against open & recently-merged PRs."""
     t0 = time.perf_counter()
+    cutoff_utc = normalize_iso_utc(merge_base_date)
     normalized_map: dict[str, list[str]] = {}
     for raw_p, hunks in files_hunks.items():
         np = normalize_repo_path(raw_p)
@@ -206,6 +216,7 @@ def check_local_branch(
             repo=repo_name,
             branch=branch,
             base_ref=base_ref,
+            merge_base_date=cutoff_utc,
             elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             changed_files=[],
             verdict="PASS — NO LOCAL CHANGES DETECTED",
@@ -286,6 +297,85 @@ def check_local_branch(
     risk_rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
     conflicts.sort(key=lambda c: (risk_rank.get(c.risk, 3), -len(c.overlap_details), c.number))
 
+    # Post-branch merge-lag check: PRs merged onto main AFTER this branch's merge-base date
+    recent_merged_conflicts: list[BranchConflictSummary] = []
+    if cutoff_utc:
+        merged_rows = graph.execute(
+            """
+            MATCH (p:PullRequest {state: 'merged'})-[t:TOUCHES]->(f:File)
+            WHERE f.path IN $fps
+              AND coalesce(p.merged_at, '') <> ''
+            OPTIONAL MATCH (u:Person)-[:AUTHORED]->(p)
+            RETURN p.number AS number, p.title AS title,
+                   coalesce(p.merged_at, '') AS merged_at,
+                   coalesce(p.url, '') AS url,
+                   coalesce(u.login, '') AS author,
+                   collect(DISTINCT {
+                       path: f.path,
+                       other_adds: coalesce(t.additions, 0),
+                       other_dels: coalesce(t.deletions, 0),
+                       other_hunks: coalesce(t.hunks, [])
+                   }) AS overlap_details
+            ORDER BY merged_at DESC
+            """,
+            {"fps": changed_files},
+        )
+        for mr in merged_rows:
+            mnum = int(mr["number"])
+            if effective_exclude is not None and mnum == effective_exclude:
+                continue
+            merged_utc = normalize_iso_utc(str(mr.get("merged_at") or ""))
+            if not merged_utc or merged_utc < cutoff_utc:
+                continue
+            enriched_m: list[dict[str, Any]] = []
+            m_statuses: list[str] = []
+            for raw_d in sorted(mr.get("overlap_details") or [], key=lambda x: str(x.get("path", ""))):
+                d = dict(raw_d)
+                fp = str(d.get("path") or "")
+                local_hunks = normalized_map.get(fp, [])
+                other_hunks = [str(h) for h in (d.get("other_hunks") or []) if h]
+                cmp_res = compare_hunk_ranges(local_hunks, other_hunks)
+                d["your_hunks"] = local_hunks
+                d["other_hunks"] = other_hunks
+                d["hunk_status"] = cmp_res["status"]
+                d["hunk_distance"] = cmp_res["min_distance"]
+                d["hunk_summary"] = cmp_res["summary"]
+                enriched_m.append(d)
+                if cmp_res["status"] != "unknown":
+                    m_statuses.append(str(cmp_res["status"]))
+
+            if "OVERLAPPING" in m_statuses:
+                m_hunk, m_risk = "OVERLAPPING", "HIGH"
+                m_rec = f"REBASE NEEDED: PR #{mnum} merged {merged_utc[:10]} on overlapping lines. Rebase onto {base_ref or 'main'} now."
+            elif "NEARBY" in m_statuses:
+                m_hunk, m_risk = "NEARBY", "MEDIUM"
+                m_rec = f"REBASE CHECK: PR #{mnum} merged {merged_utc[:10]} on nearby lines. Fetch & rebase onto {base_ref or 'main'}."
+            elif "DISJOINT" in m_statuses:
+                m_hunk = "DISJOINT"
+                m_risk = "LOW" if len(enriched_m) <= 1 else "MEDIUM"
+                m_rec = f"REBASE CHECK: PR #{mnum} merged {merged_utc[:10]} on disjoint lines in shared file(s)."
+            else:
+                m_hunk = "unknown"
+                m_risk = "MEDIUM" if len(enriched_m) >= 2 else "LOW"
+                m_rec = f"REBASE CHECK: PR #{mnum} merged {merged_utc[:10]} touching shared file(s). Rebase onto {base_ref or 'main'}."
+
+            recent_merged_conflicts.append(
+                BranchConflictSummary(
+                    number=mnum,
+                    title=str(mr.get("title") or ""),
+                    state="merged",
+                    draft=False,
+                    author=str(mr.get("author") or ""),
+                    url=str(mr.get("url") or ""),
+                    merged_at=merged_utc,
+                    risk=m_risk,
+                    hunk_status=m_hunk,
+                    recommendation=m_rec,
+                    overlap_details=enriched_m,
+                )
+            )
+        recent_merged_conflicts.sort(key=lambda c: (risk_rank.get(c.risk, 3), -len(c.overlap_details), -c.number))
+
     dead_warnings = [
         {"path": b.path, "reason": b.dead_code_reason}
         for b in rep.blast_radius
@@ -304,14 +394,21 @@ def check_local_branch(
     focus_file = ""
     if conflicts and conflicts[0].overlap_details:
         focus_file = str(conflicts[0].overlap_details[0].get("path") or "")
+    elif recent_merged_conflicts and recent_merged_conflicts[0].overlap_details:
+        focus_file = str(recent_merged_conflicts[0].overlap_details[0].get("path") or "")
     elif changed_files:
         focus_file = changed_files[0]
 
     has_high = any(c.risk == "HIGH" for c in conflicts)
+    has_high_merge = any(c.risk == "HIGH" for c in recent_merged_conflicts)
     if has_high:
         verdict = f"STOP — {len(conflicts)} COLLIDING OPEN PR(S) (HIGH HUNK RISK)"
     elif conflicts:
         verdict = f"CAUTION — {len(conflicts)} OVERLAPPING OPEN PR(S)"
+    elif has_high_merge:
+        verdict = f"CAUTION — REBASE NEEDED ({len(recent_merged_conflicts)} RECENT MERGE(S) ON BASE)"
+    elif recent_merged_conflicts:
+        verdict = f"CAUTION — {len(recent_merged_conflicts)} RECENT MERGE(S) SINCE BRANCH BASE"
     elif dead_warnings:
         verdict = f"CAUTION — {len(dead_warnings)} PROBABLE DEAD-CODE FILE(S)"
     else:
@@ -321,11 +418,14 @@ def check_local_branch(
         repo=rep.repo,
         branch=branch,
         base_ref=base_ref,
+        merge_base_date=cutoff_utc,
         elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         changed_files=changed_files,
         verdict=verdict,
         has_conflicts=bool(conflicts),
+        has_merge_lag=bool(recent_merged_conflicts),
         conflicts=conflicts,
+        recent_merged_conflicts=recent_merged_conflicts,
         dead_code_warnings=dead_warnings,
         reviewers=reviewers,
         focus_file=focus_file,

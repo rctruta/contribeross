@@ -1494,3 +1494,254 @@ def test_daily_check_cli_pr_and_local_branch_hunks(tmp_path: Path) -> None:
     assert rc2 == 0
     payload2 = json.loads(buf2.getvalue())
     assert payload2["found"] is True and payload2["conflicts"] == []
+    assert ctx["merge_base_date"].endswith("Z")
+
+
+def test_incremental_delta_ingest_skips_unchanged_and_reconciles_merged(tmp_path: Path, monkeypatch) -> None:
+    """Verify incremental delta ingest skips /files & /reviews for unchanged PRs and reconciles merged PRs."""
+    from contribeross import github_ingest
+
+    calls: list[tuple[str, dict | None]] = []
+    phase = {"step": 1}
+
+    class FakeGitHubClient:
+        def __init__(self, token: str | None = None) -> None:
+            self.token = token
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            return None
+
+        def get_json(self, path: str, params: dict | None = None):
+            calls.append((path, dict(params) if params else None))
+            if path == "/repos/org/delta":
+                return {"default_branch": "main", "description": "Delta test repo", "language": "Python", "stargazers_count": 5}
+            if path == "/repos/org/delta/issues":
+                if phase["step"] == 1:
+                    return [
+                        {"number": 1, "title": "Initial issue", "state": "open", "body": "", "labels": [], "user": {"login": "alice"}, "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"},
+                    ]
+                return [
+                    {"number": 2, "title": "New delta issue", "state": "open", "body": "Mentions #1", "labels": [], "user": {"login": "bob"}, "created_at": "2026-12-10T00:00:00Z", "updated_at": "2026-12-10T00:00:00Z"},
+                ]
+            if path == "/repos/org/delta/pulls":
+                st = (params or {}).get("state", "open")
+                if st == "open":
+                    if phase["step"] == 1:
+                        return [
+                            {"number": 10, "title": "Unchanged PR", "state": "open", "body": "", "labels": [], "user": {"login": "alice"}, "head": {"ref": "feat/unchanged"}, "base": {"ref": "main"}, "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z"},
+                            {"number": 11, "title": "Soon merged PR", "state": "open", "body": "", "labels": [], "user": {"login": "bob"}, "head": {"ref": "feat/merge-me"}, "base": {"ref": "main"}, "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z"},
+                        ]
+                    return [
+                        {"number": 10, "title": "Unchanged PR", "state": "open", "body": "", "labels": [], "user": {"login": "alice"}, "head": {"ref": "feat/unchanged"}, "base": {"ref": "main"}, "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z"},
+                        {"number": 12, "title": "Brand new PR", "state": "open", "body": "Closes #2", "labels": [], "user": {"login": "carol"}, "head": {"ref": "feat/new"}, "base": {"ref": "main"}, "created_at": "2026-12-10T01:00:00Z", "updated_at": "2026-12-10T01:00:00Z"},
+                    ]
+                return []
+            if path == "/repos/org/delta/pulls/11":
+                return {
+                    "number": 11,
+                    "title": "Soon merged PR",
+                    "state": "closed",
+                    "merged_at": "2026-12-10T02:00:00Z",
+                    "body": "",
+                    "labels": [],
+                    "user": {"login": "bob"},
+                    "head": {"ref": "feat/merge-me"},
+                    "base": {"ref": "main"},
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "updated_at": "2026-12-10T02:00:00Z",
+                }
+            if path == "/repos/org/delta/pulls/10/files":
+                return [{"filename": "src/keep.py", "additions": 2, "deletions": 0, "status": "modified", "patch": "@@ -1,2 +1,4 @@"}]
+            if path == "/repos/org/delta/pulls/11/files":
+                if phase["step"] == 1:
+                    return [{"filename": "src/old.py", "additions": 3, "deletions": 0, "status": "modified", "patch": "@@ -1,2 +1,5 @@"}]
+                return [{"filename": "src/new.py", "additions": 4, "deletions": 0, "status": "modified", "patch": "@@ -1,2 +1,6 @@"}]
+            if path == "/repos/org/delta/pulls/12/files":
+                return [{"filename": "src/fresh.py", "additions": 5, "deletions": 0, "status": "added", "patch": "@@ -0,0 +1,5 @@"}]
+            if path.endswith("/reviews"):
+                return []
+            return None
+
+    monkeypatch.setattr(github_ingest, "GitHubClient", FakeGitHubClient)
+    monkeypatch.setattr(github_ingest, "_ingest_remote_governance", lambda client, repo, graph: 0)
+
+    rl = tmp_path / "delta.rl"
+    with ContriberossGraph(rl) as g:
+        s1 = github_ingest.ingest_repository("org/delta", g, max_prs=20, max_issues=20)
+        assert s1["incremental"] is False
+        assert s1["prs"] == 2
+
+        calls.clear()
+        phase["step"] = 2
+        s2 = github_ingest.ingest_repository("org/delta", g, max_prs=20, max_issues=20, incremental=True)
+        assert s2["incremental"] is True
+        assert s2["skipped_unchanged_prs"] == 1
+        assert s2["prs"] == 2  # PR #11 reconciled + PR #12 added
+
+        # PR #10 was unchanged -> zero /files or /reviews calls for #10
+        assert not any(p == "/repos/org/delta/pulls/10/files" for p, _ in calls)
+        assert not any(p == "/repos/org/delta/pulls/10/reviews" for p, _ in calls)
+        # /issues received `since=` watermark
+        issue_calls = [params for p, params in calls if p == "/repos/org/delta/issues"]
+        assert issue_calls and issue_calls[0] and "since" in issue_calls[0]
+
+        # PR #11 state reconciled to merged and stale TOUCHES edge removed
+        pr11 = g.execute("MATCH (p:PullRequest {number: 11}) RETURN p.state AS s, p.merged_at AS m")
+        assert pr11[0]["s"] == "merged" and pr11[0]["m"] == "2026-12-10T02:00:00Z"
+        pr11_files = [r["p"] for r in g.execute("MATCH (:PullRequest {number: 11})-[:TOUCHES]->(f:File) RETURN f.path AS p")]
+        assert pr11_files == ["src/new.py"]
+
+
+def test_repo_report_projection_cli_and_web_api(tmp_path: Path) -> None:
+    """Verify deterministic report.md / report.json projection, XSS/MD sanitization, CLI, and /api/report."""
+    import io
+    from contextlib import redirect_stdout
+
+    from contribeross.cli import build_parser
+    from contribeross.report import build_repo_report_data, render_repo_report_markdown
+    from contribeross.web_ui import dispatch_ui_request
+
+    rl = tmp_path / "report.rl"
+    with ContriberossGraph(rl) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/report-demo", default_branch="main", ingested_at="2026-12-12T10:00:00Z")
+        g.upsert_file("src/hot.py", language="python", category="source")
+        g.upsert_file("scripts/dead.py", language="python", category="script")
+        g.mark_missing_workflow_ref("scripts/dead.py", "Old Release")
+        g.upsert_pr("org/report-demo", 101, "Edit hot.py A", "open", author="alice", files=["src/hot.py"])
+        g.upsert_pr("org/report-demo", 102, "Edit hot.py B", "open", author="bob", files=["src/hot.py"])
+        g.link_pr_touches("org/report-demo#101", "src/hot.py", additions=10, deletions=1, hunks=["10-20"])
+        g.link_pr_touches("org/report-demo#102", "src/hot.py", additions=8, deletions=2, hunks=["12-18"])
+        g.upsert_issue(
+            "org/report-demo",
+            42,
+            "Fix parser <script>alert(1)</script> <!-- inject -->",
+            "open",
+            url="https://github.com/org/report-demo/issues/42",
+            labels=["good first issue"],
+        )
+        g.upsert_security_finding(
+            rule_id="CI-PERM-001",
+            severity="HIGH",
+            tool="ai-sec-gate",
+            file_path="src/hot.py",
+            line=5,
+            message="Missing permissions block",
+        )
+        g.upsert_person("maint", github_association="NONE")
+        g.link_governs("maint", "org/report-demo", "Committer", "GOVERNANCE.md")
+
+        data = build_repo_report_data(g)
+        assert data["repo"] == "org/report-demo"
+        assert data["ingested_at"] == "2026-12-12T10:00:00Z"
+        assert data["summary"]["open_prs"] == 2
+        assert data["summary"]["conflict_files"] == 1
+        assert data["summary"]["dead_code_files"] == 1
+        assert data["summary"]["total_open_issues"] == 1
+        assert data["summary"]["hidden_maintainers"] == 1
+
+        md = render_repo_report_markdown(data)
+        assert "# Repository Preflight Report: `org/report-demo`" in md
+        assert "- [ ] `src/hot.py`" in md
+        assert "- [ ] `scripts/dead.py`" in md
+        assert "MISSING WORKFLOW" in md
+        assert "<script>" not in md and "<!--" not in md
+
+        # Web UI /api/report endpoint
+        st_md, ct_md, body_md = dispatch_ui_request(g, "GET", "/api/report?format=md")
+        assert st_md == 200 and "text/markdown" in ct_md
+        assert b"Repository Preflight Report" in body_md
+
+        st_js, ct_js, body_js = dispatch_ui_request(g, "GET", "/api/report?format=json")
+        assert st_js == 200 and "application/json" in ct_js
+        assert json.loads(body_js)["summary"]["conflict_files"] == 1
+
+    # CLI `contribeross report` to file and JSON stdout
+    out_md = tmp_path / "out" / "report.md"
+    parser = build_parser()
+    args_md = parser.parse_args(["report", str(rl), "--out", str(out_md)])
+    assert args_md.func(args_md) == 0
+    assert out_md.is_file() and "src/hot.py" in out_md.read_text(encoding="utf-8")
+
+    args_js = parser.parse_args(["report", str(rl), "--json"])
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert args_js.func(args_js) == 0
+    assert json.loads(buf.getvalue())["summary"]["dead_code_files"] == 1
+
+
+def test_merge_lag_conflict_detection_branch_and_pr(tmp_path: Path) -> None:
+    """Verify post-branch & post-open merge-lag detection with timezone normalization."""
+    from contribeross.branch_check import check_local_branch
+    from contribeross.preflight import conflict_focus, normalize_iso_utc
+
+    assert normalize_iso_utc("2026-12-10T14:00:00-05:00") == "2026-12-10T19:00:00Z"
+
+    rl = tmp_path / "mergelag.rl"
+    with ContriberossGraph(rl) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/lag", default_branch="main")
+        g.upsert_file("src/core.rs", language="rust", category="source")
+
+        # Merged BEFORE branch base -> must NOT trigger merge-lag
+        g.upsert_pr(
+            "org/lag",
+            50,
+            "Old merged PR",
+            "closed",
+            merged_at="2026-12-09T10:00:00Z",
+            author="alice",
+            files=["src/core.rs"],
+        )
+        g.link_pr_touches("org/lag#50", "src/core.rs", additions=10, deletions=2, hunks=["10-20"])
+
+        # Merged AFTER branch base -> MUST trigger HIGH OVERLAPPING rebase warning
+        g.upsert_pr(
+            "org/lag",
+            51,
+            "Recent merged PR on main",
+            "closed",
+            merged_at="2026-12-11T15:00:00Z",
+            author="bob",
+            files=["src/core.rs"],
+        )
+        g.link_pr_touches("org/lag#51", "src/core.rs", additions=6, deletions=1, hunks=["12-18"])
+
+        # Open PR created before PR #51 merged -> reviewer conflict_focus must flag PR #51 in recent_merges
+        g.upsert_pr(
+            "org/lag",
+            60,
+            "Long-running open PR",
+            "open",
+            created_at="2026-12-10T12:00:00Z",
+            author="carol",
+            head_ref="feat/long-running",
+            files=["src/core.rs"],
+        )
+        g.link_pr_touches("org/lag#60", "src/core.rs", additions=5, deletions=1, hunks=["14-16"])
+
+        # Local branch check with offset timezone (-05:00 -> 19:00:00Z), excluding PR #60 itself
+        rep = check_local_branch(
+            g,
+            {"src/core.rs": ["14-16"]},
+            branch="feat/long-running",
+            base_ref="origin/main",
+            merge_base_date="2026-12-10T14:00:00-05:00",
+        )
+        assert not rep.has_conflicts  # own PR #60 auto-excluded
+        assert rep.has_merge_lag is True
+        assert [m.number for m in rep.recent_merged_conflicts] == [51]
+        assert rep.recent_merged_conflicts[0].risk == "HIGH"
+        assert rep.recent_merged_conflicts[0].hunk_status == "OVERLAPPING"
+        assert "REBASE NEEDED" in rep.verdict
+
+        # Reviewer conflict_focus on PR #60 catches PR #51 in recent_merges (and ignores pre-open PR #50)
+        cf = conflict_focus(g, 60)
+        assert cf["found"] is True
+        assert cf["conflicts"] == []
+        assert [m["number"] for m in cf["recent_merges"]] == [51]
+        assert cf["recent_merges"][0]["risk"] == "HIGH"
+        assert cf["recent_merges"][0]["hunk_status"] == "OVERLAPPING"

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 from typing import Any
 from urllib.parse import urlencode
@@ -39,6 +41,7 @@ from contribeross.preflight import (
     triage_open_issues,
 )
 from contribeross.profile import PortfolioManifest, build_portfolio_report, ingest_contributor_profile
+from contribeross.report import build_repo_report_data, render_repo_report_markdown
 from contribeross.security_overlay import overlay_security_report, triage_security_findings
 from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html, write_preflight_html
 from contribeross.web_ui import create_ui_server
@@ -185,14 +188,20 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
             extra_prs=_parse_int_csv(args.prs),
             extra_issues=_parse_int_csv(args.issues),
             focus_prefixes=focus,
+            incremental=bool(getattr(args, "incremental", False)),
         )
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
         stats = summary["graph_stats"]
+        delta_note = (
+            f" (delta: skipped {summary.get('skipped_unchanged_prs', 0)} unchanged PRs)"
+            if summary.get("incremental")
+            else ""
+        )
         console.print(
             Panel(
-                f"Ingested [bold]{args.repo}[/bold] into [cyan]{out_path}[/cyan]\n"
+                f"Ingested [bold]{args.repo}[/bold] into [cyan]{out_path}[/cyan]{delta_note}\n"
                 f"PRs: {summary['prs']} | Issues: {summary['issues']} | Reviews: {summary['reviews']}\n"
                 f"Graph: [bold]{stats['total_nodes']}[/bold] nodes, [bold]{stats['total_edges']}[/bold] edges\n"
                 f"Nodes: {stats['nodes']}\nEdges: {stats['edges']}",
@@ -289,10 +298,41 @@ def _cmd_viz(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_db_or_slug(
+    raw: str,
+    *,
+    refresh: bool = False,
+    full_refresh: bool = False,
+    cache_base: str | Path | None = None,
+    max_prs: int = 40,
+    max_issues: int = 40,
+) -> Path | None:
+    p = Path(raw)
+    if p.exists():
+        return p
+    if is_valid_repo_slug(raw):
+        resolved = _resolve_ui_targets(
+            [raw],
+            refresh=refresh,
+            full_refresh=full_refresh,
+            max_prs=max_prs,
+            max_issues=max_issues,
+            cache_base=cache_base,
+            yes=True,
+        )
+        return Path(resolved[0])
+    return None
+
+
 def _cmd_triage(args: argparse.Namespace) -> int:
-    db_path = Path(args.db)
-    if not db_path.exists():
-        console.print(f"[red]Database not found:[/red] {db_path}")
+    db_path = _resolve_db_or_slug(
+        args.db,
+        refresh=bool(getattr(args, "refresh", False)),
+        full_refresh=bool(getattr(args, "full_refresh", False)),
+        cache_base=getattr(args, "dir", None),
+    )
+    if db_path is None:
+        console.print(f"[red]Database not found:[/red] {escape_markup(str(args.db))}")
         return 1
     with ContriberossGraph(db_path, read_only=True) as g:
         report = triage_open_issues(g, limit=args.limit)
@@ -367,9 +407,14 @@ def _cmd_contributor(args: argparse.Namespace) -> int:
 
 
 def _cmd_hotspots(args: argparse.Namespace) -> int:
-    db_path = Path(args.db)
-    if not db_path.exists():
-        console.print(f"[red]Database not found:[/red] {escape_markup(str(db_path))}")
+    db_path = _resolve_db_or_slug(
+        args.db,
+        refresh=bool(getattr(args, "refresh", False)),
+        full_refresh=bool(getattr(args, "full_refresh", False)),
+        cache_base=getattr(args, "dir", None),
+    )
+    if db_path is None:
+        console.print(f"[red]Database not found:[/red] {escape_markup(str(args.db))}")
         return 1
     with ContriberossGraph(db_path, read_only=True) as g:
         report = repo_hotspots(g)
@@ -734,11 +779,39 @@ def _ensure_demo_snapshots(
     return paths
 
 
+def _copy_existing_rl_nofollow(src: Path, dst: Path) -> bool:
+    """Atomically copy an existing regular `.rl` file without following symlinks (CWE-367 safe)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(src, flags)
+    except OSError:
+        return False
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        rf = os.fdopen(fd, "rb")
+        fd_owned = False
+        with rf, dst.open("wb") as wf:
+            shutil.copyfileobj(rf, wf)
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _resolve_ui_targets(
     targets: list[str],
     *,
     demo: bool = False,
     refresh: bool = False,
+    full_refresh: bool = False,
     max_prs: int = 40,
     max_issues: int = 40,
     extra_prs: list[int] | None = None,
@@ -747,7 +820,7 @@ def _resolve_ui_targets(
 ) -> list[str]:
     """Resolve UI targets: local .rl path/dir, --demo snapshots, or live GitHub owner/repo slug."""
     if demo or not targets:
-        return _ensure_demo_snapshots(refresh=refresh, cache_base=cache_base, yes=yes)
+        return _ensure_demo_snapshots(refresh=refresh or full_refresh, cache_base=cache_base, yes=yes)
 
     resolved: list[str] = []
     for raw in targets:
@@ -761,7 +834,7 @@ def _resolve_ui_targets(
             # Clean up any legacy directory left by non-.rl temp suffix in <=0.2.1
             if cache_rl.is_dir():
                 shutil.rmtree(cache_rl)
-            need_ingest = refresh or not cache_rl.is_file()
+            need_ingest = refresh or full_refresh or not cache_rl.is_file()
             if not need_ingest and extra_prs:
                 with ContriberossGraph(cache_rl, read_only=True) as g_chk:
                     for pr_num in extra_prs:
@@ -773,9 +846,6 @@ def _resolve_ui_targets(
                             need_ingest = True
                             break
             if need_ingest:
-                console.print(
-                    f"[cyan]Ingesting live GitHub repo [bold]{escape_markup(raw)}[/bold] into {cache_rl}...[/cyan]"
-                )
                 # Keep the `.rl` suffix so Relate writes a single portable .rl file (not a directory!)
                 tmp_rl = cache_rl.with_name(f".{cache_rl.stem}.tmp.rl")
                 if tmp_rl.is_dir():
@@ -785,15 +855,26 @@ def _resolve_ui_targets(
                         tmp_rl.unlink()
                     except OSError:
                         pass
+                use_incremental = (not full_refresh) and _copy_existing_rl_nofollow(cache_rl, tmp_rl)
+                mode_label = "Refreshing (incremental delta)" if use_incremental else "Ingesting live GitHub repo"
+                console.print(
+                    f"[cyan]{mode_label} [bold]{escape_markup(raw)}[/bold] into {cache_rl}...[/cyan]"
+                )
                 with ContriberossGraph(tmp_rl, read_only=False) as g:
-                    ingest_repository(
+                    summary = ingest_repository(
                         repo=raw,
                         graph=g,
                         max_prs=max_prs,
                         max_issues=max_issues,
                         extra_prs=extra_prs,
+                        incremental=use_incremental,
                     )
                 tmp_rl.replace(cache_rl)
+                if summary.get("incremental"):
+                    console.print(
+                        f"[dim]Delta refresh complete: updated {summary.get('prs', 0)} PR(s), "
+                        f"{summary.get('issues', 0)} issue(s), skipped {summary.get('skipped_unchanged_prs', 0)} unchanged PR(s).[/dim]"
+                    )
             resolved.append(str(cache_rl))
             continue
         raise FileNotFoundError(
@@ -814,7 +895,8 @@ def _print_quickstart() -> None:
             "   [green]uvx contribeross ui <owner>/<repo> --open[/green]\n\n"
             "[bold cyan]3. Generate a Cross-Repo Contributor Graph Portfolio for ANY GitHub user:[/bold cyan]\n"
             "   [green]uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html[/green]\n\n"
-            "[bold cyan]4. Export an Agent Context Brief or run the 13-tool MCP server:[/bold cyan]\n"
+            "[bold cyan]4. Export a Shareable Report, Agent Brief, or run the 13-tool MCP server:[/bold cyan]\n"
+            "   [green]uvx contribeross report <owner>/<repo> --out report.md[/green]\n"
             "   [green]uvx contribeross handoff repo.rl --contributor @<github-handle>[/green]\n"
             "   [green]uvx contribeross mcp --db repo.rl[/green]\n\n"
             "[dim]Run `contribeross --help` for all subcommands and flags.[/dim]",
@@ -888,6 +970,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         db_paths = _resolve_ui_targets(
             [target_arg],
             refresh=bool(args.refresh),
+            full_refresh=bool(getattr(args, "full_refresh", False)),
             max_prs=int(args.max_prs),
             max_issues=int(args.max_issues),
             extra_prs=[pr_arg],
@@ -908,10 +991,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
         pr = data["pr"]
         conflicts = data["conflicts"]
-        if not conflicts:
+        recent_merges = list(data.get("recent_merges") or [])
+        if not conflicts and not recent_merges:
             console.print(
                 Panel(
-                    f"[bold green]PASS — PR #{pr['number']} has 0 overlapping open PRs[/bold green]\n"
+                    f"[bold green]PASS — PR #{pr['number']} has 0 overlapping open PRs or post-open merges[/bold green]\n"
                     f"[bold]{escape_markup(str(pr['title']))}[/bold] ({escape_markup(str(data['repo']))}, {data['elapsed_ms']} ms)",
                     title="contribeross check",
                     border_style="green",
@@ -923,36 +1007,61 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
         high_n = sum(1 for c in conflicts if c.get("risk") == "HIGH")
         border = "red" if high_n else "yellow"
+        headline = (
+            f"{'STOP' if high_n else 'CAUTION'} — PR #{pr['number']} overlaps with {len(conflicts)} open PR(s)"
+            if conflicts
+            else f"CAUTION — PR #{pr['number']} has {len(recent_merges)} post-open merge(s) on shared files (rebase check)"
+        )
         console.print(
             Panel(
-                f"[bold {border}]{'STOP' if high_n else 'CAUTION'} — PR #{pr['number']} overlaps with {len(conflicts)} open PR(s)[/bold {border}]\n"
+                f"[bold {border}]{headline}[/bold {border}]\n"
                 f"[bold]{escape_markup(str(pr['title']))}[/bold] ({escape_markup(str(data['repo']))}, {data['elapsed_ms']} ms)\n"
                 f"[dim]Inspect visually: `contribeross check {escape_markup(target_arg)} {pr_arg} --ui`[/dim]",
                 title="contribeross check",
                 border_style=border,
             )
         )
-        t = Table(title=f"Open PR Overlaps with PR #{pr['number']}")
-        t.add_column("PR", style="cyan", no_wrap=True)
-        t.add_column("Risk", no_wrap=True)
-        t.add_column("Shared Files & Hunks", overflow="fold", ratio=2)
-        t.add_column("Next Step", overflow="fold", ratio=2)
-        for c in conflicts[:12]:
-            rc = "red" if c["risk"] == "HIGH" else ("yellow" if c["risk"] == "MEDIUM" else "green")
-            files_desc = "; ".join(
-                f"{d['path']}" + (f" [{d['hunk_summary']}]" if d.get("hunk_summary") else "")
-                for d in (c.get("overlap_details") or [])[:3]
-            )
-            t.add_row(
-                f"#{c['number']}" + (" (draft)" if c.get("draft") else ""),
-                f"[{rc}]{c['risk']}[/{rc}]",
-                escape_markup(files_desc),
-                escape_markup(str(c.get("recommendation") or "")),
-            )
-        console.print(t)
+        if conflicts:
+            t = Table(title=f"Open PR Overlaps with PR #{pr['number']}")
+            t.add_column("PR", style="cyan", no_wrap=True)
+            t.add_column("Risk", no_wrap=True)
+            t.add_column("Shared Files & Hunks", overflow="fold", ratio=2)
+            t.add_column("Next Step", overflow="fold", ratio=2)
+            for c in conflicts[:12]:
+                rc = "red" if c["risk"] == "HIGH" else ("yellow" if c["risk"] == "MEDIUM" else "green")
+                files_desc = "; ".join(
+                    f"{d['path']}" + (f" [{d['hunk_summary']}]" if d.get("hunk_summary") else "")
+                    for d in (c.get("overlap_details") or [])[:3]
+                )
+                t.add_row(
+                    f"#{c['number']}" + (" (draft)" if c.get("draft") else ""),
+                    f"[{rc}]{c['risk']}[/{rc}]",
+                    escape_markup(files_desc),
+                    escape_markup(str(c.get("recommendation") or "")),
+                )
+            console.print(t)
+        if recent_merges:
+            tm = Table(title=f"Merged Since PR #{pr['number']} Opened (Rebase Check)")
+            tm.add_column("Merged PR", style="magenta", no_wrap=True)
+            tm.add_column("Risk", no_wrap=True)
+            tm.add_column("Shared Files & Hunks", overflow="fold", ratio=2)
+            tm.add_column("Next Step", overflow="fold", ratio=2)
+            for m in recent_merges[:8]:
+                rc = "red" if m["risk"] == "HIGH" else ("yellow" if m["risk"] == "MEDIUM" else "green")
+                files_desc = "; ".join(
+                    f"{d['path']}" + (f" [{d['hunk_summary']}]" if d.get("hunk_summary") else "")
+                    for d in (m.get("overlap_details") or [])[:3]
+                )
+                tm.add_row(
+                    f"#{m['number']} ({str(m.get('merged_at') or '')[:10]})",
+                    f"[{rc}]{m['risk']}[/{rc}]",
+                    escape_markup(files_desc),
+                    escape_markup(str(m.get("recommendation") or "")),
+                )
+            console.print(tm)
         if args.ui:
             return _launch_ui_focused(db_path, query_params={"pr": pr_arg}, port=args.port)
-        return 1 if args.strict else 0
+        return 1 if (args.strict and conflicts) else 0
 
     # Mode 2: Local git branch pre-submission check (contributor workflow)
     ctx = detect_local_git_context(args.repo_dir, base_ref=args.base or "")
@@ -965,6 +1074,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     db_paths = _resolve_ui_targets(
         [resolved_target],
         refresh=bool(args.refresh),
+        full_refresh=bool(getattr(args, "full_refresh", False)),
         max_prs=int(args.max_prs),
         max_issues=int(args.max_issues),
         cache_base=args.dir,
@@ -977,6 +1087,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             ctx["files_hunks"],
             branch=ctx["branch"],
             base_ref=ctx["base_ref"],
+            merge_base_date=ctx.get("merge_base_date", ""),
             exclude_pr=args.exclude_pr,
         )
 
@@ -984,7 +1095,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(report.model_dump_json(indent=2))
         return 1 if (args.strict and report.has_conflicts) else 0
 
-    if not report.has_conflicts and not report.dead_code_warnings:
+    if not report.has_conflicts and not report.has_merge_lag and not report.dead_code_warnings:
         console.print(
             Panel(
                 f"[bold green]{escape_markup(report.verdict)}[/bold green]\n"
@@ -1034,6 +1145,25 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 escape_markup(c.recommendation),
             )
         console.print(t)
+    if report.recent_merged_conflicts:
+        tm = Table(title="Merged Onto Base Since You Branched (Rebase Check)")
+        tm.add_column("Merged PR", style="magenta", no_wrap=True)
+        tm.add_column("Risk", no_wrap=True)
+        tm.add_column("File & Hunk Proximity", overflow="fold", ratio=2)
+        tm.add_column("Action", overflow="fold", ratio=2)
+        for m in report.recent_merged_conflicts[:8]:
+            rc = "red" if m.risk == "HIGH" else ("yellow" if m.risk == "MEDIUM" else "green")
+            files_desc = "; ".join(
+                f"{d['path']}" + (f" [{d['hunk_summary']}]" if d.get("hunk_summary") else "")
+                for d in m.overlap_details[:3]
+            )
+            tm.add_row(
+                f"#{m.number} ({m.merged_at[:10]})",
+                f"[{rc}]{m.risk}[/{rc}]",
+                escape_markup(files_desc),
+                escape_markup(m.recommendation),
+            )
+        console.print(tm)
     if report.dead_code_warnings:
         for w in report.dead_code_warnings[:5]:
             console.print(f"[yellow]Dead-code warning:[/yellow] {escape_markup(w['path'])} — {escape_markup(w['reason'])}")
@@ -1042,11 +1172,50 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return 1 if (args.strict and report.has_conflicts) else 0
 
 
+def _cmd_report(args: argparse.Namespace) -> int:
+    """Export a shareable Markdown checklist or JSON report projected from a Relate .rl graph."""
+    db_path = _resolve_db_or_slug(
+        args.target,
+        refresh=bool(args.refresh),
+        full_refresh=bool(args.full_refresh),
+        cache_base=args.dir,
+        max_prs=int(args.max_prs),
+        max_issues=int(args.max_issues),
+    )
+    if db_path is None:
+        console.print(f"[red]Database not found or invalid repo slug:[/red] {escape_markup(str(args.target))}")
+        return 1
+    with ContriberossGraph(db_path, read_only=True) as g:
+        data = build_repo_report_data(g, triage_limit=int(args.limit))
+
+    rendered = json.dumps(data, indent=2, default=str) if args.json else render_repo_report_markdown(data)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+        s = data["summary"]
+        console.print(
+            Panel(
+                f"Wrote {'JSON' if args.json else 'Markdown'} report for [bold]{escape_markup(str(data['repo'] or args.target))}[/bold] "
+                f"to [cyan]{escape_markup(str(out_path))}[/cyan]\n"
+                f"Conflicts: {s['conflict_files']} | Dead code: {s['dead_code_files']} | "
+                f"Security: {s['security_actionable']}/{s['security_total']} actionable | "
+                f"Open issues: {s['total_open_issues']} ({data['elapsed_ms']} ms)",
+                title="contribeross report",
+                border_style="green",
+            )
+        )
+    else:
+        print(rendered)
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     db_targets = _resolve_ui_targets(
         list(args.db or []),
         demo=bool(args.demo),
         refresh=bool(args.refresh),
+        full_refresh=bool(getattr(args, "full_refresh", False)),
         max_prs=int(args.max_prs),
         max_issues=int(args.max_issues),
         cache_base=args.dir,
@@ -1106,6 +1275,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--prs", default=None, help="Comma-separated extra PR numbers to include")
     p_ing.add_argument("--issues", default=None, help="Comma-separated extra issue numbers to include")
     p_ing.add_argument("--focus", default=None, help="Comma-separated path prefixes when scanning huge local monorepos")
+    p_ing.add_argument("--incremental", action="store_true", help="Only fetch issues/PRs updated since the graph's ingested_at watermark")
     p_ing.add_argument("--json", action="store_true", help="Output JSON summary")
     p_ing.set_defaults(func=_cmd_ingest)
 
@@ -1138,8 +1308,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_v.set_defaults(func=_cmd_viz)
 
     p_tr = sub.add_parser("triage", help="Rank open issues by Safe-to-Pick score using Relate graph signals.")
-    p_tr.add_argument("db", help="Path to a Relate .rl graph file")
+    p_tr.add_argument("db", help="Path to a Relate .rl graph file or GitHub owner/repo slug")
     p_tr.add_argument("--limit", type=int, default=15, help="Max issues to display (default: 15)")
+    p_tr.add_argument("--refresh", action="store_true", help="Incremental delta refresh when target is owner/repo")
+    p_tr.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest when target is owner/repo")
+    p_tr.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
     p_tr.add_argument("--json", action="store_true", help="Output JSON")
     p_tr.set_defaults(func=_cmd_triage)
 
@@ -1150,9 +1323,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_co.set_defaults(func=_cmd_contributor)
 
     p_hs = sub.add_parser("hotspots", help="Surface repo-wide merge-conflict files, dead code, hidden committers, and coupled pairs.")
-    p_hs.add_argument("db", help="Path to a Relate .rl graph file")
+    p_hs.add_argument("db", help="Path to a Relate .rl graph file or GitHub owner/repo slug")
+    p_hs.add_argument("--refresh", action="store_true", help="Incremental delta refresh when target is owner/repo")
+    p_hs.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest when target is owner/repo")
+    p_hs.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
     p_hs.add_argument("--json", action="store_true", help="Output JSON")
     p_hs.set_defaults(func=_cmd_hotspots)
+
+    p_rep = sub.add_parser(
+        "report",
+        help="Export a shareable Markdown checklist or JSON report (conflicts, dead code, security, triage) from a .rl graph or GitHub repo.",
+    )
+    p_rep.add_argument("target", help="Path to a Relate .rl graph file or GitHub owner/repo slug")
+    p_rep.add_argument("--out", "-o", default=None, help="Write report to a file instead of stdout (e.g. report.md)")
+    p_rep.add_argument("--json", action="store_true", help="Export machine-readable JSON instead of Markdown")
+    p_rep.add_argument("--limit", type=int, default=25, help="Max open issues to include in triage section (default: 25)")
+    p_rep.add_argument("--refresh", action="store_true", help="Incremental delta refresh when target is owner/repo")
+    p_rep.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest when target is owner/repo")
+    p_rep.add_argument("--max-prs", type=int, default=40, help="Max recent PRs when auto-ingesting (default: 40)")
+    p_rep.add_argument("--max-issues", type=int, default=40, help="Max recent issues when auto-ingesting (default: 40)")
+    p_rep.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
+    p_rep.set_defaults(func=_cmd_report)
 
     p_ov = sub.add_parser("overlay-asg", help="Overlay ai-sec-gate JSON or SARIF findings onto a Relate .rl graph.")
     p_ov.add_argument("db", help="Path to a Relate .rl graph file")
@@ -1235,7 +1426,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--exclude-pr", type=int, default=None, help="Exclude a specific PR number (auto-excluded if head_ref matches local branch)")
     p_chk.add_argument("--repo-dir", default=".", help="Local git checkout directory (default: current directory)")
     p_chk.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
-    p_chk.add_argument("--refresh", action="store_true", help="Re-ingest fresh GitHub data before checking")
+    p_chk.add_argument("--refresh", action="store_true", help="Incremental delta refresh of cached GitHub snapshot before checking")
+    p_chk.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest of GitHub snapshot before checking")
     p_chk.add_argument("--max-prs", type=int, default=40, help="Max recent PRs when auto-ingesting (default: 40)")
     p_chk.add_argument("--max-issues", type=int, default=40, help="Max recent issues when auto-ingesting (default: 40)")
     p_chk.add_argument("--ui", action="store_true", help="Launch the interactive Web UI focused directly on the PR or conflicting file")
@@ -1253,7 +1445,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--demo", action="store_true", help="Launch with the prebuilt 3-repo demo snapshots (prompts before downloading)")
     p_ui.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt when downloading demo snapshots")
     p_ui.add_argument("--dir", default=None, help="Directory to store downloaded/cached .rl files (default: ~/.cache/contribeross)")
-    p_ui.add_argument("--refresh", action="store_true", help="Re-download demo snapshots or re-ingest live GitHub repo(s)")
+    p_ui.add_argument("--refresh", action="store_true", help="Re-download demo snapshots or incremental delta refresh of live GitHub repo(s)")
+    p_ui.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest of live GitHub repo(s)")
     p_ui.add_argument("--max-prs", type=int, default=40, help="Max recent PRs when auto-ingesting a GitHub owner/repo (default: 40)")
     p_ui.add_argument("--max-issues", type=int, default=40, help="Max recent issues when auto-ingesting a GitHub owner/repo (default: 40)")
     p_ui.add_argument("--port", type=int, default=None, help="Local port on 127.0.0.1 (default: 8765, auto-picks next free port if busy)")
