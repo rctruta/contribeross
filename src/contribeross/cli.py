@@ -21,7 +21,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from contribeross import __version__
-from contribeross.branch_check import check_local_branch, detect_local_git_context
+from contribeross.branch_check import check_local_branch, detect_git_repo_slug, detect_local_git_context
 from contribeross.github_ingest import ingest_repository
 from contribeross.graph import ContriberossGraph, is_valid_repo_slug
 from contribeross.handoff import (
@@ -307,12 +307,43 @@ def _resolve_db_or_slug(
     max_prs: int = 40,
     max_issues: int = 40,
 ) -> Path | None:
-    p = Path(raw)
-    if p.exists():
-        return p
-    if is_valid_repo_slug(raw):
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        slug = detect_git_repo_slug(".")
+        if not slug:
+            return None
         resolved = _resolve_ui_targets(
-            [raw],
+            [slug],
+            refresh=refresh,
+            full_refresh=full_refresh,
+            max_prs=max_prs,
+            max_issues=max_issues,
+            cache_base=cache_base,
+            yes=True,
+        )
+        return Path(resolved[0])
+    p = Path(cleaned)
+    if p.is_file() or (p.is_dir() and p.suffix.lower() == ".rl"):
+        return p
+    if p.is_dir():
+        # Never pass a regular folder (e.g. `.`) directly to Relate — Relate opens non-.rl
+        # directories as a Markdown vault (0 PRs/issues). Detect its GitHub remote slug instead.
+        slug = detect_git_repo_slug(p)
+        if not slug:
+            return None
+        resolved = _resolve_ui_targets(
+            [slug],
+            refresh=refresh,
+            full_refresh=full_refresh,
+            max_prs=max_prs,
+            max_issues=max_issues,
+            cache_base=cache_base,
+            yes=True,
+        )
+        return Path(resolved[0])
+    if is_valid_repo_slug(cleaned):
+        resolved = _resolve_ui_targets(
+            [cleaned],
             refresh=refresh,
             full_refresh=full_refresh,
             max_prs=max_prs,
@@ -825,9 +856,17 @@ def _resolve_ui_targets(
     resolved: list[str] = []
     for raw in targets:
         p = Path(raw)
-        if p.exists():
+        if p.is_file() or (p.is_dir() and (p.suffix.lower() == ".rl" or any(p.glob("*.rl")))):
             resolved.append(str(p))
             continue
+        if p.is_dir():
+            git_slug = detect_git_repo_slug(p)
+            if git_slug:
+                raw = git_slug
+            else:
+                raise FileNotFoundError(
+                    f"Directory contains no Relate .rl snapshots and is not a GitHub git checkout: {raw}"
+                )
         if is_valid_repo_slug(raw):
             owner, repo = raw.split("/", 1)
             cache_rl = _cache_dir("repos", base_dir=cache_base) / f"{owner}__{repo}.rl"
@@ -1308,7 +1347,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_v.set_defaults(func=_cmd_viz)
 
     p_tr = sub.add_parser("triage", help="Rank open issues by Safe-to-Pick score using Relate graph signals.")
-    p_tr.add_argument("db", help="Path to a Relate .rl graph file or GitHub owner/repo slug")
+    p_tr.add_argument("db", nargs="?", default="", help="Relate .rl file, GitHub owner/repo slug, or local git checkout (default: current repo)")
     p_tr.add_argument("--limit", type=int, default=15, help="Max issues to display (default: 15)")
     p_tr.add_argument("--refresh", action="store_true", help="Incremental delta refresh when target is owner/repo")
     p_tr.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest when target is owner/repo")
@@ -1323,7 +1362,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_co.set_defaults(func=_cmd_contributor)
 
     p_hs = sub.add_parser("hotspots", help="Surface repo-wide merge-conflict files, dead code, hidden committers, and coupled pairs.")
-    p_hs.add_argument("db", help="Path to a Relate .rl graph file or GitHub owner/repo slug")
+    p_hs.add_argument("db", nargs="?", default="", help="Relate .rl file, GitHub owner/repo slug, or local git checkout (default: current repo)")
     p_hs.add_argument("--refresh", action="store_true", help="Incremental delta refresh when target is owner/repo")
     p_hs.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest when target is owner/repo")
     p_hs.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
@@ -1334,7 +1373,12 @@ def build_parser() -> argparse.ArgumentParser:
         "report",
         help="Export a shareable Markdown checklist or JSON report (conflicts, dead code, security, triage) from a .rl graph or GitHub repo.",
     )
-    p_rep.add_argument("target", help="Path to a Relate .rl graph file or GitHub owner/repo slug")
+    p_rep.add_argument(
+        "target",
+        nargs="?",
+        default="",
+        help="Relate .rl file, GitHub owner/repo slug, or local git checkout (default: auto-detect current git repo)",
+    )
     p_rep.add_argument("--out", "-o", default=None, help="Write report to a file instead of stdout (e.g. report.md)")
     p_rep.add_argument("--json", action="store_true", help="Export machine-readable JSON instead of Markdown")
     p_rep.add_argument("--limit", type=int, default=25, help="Max open issues to include in triage section (default: 25)")
