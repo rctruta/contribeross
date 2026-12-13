@@ -146,6 +146,21 @@ def _detect_base_ref(repo_dir: Path, requested: str = "") -> str:
     return "HEAD~1"
 
 
+def detect_git_repo_slug(repo_dir: str | Path = ".") -> str | None:
+    """Detect the GitHub `owner/repo` slug (`upstream` preferred over `origin`) for a local git directory."""
+    root_probe = _run_git(Path(repo_dir), ["rev-parse", "--show-toplevel"])
+    if root_probe.returncode != 0 or not root_probe.stdout.strip():
+        return None
+    root = Path(root_probe.stdout.strip())
+    for remote in ("upstream", "origin"):
+        r = _run_git(root, ["remote", "get-url", remote])
+        if r.returncode == 0 and r.stdout.strip():
+            slug = parse_github_remote_slug(r.stdout.strip())
+            if slug:
+                return slug
+    return None
+
+
 def detect_local_git_context(
     repo_dir: str | Path = ".",
     *,
@@ -161,14 +176,7 @@ def detect_local_git_context(
     branch = br_res.stdout.strip() if br_res.returncode == 0 else "HEAD"
 
     # Prefer `upstream` over `origin` so contributors on forks check against the upstream repo
-    repo_slug: str | None = None
-    for remote in ("upstream", "origin"):
-        r = _run_git(root, ["remote", "get-url", remote])
-        if r.returncode == 0 and r.stdout.strip():
-            slug = parse_github_remote_slug(r.stdout.strip())
-            if slug:
-                repo_slug = slug
-                break
+    repo_slug = detect_git_repo_slug(root)
 
     resolved_base = _detect_base_ref(root, requested=base_ref)
     # Use merge-base so we capture both committed branch edits and uncommitted working-tree edits

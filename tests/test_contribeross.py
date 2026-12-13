@@ -1745,3 +1745,63 @@ def test_merge_lag_conflict_detection_branch_and_pr(tmp_path: Path) -> None:
         assert [m["number"] for m in cf["recent_merges"]] == [51]
         assert cf["recent_merges"][0]["risk"] == "HIGH"
         assert cf["recent_merges"][0]["hunk_status"] == "OVERLAPPING"
+
+
+def test_directory_target_resolves_git_repo_not_markdown_vault(tmp_path: Path, monkeypatch) -> None:
+    """Verify passing `.` or a git directory never opens a Relate Markdown vault; detects GitHub slug instead."""
+    import io
+    from contextlib import redirect_stdout
+
+    from contribeross.cli import build_parser
+
+    # 1. Pre-populate cached snapshot for org/vault-guard under a temp cache dir
+    cache_base = tmp_path / "cache"
+    cached_rl = cache_base / "repos" / "org__vault-guard.rl"
+    cached_rl.parent.mkdir(parents=True)
+    with ContriberossGraph(cached_rl) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/vault-guard", default_branch="main", ingested_at="2026-12-12T12:00:00Z")
+        g.upsert_file("src/a.py", language="python", category="source")
+        g.upsert_pr("org/vault-guard", 1, "PR A", "open", author="alice", files=["src/a.py"])
+        g.upsert_pr("org/vault-guard", 2, "PR B", "open", author="bob", files=["src/a.py"])
+        g.link_pr_touches("org/vault-guard#1", "src/a.py", additions=2, deletions=0, hunks=["1-3"])
+        g.link_pr_touches("org/vault-guard#2", "src/a.py", additions=2, deletions=0, hunks=["1-3"])
+
+    # 2. Create a local git checkout with a README.md (which Relate vault mode would otherwise index!)
+    repo_dir = tmp_path / "vault-guard"
+    repo_dir.mkdir()
+    (repo_dir / "README.md").write_text("# Hello\n", encoding="utf-8")
+    git_env = {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+    subprocess.run(["git", "-C", str(repo_dir), "init", "-q", "-b", "main"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo_dir), "remote", "add", "origin", "https://github.com/org/vault-guard.git"], check=True, env=git_env)
+
+    parser = build_parser()
+    # Passing directory path directly resolves to cached org__vault-guard.rl (1 conflict file, not 0!)
+    args_dir = parser.parse_args(["report", str(repo_dir), "--dir", str(cache_base), "--json"])
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert args_dir.func(args_dir) == 0
+    payload = json.loads(buf.getvalue())
+    assert payload["repo"] == "org/vault-guard"
+    assert payload["summary"]["conflict_files"] == 1
+
+    # Omitting target inside the git checkout auto-detects org/vault-guard
+    monkeypatch.chdir(repo_dir)
+    args_cwd = parser.parse_args(["report", "--dir", str(cache_base), "--json"])
+    buf2 = io.StringIO()
+    with redirect_stdout(buf2):
+        assert args_cwd.func(args_cwd) == 0
+    assert json.loads(buf2.getvalue())["summary"]["conflict_files"] == 1
+
+    # Passing a plain non-git directory containing .md files returns error 1 (never silently opens Markdown vault)
+    plain_dir = tmp_path / "plain-docs"
+    plain_dir.mkdir()
+    (plain_dir / "notes.md").write_text("# Notes\n", encoding="utf-8")
+    args_bad = parser.parse_args(["report", str(plain_dir), "--dir", str(cache_base)])
+    assert args_bad.func(args_bad) == 1
