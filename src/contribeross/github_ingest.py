@@ -266,12 +266,54 @@ def ingest_repository(
     extra_issues: list[int] | None = None,
     focus_prefixes: tuple[str, ...] | None = None,
     token: str | None = None,
+    incremental: bool = False,
 ) -> dict[str, Any]:
-    """Ingest a GitHub repository (plus optional local checkout) into a Relate `.rl` graph."""
+    """Ingest a GitHub repository (plus optional local checkout) into a Relate `.rl` graph.
+
+    When `incremental=True` and the graph already has an `ingested_at` watermark for `repo`,
+    only issues/PRs updated since that watermark (plus previously-open PRs that may have merged
+    or closed) are re-fetched, skipping `/files` and `/reviews` calls for unchanged PRs.
+    """
     if not is_valid_repo_slug(repo):
         raise ValueError(f"Invalid GitHub repository slug {repo!r}; expected 'owner/repo'.")
     graph.ensure_schema()
-    summary: dict[str, Any] = {"repo": repo, "prs": 0, "issues": 0, "reviews": 0}
+    prev_ingested_at = ""
+    existing_prs: dict[int, dict[str, str]] = {}
+    existing_issue_nums: set[int] = set()
+    if incremental:
+        ts_rows = graph.execute(
+            "MATCH (r:Repo {full_name: $repo}) RETURN coalesce(r.ingested_at, '') AS ts LIMIT 1",
+            {"repo": repo},
+        )
+        if ts_rows:
+            prev_ingested_at = str(ts_rows[0].get("ts") or "")
+        for row in graph.execute(
+            "MATCH (p:PullRequest {repo: $repo}) RETURN p.number AS n, coalesce(p.state, '') AS s, "
+            "coalesce(p.updated_at, '') AS u, coalesce(p.head_ref, '') AS h",
+            {"repo": repo},
+        ):
+            if row.get("n") is not None:
+                existing_prs[int(row["n"])] = {
+                    "state": str(row.get("s") or ""),
+                    "updated_at": str(row.get("u") or ""),
+                    "head_ref": str(row.get("h") or ""),
+                }
+        for row in graph.execute(
+            "MATCH (i:Issue {repo: $repo}) RETURN i.number AS n",
+            {"repo": repo},
+        ):
+            if row.get("n") is not None:
+                existing_issue_nums.add(int(row["n"]))
+
+    is_delta = bool(incremental and prev_ingested_at)
+    summary: dict[str, Any] = {
+        "repo": repo,
+        "prs": 0,
+        "issues": 0,
+        "reviews": 0,
+        "incremental": is_delta,
+        "skipped_unchanged_prs": 0,
+    }
     ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     if local_repo is not None:
@@ -299,14 +341,17 @@ def ingest_repository(
         # 1. Fetch Issues (excluding PRs)
         issues_by_num: dict[int, dict[str, Any]] = {}
         if max_issues > 0:
+            issue_params: dict[str, Any] = {
+                "state": "all",
+                "sort": "updated",
+                "direction": "desc",
+                "per_page": min(100, max_issues * 2),
+            }
+            if is_delta:
+                issue_params["since"] = prev_ingested_at
             raw_issues = client.get_json(
                 f"/repos/{repo}/issues",
-                params={
-                    "state": "all",
-                    "sort": "updated",
-                    "direction": "desc",
-                    "per_page": min(100, max_issues * 2),
-                },
+                params=issue_params,
             )
             if isinstance(raw_issues, list):
                 for item in raw_issues:
@@ -378,6 +423,7 @@ def ingest_repository(
         # 2. Fetch Pull Requests (open prioritized, then recent merged/closed)
         prs_by_num: dict[int, dict[str, Any]] = {}
         open_prs_truncated = False
+        live_open_nums: set[int] = set()
         if max_prs > 0:
             open_prs = client.get_json(
                 f"/repos/{repo}/pulls",
@@ -387,7 +433,9 @@ def ingest_repository(
                 if len(open_prs) >= max_prs:
                     open_prs_truncated = True
                 for pr in open_prs:
-                    prs_by_num[int(pr["number"])] = pr
+                    pnum = int(pr["number"])
+                    live_open_nums.add(pnum)
+                    prs_by_num[pnum] = pr
                     if len(prs_by_num) >= max_prs:
                         break
         if open_prs_truncated:
@@ -411,11 +459,22 @@ def ingest_repository(
             )
             if isinstance(closed_prs, list):
                 for pr in closed_prs:
+                    pr_upd = str(pr.get("updated_at") or "")
+                    if is_delta and pr_upd and pr_upd < prev_ingested_at:
+                        break
                     prs_by_num.setdefault(int(pr["number"]), pr)
                     if len(prs_by_num) >= max_prs:
                         break
 
-        for num in extra_prs or []:
+        # Reconcile previously-open PRs that disappeared from open_prs (merged or closed since last ingest)
+        reconcile_nums: list[int] = []
+        if is_delta and not open_prs_truncated:
+            for prev_num, prev_meta in existing_prs.items():
+                if prev_meta["state"] == "open" and prev_num not in live_open_nums and prev_num not in prs_by_num:
+                    reconcile_nums.append(prev_num)
+
+        extra_pr_set = {int(n) for n in (extra_prs or [])}
+        for num in [*extra_pr_set, *reconcile_nums[:25]]:
             if num not in prs_by_num:
                 pr = client.get_json(f"/repos/{repo}/pulls/{num}")
                 if isinstance(pr, dict) and "number" in pr:
@@ -423,6 +482,21 @@ def ingest_repository(
 
         pr_refs_pending: list[tuple[str, set[int], set[int]]] = []
         for num, pr in prs_by_num.items():
+            cur_upd = str(pr.get("updated_at") or "")
+            cur_state = "merged" if pr.get("merged_at") else str(pr.get("state") or "open").lower()
+            head_obj_peek = pr.get("head")
+            cur_head_ref = str(head_obj_peek.get("ref") or "") if isinstance(head_obj_peek, dict) else ""
+            prev_meta = existing_prs.get(num)
+            if (
+                is_delta
+                and prev_meta is not None
+                and num not in extra_pr_set
+                and prev_meta["updated_at"] == cur_upd
+                and prev_meta["state"] == cur_state
+                and (prev_meta["head_ref"] != "" or not cur_head_ref)
+            ):
+                summary["skipped_unchanged_prs"] += 1
+                continue
             body = str(pr.get("body") or "")
             user = pr.get("user") or {}
             labels = [str(lbl.get("name", "")) for lbl in (pr.get("labels") or []) if isinstance(lbl, dict)]
@@ -458,6 +532,11 @@ def ingest_repository(
                 files=file_paths,
             )
             pr_key = f"{repo}#{num}"
+            if prev_meta is not None:
+                graph.execute(
+                    "MATCH (p:PullRequest {key: $pk})-[r:TOUCHES]->() DELETE r",
+                    {"pk": pr_key},
+                )
             for f_item in file_entries:
                 fp = str(f_item["filename"])
                 lang, cat = classify_file(fp)
@@ -491,28 +570,42 @@ def ingest_repository(
             pr_refs_pending.append((pr_key, closed_refs, mention_refs))
             summary["prs"] += 1
 
-        # 3. Link cross-references after all Issues & PRs exist
+        # 3. Link cross-references after all Issues & PRs exist (including previously ingested nodes)
+        all_issue_nums = existing_issue_nums | set(issues_by_num.keys())
+        all_pr_nums = set(existing_prs.keys()) | set(prs_by_num.keys())
         for issue_key, refs in issue_refs_pending:
             for ref_num in refs:
                 target_key = f"{repo}#{ref_num}"
-                if ref_num in issues_by_num:
+                if ref_num in all_issue_nums:
                     graph.link_issue_mentions_issue(issue_key, target_key)
 
         for pr_key, closed_refs, mention_refs in pr_refs_pending:
             for ref_num in closed_refs:
                 target_key = f"{repo}#{ref_num}"
-                if ref_num in issues_by_num:
+                if ref_num in all_issue_nums:
                     graph.link_pr_issue(pr_key, target_key, rel_type="CLOSES")
             for ref_num in mention_refs:
                 target_key = f"{repo}#{ref_num}"
-                if ref_num in issues_by_num:
+                if ref_num in all_issue_nums:
                     graph.link_pr_issue(pr_key, target_key, rel_type="MENTIONS")
-                elif ref_num in prs_by_num:
+                elif ref_num in all_pr_nums:
                     graph.link_pr_mentions_pr(pr_key, target_key)
 
-        # 4. If no local checkout was given, pull governance/CODEOWNERS/workflows remotely
+        # 4. If no local checkout was given, pull governance/CODEOWNERS/workflows remotely (skip on delta if already populated)
         if local_repo is None:
-            summary["remote_governance_roles"] = _ingest_remote_governance(client, repo, graph)
+            has_remote_gov = False
+            if is_delta:
+                wf_rows = graph.execute("MATCH (w:Workflow) RETURN count(w) AS c")
+                gov_rows = graph.execute(
+                    "MATCH (:Person)-[r:GOVERNS]->(:Repo {full_name: $repo}) RETURN count(r) AS c",
+                    {"repo": repo},
+                )
+                has_remote_gov = bool(
+                    (wf_rows and int(wf_rows[0].get("c") or 0) > 0)
+                    or (gov_rows and int(gov_rows[0].get("c") or 0) > 0)
+                )
+            if not has_remote_gov:
+                summary["remote_governance_roles"] = _ingest_remote_governance(client, repo, graph)
 
     summary["graph_stats"] = graph.stats()
     return summary

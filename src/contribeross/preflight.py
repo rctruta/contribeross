@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime, timezone
 import re
 import shlex
 import time
@@ -33,6 +34,22 @@ _BOT_LOGINS = frozenset(
 def _is_bot_login(login: str) -> bool:
     low = login.lower()
     return low.endswith("[bot]") or low.endswith("-bot") or low in _BOT_LOGINS
+
+
+def normalize_iso_utc(raw: str) -> str:
+    """Normalize any ISO-8601 timestamp (including offset forms) to UTC `YYYY-MM-DDTHH:MM:SSZ`."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _sanitize_fulltext_query(text: str, max_terms: int = 12) -> str:
@@ -1880,6 +1897,7 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
         OPTIONAL MATCH (u:Person)-[:AUTHORED]->(p)
         RETURN p.key AS key, p.number AS number, p.title AS title, p.state AS state,
                coalesce(p.draft, false) AS draft, coalesce(p.url, '') AS url,
+               coalesce(p.created_at, '') AS created_at,
                coalesce(u.login, '') AS author
         LIMIT 1
         """,
@@ -1891,6 +1909,7 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
             "repo": repo,
             "pr": None,
             "conflicts": [],
+            "recent_merges": [],
             "subgraph": {"nodes": [], "edges": []},
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -2044,6 +2063,63 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
             }
         )
 
+    # Post-open merge-lag check: PRs merged onto main AFTER this open PR was created touching same files
+    recent_merges: list[dict[str, Any]] = []
+    pr_created_utc = normalize_iso_utc(str(pr.get("created_at") or ""))
+    if str(pr.get("state") or "").lower() == "open" and pr_created_utc:
+        merged_rows = graph.execute(
+            """
+            MATCH (p:PullRequest {key: $pk})-[my_t:TOUCHES]->(f:File)<-[oth_t:TOUCHES]-(other:PullRequest {state: 'merged'})
+            WHERE other.key <> $pk AND coalesce(other.merged_at, '') <> ''
+            OPTIONAL MATCH (oth_u:Person)-[:AUTHORED]->(other)
+            RETURN other.number AS number, other.key AS key, other.title AS title,
+                   coalesce(other.merged_at, '') AS merged_at,
+                   coalesce(other.url, '') AS url,
+                   coalesce(oth_u.login, '') AS author,
+                   collect(DISTINCT {
+                       path: f.path,
+                       your_adds: coalesce(my_t.additions, 0),
+                       your_dels: coalesce(my_t.deletions, 0),
+                       other_adds: coalesce(oth_t.additions, 0),
+                       other_dels: coalesce(oth_t.deletions, 0),
+                       your_hunks: coalesce(my_t.hunks, []),
+                       other_hunks: coalesce(oth_t.hunks, [])
+                   }) AS overlap_details
+            ORDER BY merged_at DESC
+            """,
+            {"pk": pr_key},
+        )
+        for mr in merged_rows:
+            merged_utc = normalize_iso_utc(str(mr.get("merged_at") or ""))
+            if not merged_utc or merged_utc < pr_created_utc:
+                continue
+            raw_md = sorted(mr["overlap_details"] or [], key=lambda d: str(d.get("path", "")))
+            md_details, m_hunk = _enrich_overlap_hunks(raw_md)
+            if m_hunk == "OVERLAPPING":
+                m_risk = "HIGH"
+                m_rec = f"REBASE NEEDED: PR #{int(mr['number'])} merged {merged_utc[:10]} on overlapping lines."
+            elif m_hunk == "NEARBY" or len(md_details) >= 2:
+                m_risk = "MEDIUM"
+                m_rec = f"REBASE CHECK: PR #{int(mr['number'])} merged {merged_utc[:10]} on nearby/shared files."
+            else:
+                m_risk = "LOW"
+                m_rec = f"REBASE CHECK: PR #{int(mr['number'])} merged {merged_utc[:10]} on disjoint lines."
+            recent_merges.append(
+                {
+                    "number": int(mr["number"]),
+                    "key": str(mr["key"]),
+                    "title": str(mr["title"]),
+                    "merged_at": merged_utc,
+                    "author": str(mr["author"] or ""),
+                    "url": str(mr["url"] or ""),
+                    "overlap": [str(d["path"]) for d in md_details],
+                    "overlap_details": md_details,
+                    "hunk_status": m_hunk,
+                    "risk": m_risk,
+                    "recommendation": m_rec,
+                }
+            )
+
     return {
         "found": True,
         "repo": repo,
@@ -2052,11 +2128,13 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
             "title": str(pr["title"]),
             "state": str(pr["state"]),
             "draft": bool(pr["draft"]),
+            "created_at": pr_created_utc,
             "author": author,
             "url": pr_url,
             "files_url": f"{pr_url}/files" if pr_url else "",
         },
         "conflicts": conflicts,
+        "recent_merges": recent_merges,
         "subgraph": {"nodes": list(nodes.values()), "edges": edges},
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }

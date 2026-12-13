@@ -28,6 +28,7 @@ from contribeross.preflight import (
     run_preflight,
     triage_open_issues,
 )
+from contribeross.report import build_repo_report_data, render_repo_report_markdown
 from contribeross.security_overlay import triage_security_findings
 from contribeross.viz import build_repo_overview_subgraph
 
@@ -278,6 +279,8 @@ __GRAPH_VIEWER_CSS__
     <span class="pill" id="stats-pill">loading...</span>
   </div>
   <div style="display:flex;align-items:center;gap:8px;">
+    <button class="sm" id="export-md-btn" title="Download shareable Markdown checklist report (conflicts, dead code, security, triage)">Export .md</button>
+    <button class="sm" id="export-json-btn" title="Download machine-readable JSON report projected from this Relate .rl graph">Export .json</button>
     <span class="pill relate" id="latency-pill">0 ms</span>
     <span class="pill" id="verdict-pill">OVERVIEW</span>
   </div>
@@ -1743,6 +1746,37 @@ async function bootInitialView() {
   }
 }
 
+async function exportRepoReport(fmt, btn) {
+  const orig = btn.textContent;
+  btn.textContent = "Exporting...";
+  btn.disabled = true;
+  try {
+    const res = await fetch(apiUrl("/api/report", { format: fmt }));
+    if (!res.ok) throw new Error("Export failed (" + res.status + ")");
+    const text = await res.text();
+    const mime = fmt === "md" ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8";
+    const slug = (activeRepoLabel || activeDb || "contribeross").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+    const fname = (slug || "contribeross") + "-report." + fmt;
+    const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    btn.textContent = "Saved!";
+    setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 1400);
+  } catch (_err) {
+    btn.textContent = "Failed";
+    setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 1600);
+  }
+}
+
+document.getElementById("export-md-btn").addEventListener("click", (ev) => exportRepoReport("md", ev.currentTarget));
+document.getElementById("export-json-btn").addEventListener("click", (ev) => exportRepoReport("json", ev.currentTarget));
+
 bootInitialView();
 </script>
 </body>
@@ -1940,6 +1974,15 @@ def dispatch_ui_request(
         if parsed.path == "/api/triage":
             report = triage_open_issues(graph)
             return _json_resp(report.model_dump())
+
+        if parsed.path == "/api/report":
+            qs = parse_qs(parsed.query)
+            fmt = qs.get("format", ["json"])[0].strip().lower()
+            data = build_repo_report_data(graph)
+            if fmt in ("md", "markdown"):
+                md = render_repo_report_markdown(data)
+                return int(HTTPStatus.OK), "text/markdown; charset=utf-8", md.encode("utf-8")
+            return _json_resp(data)
 
         return _json_resp({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
