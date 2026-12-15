@@ -1805,3 +1805,130 @@ def test_directory_target_resolves_git_repo_not_markdown_vault(tmp_path: Path, m
     (plain_dir / "notes.md").write_text("# Notes\n", encoding="utf-8")
     args_bad = parser.parse_args(["report", str(plain_dir), "--dir", str(cache_base)])
     assert args_bad.func(args_bad) == 1
+
+
+def test_parse_pr_target_urls_shorthand_and_bare():
+    from contribeross.cli import _parse_pr_target
+
+    assert _parse_pr_target("https://github.com/apache/datafusion/pull/27842", None) == ("apache/datafusion", 27842)
+    assert _parse_pr_target("https://github.com/apache/datafusion/pull/27842/files?w=1", None) == (
+        "apache/datafusion",
+        27842,
+    )
+    assert _parse_pr_target("apache/datafusion#27842", None) == ("apache/datafusion", 27842)
+    assert _parse_pr_target("apache/datafusion", "#27842") == ("apache/datafusion", 27842)
+    assert _parse_pr_target("27842", None) == ("", 27842)
+    assert _parse_pr_target("apache/datafusion", None) == ("apache/datafusion", None)
+
+
+def test_check_merged_and_closed_pr_lifecycle_and_markdown(tmp_path):
+    from contextlib import redirect_stdout
+    import io
+
+    from contribeross.cli import build_parser
+    from contribeross.preflight import conflict_focus
+
+    cache_base = tmp_path / "cache"
+    cached_rl = cache_base / "repos" / "org__demo.rl"
+    cached_rl.parent.mkdir(parents=True)
+    with ContriberossGraph(cached_rl) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/demo", default_branch="main", ingested_at="2026-12-15T12:00:00Z")
+        g.upsert_file("src/core.rs", language="rust", category="source")
+        g.upsert_pr(
+            "org/demo",
+            10,
+            "Merged parser fix",
+            "merged",
+            merged_at="2026-12-10T10:00:00Z",
+            author="alice",
+            url="https://github.com/org/demo/pull/10",
+            files=["src/core.rs"],
+        )
+        g.upsert_pr(
+            "org/demo",
+            20,
+            "Open refactor touching parser",
+            "open",
+            author="bob",
+            url="https://github.com/org/demo/pull/20",
+            files=["src/core.rs"],
+        )
+        g.upsert_pr(
+            "org/demo",
+            30,
+            "Abandoned experiment",
+            "closed",
+            author="carol",
+            url="https://github.com/org/demo/pull/30",
+            files=["src/core.rs"],
+        )
+        g.link_pr_touches("org/demo#10", "src/core.rs", additions=5, deletions=2, hunks=["10-15"])
+        g.link_pr_touches("org/demo#20", "src/core.rs", additions=4, deletions=1, hunks=["12-18"])
+        g.link_pr_touches("org/demo#30", "src/core.rs", additions=2, deletions=0, hunks=["10-12"])
+
+    with ContriberossGraph(cached_rl, read_only=True) as g:
+        merged_res = conflict_focus(g, 10)
+        assert merged_res["pr_lifecycle"] == "merged"
+        assert len(merged_res["conflicts"]) == 1
+        assert "REBASE NEEDED" in merged_res["conflicts"][0]["recommendation"]
+        closed_res = conflict_focus(g, 30)
+        assert closed_res["pr_lifecycle"] == "closed"
+        assert closed_res["conflicts"] == []
+
+    parser = build_parser()
+    # Default --max-issues on `check` is 0 for fast conflict checks
+    default_args = parser.parse_args(["check", "org/demo#10"])
+    assert default_args.max_issues == 0
+
+    # Merged PR checked via full GitHub URL + --markdown + --strict exits 0 and emits MERGED IMPACT
+    args_m = parser.parse_args(
+        ["check", "https://github.com/org/demo/pull/10", "--dir", str(cache_base), "--markdown", "--strict"]
+    )
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert args_m.func(args_m) == 0
+    md = buf.getvalue()
+    assert "MERGED IMPACT" in md
+    assert "[#20](https://github.com/org/demo/pull/20)" in md
+
+    # Closed (unmerged) PR emits CLOSED and 0 conflicts
+    args_c = parser.parse_args(["check", "org/demo#30", "--dir", str(cache_base), "--markdown"])
+    buf2 = io.StringIO()
+    with redirect_stdout(buf2):
+        assert args_c.func(args_c) == 0
+    assert "CLOSED" in buf2.getvalue()
+
+
+def test_check_single_pr_backfill_only_fetches_missing_pr(tmp_path, monkeypatch):
+    from contribeross import cli
+
+    cache_base = tmp_path / "cache"
+    cached_rl = cache_base / "repos" / "org__fast.rl"
+    cached_rl.parent.mkdir(parents=True)
+    with ContriberossGraph(cached_rl) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/fast", default_branch="main", ingested_at="2026-12-15T12:00:00Z")
+        g.upsert_pr("org/fast", 1, "Existing PR", "open", author="alice")
+
+    captured: dict[str, object] = {}
+
+    def _fake_ingest(**kwargs):
+        captured.update(kwargs)
+        return {"prs": 1, "issues": 0, "incremental": True}
+
+    monkeypatch.setattr(cli, "ingest_repository", _fake_ingest)
+    cli._resolve_ui_targets(
+        ["org/fast"],
+        refresh=False,
+        full_refresh=False,
+        max_prs=40,
+        max_issues=0,
+        extra_prs=[99],
+        cache_base=cache_base,
+        yes=True,
+    )
+    assert captured["max_prs"] == 0
+    assert captured["max_issues"] == 0
+    assert captured["extra_prs"] == [99]
+    assert captured["incremental"] is True

@@ -1,0 +1,72 @@
+name: reusable-morning-digest
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "GitHub owner/repo slug (defaults to caller repository)"
+        type: string
+        required: false
+        default: ""
+      max-prs:
+        description: "Maximum recent PRs to index in the Relate graph"
+        type: number
+        required: false
+        default: 40
+      max-issues:
+        description: "Maximum recent issues to index in the Relate graph"
+        type: number
+        required: false
+        default: 40
+      limit:
+        description: "Maximum safe-to-pick issues to include in the digest"
+        type: number
+        required: false
+        default: 25
+      contribeross-version:
+        description: "PyPI version pin for contribeross (empty uses latest)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+jobs:
+  morning-digest:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Restore cached Relate .rl graph
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .contribeross-cache
+          key: contribeross-digest-${{ inputs.repo || github.repository }}-${{ github.run_id }}
+          restore-keys: |
+            contribeross-digest-${{ inputs.repo || github.repository }}-
+
+      - name: Generate incremental Relate morning digest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ inputs.repo || github.repository }}
+          MAX_PRS: ${{ inputs.max-prs }}
+          MAX_ISSUES: ${{ inputs.max-issues }}
+          ISSUE_LIMIT: ${{ inputs.limit }}
+          PKG_VERSION: ${{ inputs.contribeross-version }}
+        run: |
+          set -euo pipefail
+          PKG="contribeross"
+          if [ -n "$PKG_VERSION" ]; then
+            PKG="contribeross==${PKG_VERSION}"
+          fi
+          uvx --from "$PKG" contribeross report "$TARGET_REPO" \
+            --refresh \
+            --dir .contribeross-cache \
+            --max-prs "$MAX_PRS" \
+            --max-issues "$MAX_ISSUES" \
+            --limit "$ISSUE_LIMIT" \
+            --out contribeross-digest.md
+          cat contribeross-digest.md >> "$GITHUB_STEP_SUMMARY"

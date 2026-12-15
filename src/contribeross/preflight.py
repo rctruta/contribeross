@@ -1898,6 +1898,7 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
         RETURN p.key AS key, p.number AS number, p.title AS title, p.state AS state,
                coalesce(p.draft, false) AS draft, coalesce(p.url, '') AS url,
                coalesce(p.created_at, '') AS created_at,
+               coalesce(p.merged_at, '') AS merged_at,
                coalesce(u.login, '') AS author
         LIMIT 1
         """,
@@ -1908,6 +1909,7 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
             "found": False,
             "repo": repo,
             "pr": None,
+            "pr_lifecycle": "missing",
             "conflicts": [],
             "recent_merges": [],
             "subgraph": {"nodes": [], "edges": []},
@@ -1918,31 +1920,43 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
     pr_key = str(pr["key"])
     pr_url = str(pr["url"] or "")
     author = str(pr["author"] or "")
+    pr_state_norm = str(pr.get("state") or "open").lower()
+    pr_merged_utc = normalize_iso_utc(str(pr.get("merged_at") or ""))
+    if pr_state_norm == "merged" or pr_merged_utc:
+        pr_lifecycle = "merged"
+    elif pr_state_norm == "closed":
+        pr_lifecycle = "closed"
+    else:
+        pr_lifecycle = "open"
 
-    conf_rows = graph.execute(
-        """
-        MATCH (p:PullRequest {key: $pk})-[my_t:TOUCHES]->(f:File)<-[oth_t:TOUCHES]-(other:PullRequest {state: 'open'})
-        WHERE other.key <> $pk
-        OPTIONAL MATCH (oth_u:Person)-[:AUTHORED]->(other)
-        OPTIONAL MATCH (:Person)-[rev:REVIEWED]->(other)
-        RETURN other.number AS number, other.key AS key, other.title AS title,
-               coalesce(other.draft, false) AS draft,
-               coalesce(other.updated_at, '') AS updated_at,
-               coalesce(other.url, '') AS url,
-               coalesce(oth_u.login, '') AS author,
-               collect(DISTINCT rev.state) AS rev_states,
-               collect(DISTINCT {
-                   path: f.path,
-                   your_adds: coalesce(my_t.additions, 0),
-                   your_dels: coalesce(my_t.deletions, 0),
-                   other_adds: coalesce(oth_t.additions, 0),
-                   other_dels: coalesce(oth_t.deletions, 0),
-                   your_hunks: coalesce(my_t.hunks, []),
-                   other_hunks: coalesce(oth_t.hunks, [])
-               }) AS overlap_details
-        ORDER BY CASE WHEN coalesce(other.draft, false) THEN 1 ELSE 0 END, other.number DESC
-        """,
-        {"pk": pr_key},
+    conf_rows = (
+        []
+        if pr_lifecycle == "closed"
+        else graph.execute(
+            """
+            MATCH (p:PullRequest {key: $pk})-[my_t:TOUCHES]->(f:File)<-[oth_t:TOUCHES]-(other:PullRequest {state: 'open'})
+            WHERE other.key <> $pk
+            OPTIONAL MATCH (oth_u:Person)-[:AUTHORED]->(other)
+            OPTIONAL MATCH (:Person)-[rev:REVIEWED]->(other)
+            RETURN other.number AS number, other.key AS key, other.title AS title,
+                   coalesce(other.draft, false) AS draft,
+                   coalesce(other.updated_at, '') AS updated_at,
+                   coalesce(other.url, '') AS url,
+                   coalesce(oth_u.login, '') AS author,
+                   collect(DISTINCT rev.state) AS rev_states,
+                   collect(DISTINCT {
+                       path: f.path,
+                       your_adds: coalesce(my_t.additions, 0),
+                       your_dels: coalesce(my_t.deletions, 0),
+                       other_adds: coalesce(oth_t.additions, 0),
+                       other_dels: coalesce(oth_t.deletions, 0),
+                       your_hunks: coalesce(my_t.hunks, []),
+                       other_hunks: coalesce(oth_t.hunks, [])
+                   }) AS overlap_details
+            ORDER BY CASE WHEN coalesce(other.draft, false) THEN 1 ELSE 0 END, other.number DESC
+            """,
+            {"pk": pr_key},
+        )
     )
 
     nodes: dict[str, dict[str, Any]] = {}
@@ -1991,6 +2005,24 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
             my_pr_num=int(pr["number"]),
             hunk_status=hunk_status,
         )
+        if pr_lifecycle == "merged":
+            other_ref = f"#{int(cr['number'])}"
+            other_at = f" (@{cr['author']})" if cr.get("author") else ""
+            if hunk_status == "OVERLAPPING":
+                rec = (
+                    f"REBASE NEEDED: Open PR {other_ref}{other_at} edits overlapping lines already merged "
+                    f"in #{int(pr['number'])}. Rebase {other_ref} onto main."
+                )
+            elif hunk_status == "NEARBY" or len(overlap_paths) >= 2:
+                rec = (
+                    f"REBASE CHECK: Open PR {other_ref}{other_at} touches nearby/shared files merged "
+                    f"in #{int(pr['number'])}."
+                )
+            else:
+                rec = (
+                    f"LOW IMPACT: Open PR {other_ref}{other_at} touches disjoint lines in file(s) merged "
+                    f"in #{int(pr['number'])}."
+                )
         oth_url = str(cr["url"] or "")
         oth_id = f"PR:{cr['key']}"
         nodes[oth_id] = {
@@ -2123,12 +2155,14 @@ def conflict_focus(graph: ContriberossGraph, pr_number: int) -> dict[str, Any]:
     return {
         "found": True,
         "repo": repo,
+        "pr_lifecycle": pr_lifecycle,
         "pr": {
             "number": int(pr["number"]),
             "title": str(pr["title"]),
-            "state": str(pr["state"]),
+            "state": pr_lifecycle,
             "draft": bool(pr["draft"]),
             "created_at": pr_created_utc,
+            "merged_at": pr_merged_utc,
             "author": author,
             "url": pr_url,
             "files_url": f"{pr_url}/files" if pr_url else "",

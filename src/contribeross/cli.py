@@ -874,6 +874,7 @@ def _resolve_ui_targets(
             if cache_rl.is_dir():
                 shutil.rmtree(cache_rl)
             need_ingest = refresh or full_refresh or not cache_rl.is_file()
+            missing_extra_prs: list[int] = []
             if not need_ingest and extra_prs:
                 with ContriberossGraph(cache_rl, read_only=True) as g_chk:
                     for pr_num in extra_prs:
@@ -882,8 +883,9 @@ def _resolve_ui_targets(
                             {"n": int(pr_num)},
                         )
                         if not found:
-                            need_ingest = True
-                            break
+                            missing_extra_prs.append(int(pr_num))
+                if missing_extra_prs:
+                    need_ingest = True
             if need_ingest:
                 # Keep the `.rl` suffix so Relate writes a single portable .rl file (not a directory!)
                 tmp_rl = cache_rl.with_name(f".{cache_rl.stem}.tmp.rl")
@@ -895,21 +897,28 @@ def _resolve_ui_targets(
                     except OSError:
                         pass
                 use_incremental = (not full_refresh) and _copy_existing_rl_nofollow(cache_rl, tmp_rl)
-                mode_label = "Refreshing (incremental delta)" if use_incremental else "Ingesting live GitHub repo"
+                backfill_pr_only = bool(use_incremental and not refresh and not full_refresh and missing_extra_prs)
+                if backfill_pr_only:
+                    pr_list = ", ".join(f"#{n}" for n in missing_extra_prs)
+                    mode_label = f"Fetching PR {pr_list} into cached"
+                elif use_incremental:
+                    mode_label = "Refreshing (incremental delta)"
+                else:
+                    mode_label = "Ingesting live GitHub repo"
                 console.print(
-                    f"[cyan]{mode_label} [bold]{escape_markup(raw)}[/bold] into {cache_rl}...[/cyan]"
+                    f"[cyan]{mode_label} [bold]{escape_markup(raw)}[/bold] ({cache_rl})...[/cyan]"
                 )
                 with ContriberossGraph(tmp_rl, read_only=False) as g:
                     summary = ingest_repository(
                         repo=raw,
                         graph=g,
-                        max_prs=max_prs,
-                        max_issues=max_issues,
-                        extra_prs=extra_prs,
+                        max_prs=0 if backfill_pr_only else max_prs,
+                        max_issues=0 if backfill_pr_only else max_issues,
+                        extra_prs=missing_extra_prs if backfill_pr_only else extra_prs,
                         incremental=use_incremental,
                     )
                 tmp_rl.replace(cache_rl)
-                if summary.get("incremental"):
+                if summary.get("incremental") and not backfill_pr_only:
                     console.print(
                         f"[dim]Delta refresh complete: updated {summary.get('prs', 0)} PR(s), "
                         f"{summary.get('issues', 0)} issue(s), skipped {summary.get('skipped_unchanged_prs', 0)} unchanged PR(s).[/dim]"
@@ -926,18 +935,15 @@ def _print_quickstart() -> None:
     console.print(
         Panel(
             "[bold]Embedded OSS Preflight & Contributor Graph powered by Relate by Neo4j[/bold]\n\n"
-            "[bold cyan]1. Daily PR or Pre-Submission Branch Conflict Check:[/bold cyan]\n"
-            "   [green]uvx contribeross check[/green]                           [dim]# check your local git branch before pushing[/dim]\n"
-            "   [green]uvx contribeross check <owner>/<repo> <pr#>[/green]      [dim]# check a PR for open collisions (--ui to inspect)[/dim]\n\n"
-            "[bold cyan]2. Launch the OSS Preflight Explorer (prebuilt 3-repo demo or live repo):[/bold cyan]\n"
-            "   [green]uvx contribeross ui --demo[/green]  [dim](asks before downloading; add --dir <path> or --yes)[/dim]\n"
-            "   [green]uvx contribeross ui <owner>/<repo> --open[/green]\n\n"
-            "[bold cyan]3. Generate a Cross-Repo Contributor Graph Portfolio for ANY GitHub user:[/bold cyan]\n"
-            "   [green]uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html[/green]\n\n"
-            "[bold cyan]4. Export a Shareable Report, Agent Brief, or run the 13-tool MCP server:[/bold cyan]\n"
-            "   [green]uvx contribeross report <owner>/<repo> --out report.md[/green]\n"
-            "   [green]uvx contribeross handoff repo.rl --contributor @<github-handle>[/green]\n"
-            "   [green]uvx contribeross mcp --db repo.rl[/green]\n\n"
+            "[bold cyan]1. Check PR or Local Branch Conflicts (no clone needed for GitHub URLs):[/bold cyan]\n"
+            "   [green]uvx contribeross check[/green]                                              [dim]# check local branch before pushing[/dim]\n"
+            "   [green]uvx contribeross check https://github.com/owner/repo/pull/123[/green]        [dim]# check any PR URL (or owner/repo#123)[/dim]\n"
+            "   [green]uvx contribeross check --ui[/green]                                          [dim]# inspect conflicts visually[/dim]\n\n"
+            "[bold cyan]2. Map Your OSS Contributions (zero-CDN Interactive Graph Portfolio):[/bold cyan]\n"
+            "   [green]uvx contribeross profile <github-handle> --html portfolio-graph.html[/green]\n\n"
+            "[bold cyan]3. Automation (GitHub Actions Morning Digest / PR Check & MCP Server):[/bold cyan]\n"
+            "   [green]uvx contribeross report <owner>/<repo> --refresh --out digest.md[/green]     [dim]# weekday cron step summary[/dim]\n"
+            "   [green]uvx contribeross mcp --db repo.rl[/green]                                    [dim]# 13-tool FastMCP server[/dim]\n\n"
             "[dim]Run `contribeross --help` for all subcommands and flags.[/dim]",
             title=f"contribeross v{__version__}",
             border_style="blue",
@@ -983,17 +989,171 @@ def _parse_pr_arg(raw: str | None) -> int | None:
     return int(cleaned) if cleaned.isdigit() else None
 
 
+def _parse_pr_target(target_arg: str, pr_arg_raw: str | None) -> tuple[str, int | None]:
+    """Parse PR check inputs: GitHub PR URL, `owner/repo#123`, `owner/repo 123`, or bare `123`."""
+    target = (target_arg or "").strip()
+    pr_num = _parse_pr_arg(pr_arg_raw)
+    if not target or pr_num is not None:
+        return target, pr_num
+
+    # 1. GitHub PR URL: https://github.com/<owner>/<repo>/pull/<num>[/files|...]
+    lower = target.lower()
+    if lower.startswith(("https://github.com/", "http://github.com/", "github.com/")):
+        path_part = target.split("github.com/", 1)[1].split("?", 1)[0].split("#", 1)[0]
+        parts = [p for p in path_part.split("/") if p]
+        if len(parts) >= 4 and parts[2] in ("pull", "pulls") and parts[3].isdigit():
+            slug = f"{parts[0]}/{parts[1]}"
+            if is_valid_repo_slug(slug):
+                return slug, int(parts[3])
+
+    # 2. Shorthand `owner/repo#123`
+    if "#" in target and not Path(target).exists():
+        left, right = target.rsplit("#", 1)
+        if right.isdigit() and is_valid_repo_slug(left):
+            return left, int(right)
+
+    # 3. Single PR number inside a git checkout (`contribeross check 227` or `#227`)
+    bare_num = _parse_pr_arg(target)
+    if bare_num is not None and not Path(target).exists():
+        return "", bare_num
+
+    return target, None
+
+
+def _md_escape_cell(text: str) -> str:
+    return str(text or "").replace("|", "\\|").replace("\n", " ").strip()
+
+
+def _render_pr_check_markdown(data: dict[str, Any]) -> str:
+    pr = data["pr"]
+    lifecycle = str(data.get("pr_lifecycle") or pr.get("state") or "open").lower()
+    conflicts = list(data.get("conflicts") or [])
+    recent_merges = list(data.get("recent_merges") or [])
+    pr_link = f"[#{pr['number']}]({pr['url']})" if pr.get("url") else f"#{pr['number']}"
+    merged_date = str(pr.get("merged_at") or "")[:10]
+
+    lines: list[str] = []
+    if lifecycle == "closed":
+        lines.append(f"### ⚪ CLOSED — PR {pr_link} is closed (not merged)")
+        lines.append(f"> **{_md_escape_cell(str(pr['title']))}** (`{data['repo']}`, {data['elapsed_ms']} ms)")
+        return "\n".join(lines) + "\n"
+
+    if lifecycle == "merged":
+        if not conflicts:
+            lines.append(
+                f"### ✅ MERGED — PR {pr_link} (merged {merged_date or 'on base'}) has 0 overlapping open PRs"
+            )
+            lines.append(f"> **{_md_escape_cell(str(pr['title']))}** (`{data['repo']}`, {data['elapsed_ms']} ms)")
+            return "\n".join(lines) + "\n"
+        lines.append(
+            f"### 🔀 MERGED IMPACT — PR {pr_link} (merged {merged_date or 'on base'}) "
+            f"touches files still edited by {len(conflicts)} open PR(s)"
+        )
+        lines.append(f"> **{_md_escape_cell(str(pr['title']))}** (`{data['repo']}`, {data['elapsed_ms']} ms)")
+        lines.append("")
+        lines.append("#### Open PRs Impacted by This Merge (Rebase Check)")
+        lines.append("| Open PR | Risk | Shared Files & Hunks | Recommended Action |")
+        lines.append("| --- | --- | --- | --- |")
+        for c in conflicts[:15]:
+            c_link = f"[#{c['number']}]({c['url']})" if c.get("url") else f"#{c['number']}"
+            if c.get("draft"):
+                c_link += " (draft)"
+            files_desc = "; ".join(
+                f"`{d['path']}`" + (f" ({d['hunk_summary']})" if d.get("hunk_summary") else "")
+                for d in (c.get("overlap_details") or [])[:3]
+            )
+            lines.append(
+                f"| {c_link} | **{c['risk']}** | {_md_escape_cell(files_desc)} | "
+                f"{_md_escape_cell(str(c.get('recommendation') or ''))} |"
+            )
+        return "\n".join(lines) + "\n"
+
+    # Open PR
+    if not conflicts and not recent_merges:
+        lines.append(f"### ✅ PASS — PR {pr_link} has 0 overlapping open PRs or post-open merges")
+        lines.append(f"> **{_md_escape_cell(str(pr['title']))}** (`{data['repo']}`, {data['elapsed_ms']} ms)")
+        return "\n".join(lines) + "\n"
+
+    high_n = sum(1 for c in conflicts if c.get("risk") == "HIGH")
+    icon = "🛑" if high_n else "⚠️"
+    if conflicts:
+        verdict = f"{'STOP' if high_n else 'CAUTION'} — PR {pr_link} overlaps with {len(conflicts)} open PR(s)"
+    else:
+        verdict = f"CAUTION — PR {pr_link} has {len(recent_merges)} post-open merge(s) on shared files"
+    lines.append(f"### {icon} {verdict}")
+    lines.append(f"> **{_md_escape_cell(str(pr['title']))}** (`{data['repo']}`, {data['elapsed_ms']} ms)")
+    if conflicts:
+        lines.append("")
+        lines.append("#### Overlapping Open PRs")
+        lines.append("| PR | Risk | Shared Files & Hunks | Next Step |")
+        lines.append("| --- | --- | --- | --- |")
+        for c in conflicts[:15]:
+            c_link = f"[#{c['number']}]({c['url']})" if c.get("url") else f"#{c['number']}"
+            if c.get("draft"):
+                c_link += " (draft)"
+            files_desc = "; ".join(
+                f"`{d['path']}`" + (f" ({d['hunk_summary']})" if d.get("hunk_summary") else "")
+                for d in (c.get("overlap_details") or [])[:3]
+            )
+            lines.append(
+                f"| {c_link} | **{c['risk']}** | {_md_escape_cell(files_desc)} | "
+                f"{_md_escape_cell(str(c.get('recommendation') or ''))} |"
+            )
+    if recent_merges:
+        lines.append("")
+        lines.append("#### Merged Since PR Opened (Rebase Check)")
+        lines.append("| Merged PR | Risk | Shared Files & Hunks | Next Step |")
+        lines.append("| --- | --- | --- | --- |")
+        for m in recent_merges[:10]:
+            m_link = f"[#{m['number']}]({m['url']})" if m.get("url") else f"#{m['number']}"
+            m_date = str(m.get("merged_at") or "")[:10]
+            files_desc = "; ".join(
+                f"`{d['path']}`" + (f" ({d['hunk_summary']})" if d.get("hunk_summary") else "")
+                for d in (m.get("overlap_details") or [])[:3]
+            )
+            lines.append(
+                f"| {m_link} ({m_date}) | **{m['risk']}** | {_md_escape_cell(files_desc)} | "
+                f"{_md_escape_cell(str(m.get('recommendation') or ''))} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def _render_branch_check_markdown(report: Any) -> str:
+    icon = "✅" if (not report.has_conflicts and not report.has_merge_lag) else ("🛑" if report.verdict.startswith("STOP") else "⚠️")
+    lines = [
+        f"### {icon} {report.verdict}",
+        f"> Branch `{report.branch}` vs `{report.base_ref}` ({len(report.changed_files)} changed file(s), {report.elapsed_ms} ms)",
+    ]
+    if report.conflicts:
+        lines.extend(["", "#### Colliding Open PRs", "| PR | Risk | File & Hunk Proximity | Action |", "| --- | --- | --- | --- |"])
+        for c in report.conflicts[:15]:
+            files_desc = "; ".join(
+                f"`{d['path']}`" + (f" ({d['hunk_summary']})" if d.get("hunk_summary") else "")
+                for d in c.overlap_details[:3]
+            )
+            lines.append(
+                f"| #{c.number}{' (draft)' if c.draft else ''} | **{c.risk}** | "
+                f"{_md_escape_cell(files_desc)} | {_md_escape_cell(c.recommendation)} |"
+            )
+    if report.recent_merged_conflicts:
+        lines.extend(["", "#### Merged Since You Branched (Rebase Check)", "| Merged PR | Risk | File & Hunk Proximity | Action |", "| --- | --- | --- | --- |"])
+        for m in report.recent_merged_conflicts[:10]:
+            files_desc = "; ".join(
+                f"`{d['path']}`" + (f" ({d['hunk_summary']})" if d.get("hunk_summary") else "")
+                for d in m.overlap_details[:3]
+            )
+            lines.append(
+                f"| #{m.number} ({m.merged_at[:10]}) | **{m.risk}** | "
+                f"{_md_escape_cell(files_desc)} | {_md_escape_cell(m.recommendation)} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
-    """Fast daily check: `contribeross check [<repo|db.rl>] [<pr#>]` or local git branch diff."""
-    target_arg = (args.target or "").strip()
-    pr_arg = _parse_pr_arg(args.pr)
+    """Fast daily check: `contribeross check [<url|repo#pr|repo pr#|db.rl>]` or local git branch diff."""
+    target_arg, pr_arg = _parse_pr_target(args.target or "", args.pr)
 
-    # Support `contribeross check 227` (single PR number inside a git checkout)
-    if target_arg and pr_arg is None and _parse_pr_arg(target_arg) is not None and not Path(target_arg).exists():
-        pr_arg = _parse_pr_arg(target_arg)
-        target_arg = ""
-
-    # Mode 1: Specific PR check (reviewer / maintainer quick check)
+    # Mode 1: Specific PR check (reviewer / maintainer quick check or post-merge impact)
     if pr_arg is not None:
         if not target_arg:
             if args.db:
@@ -1004,7 +1164,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 if not target_arg:
                     raise ValueError(
                         "Could not detect a GitHub remote slug from this checkout. "
-                        "Pass `<owner>/<repo>` or `--db <path.rl>` explicitly."
+                        "Pass a GitHub PR URL, `<owner>/<repo>#<pr#>`, or `--db <path.rl>` explicitly."
                     )
         db_paths = _resolve_ui_targets(
             [target_arg],
@@ -1024,13 +1184,76 @@ def _cmd_check(args: argparse.Namespace) -> int:
             console.print(f"[red]PR #{pr_arg} not found in {escape_markup(db_path)}.[/red]")
             return 1
 
-        if args.json:
-            print(json.dumps(data, indent=2, default=str))
-            return 1 if (args.strict and data["conflicts"]) else 0
-
         pr = data["pr"]
+        lifecycle = str(data.get("pr_lifecycle") or pr.get("state") or "open").lower()
         conflicts = data["conflicts"]
         recent_merges = list(data.get("recent_merges") or [])
+        strict_fail = bool(args.strict and lifecycle == "open" and conflicts)
+
+        if args.json:
+            print(json.dumps(data, indent=2, default=str))
+            return 1 if strict_fail else 0
+
+        if getattr(args, "markdown", False):
+            print(_render_pr_check_markdown(data), end="")
+            return 1 if strict_fail else 0
+
+        if lifecycle == "closed":
+            console.print(
+                Panel(
+                    f"[bold dim]CLOSED — PR #{pr['number']} is closed (not merged)[/bold dim]\n"
+                    f"[bold]{escape_markup(str(pr['title']))}[/bold] ({escape_markup(str(data['repo']))}, {data['elapsed_ms']} ms)",
+                    title="contribeross check",
+                    border_style="dim",
+                )
+            )
+            return 0
+
+        if lifecycle == "merged":
+            merged_date = str(pr.get("merged_at") or "")[:10]
+            if not conflicts:
+                console.print(
+                    Panel(
+                        f"[bold green]MERGED — PR #{pr['number']} (merged {merged_date or 'on base'}) has 0 overlapping open PRs[/bold green]\n"
+                        f"[bold]{escape_markup(str(pr['title']))}[/bold] ({escape_markup(str(data['repo']))}, {data['elapsed_ms']} ms)",
+                        title="contribeross check",
+                        border_style="green",
+                    )
+                )
+                if args.ui:
+                    return _launch_ui_focused(db_path, query_params={"pr": pr_arg}, port=args.port)
+                return 0
+            console.print(
+                Panel(
+                    f"[bold cyan]MERGED IMPACT — PR #{pr['number']} (merged {merged_date or 'on base'}) overlaps with {len(conflicts)} open PR(s) that may need a rebase[/bold cyan]\n"
+                    f"[bold]{escape_markup(str(pr['title']))}[/bold] ({escape_markup(str(data['repo']))}, {data['elapsed_ms']} ms)\n"
+                    f"[dim]Inspect visually: `contribeross check {escape_markup(target_arg)}#{pr_arg} --ui`[/dim]",
+                    title="contribeross check",
+                    border_style="cyan",
+                )
+            )
+            t = Table(title=f"Open PRs Impacted by Merged PR #{pr['number']} (Rebase Check)")
+            t.add_column("Open PR", style="cyan", no_wrap=True)
+            t.add_column("Risk", no_wrap=True)
+            t.add_column("Shared Files & Hunks", overflow="fold", ratio=2)
+            t.add_column("Next Step", overflow="fold", ratio=2)
+            for c in conflicts[:12]:
+                rc = "red" if c["risk"] == "HIGH" else ("yellow" if c["risk"] == "MEDIUM" else "green")
+                files_desc = "; ".join(
+                    f"{d['path']}" + (f" [{d['hunk_summary']}]" if d.get("hunk_summary") else "")
+                    for d in (c.get("overlap_details") or [])[:3]
+                )
+                t.add_row(
+                    f"#{c['number']}" + (" (draft)" if c.get("draft") else ""),
+                    f"[{rc}]{c['risk']}[/{rc}]",
+                    escape_markup(files_desc),
+                    escape_markup(str(c.get("recommendation") or "")),
+                )
+            console.print(t)
+            if args.ui:
+                return _launch_ui_focused(db_path, query_params={"pr": pr_arg}, port=args.port)
+            return 0
+
         if not conflicts and not recent_merges:
             console.print(
                 Panel(
@@ -1055,7 +1278,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             Panel(
                 f"[bold {border}]{headline}[/bold {border}]\n"
                 f"[bold]{escape_markup(str(pr['title']))}[/bold] ({escape_markup(str(data['repo']))}, {data['elapsed_ms']} ms)\n"
-                f"[dim]Inspect visually: `contribeross check {escape_markup(target_arg)} {pr_arg} --ui`[/dim]",
+                f"[dim]Inspect visually: `contribeross check {escape_markup(target_arg)}#{pr_arg} --ui`[/dim]",
                 title="contribeross check",
                 border_style=border,
             )
@@ -1100,7 +1323,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             console.print(tm)
         if args.ui:
             return _launch_ui_focused(db_path, query_params={"pr": pr_arg}, port=args.port)
-        return 1 if (args.strict and conflicts) else 0
+        return 1 if strict_fail else 0
 
     # Mode 2: Local git branch pre-submission check (contributor workflow)
     ctx = detect_local_git_context(args.repo_dir, base_ref=args.base or "")
@@ -1132,6 +1355,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
     if args.json:
         print(report.model_dump_json(indent=2))
+        return 1 if (args.strict and report.has_conflicts) else 0
+
+    if getattr(args, "markdown", False):
+        print(_render_branch_check_markdown(report), end="")
         return 1 if (args.strict and report.has_conflicts) else 0
 
     if not report.has_conflicts and not report.has_merge_lag and not report.dead_code_warnings:
@@ -1451,19 +1678,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chk = sub.add_parser(
         "check",
-        help="Daily pre-PR branch check (`contribeross check`) or reviewer PR conflict check (`contribeross check <repo> <pr#>`).",
+        help="Check local branch diff (`contribeross check`) or any GitHub PR URL / `owner/repo#pr` for conflicts & merge impact.",
     )
     p_chk.add_argument(
         "target",
         nargs="?",
         default="",
-        help="Optional GitHub owner/repo slug, local .rl file, or PR # (auto-detects local git repo if omitted)",
+        help="Optional GitHub PR URL, `owner/repo#pr`, `owner/repo`, local .rl file, or PR # (auto-detects local git repo if omitted)",
     )
     p_chk.add_argument(
         "pr",
         nargs="?",
         default=None,
-        help="Optional PR number to check for overlapping open PRs (omit to check local git branch diff)",
+        help="Optional PR number when target is `owner/repo` or `.rl` (omit to check local git branch diff)",
     )
     p_chk.add_argument("--db", default=None, help="Existing local Relate .rl snapshot to check against offline")
     p_chk.add_argument("--base", default="", help="Git base ref for local branch diff (auto-detects upstream/main or origin/main)")
@@ -1473,10 +1700,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--refresh", action="store_true", help="Incremental delta refresh of cached GitHub snapshot before checking")
     p_chk.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest of GitHub snapshot before checking")
     p_chk.add_argument("--max-prs", type=int, default=40, help="Max recent PRs when auto-ingesting (default: 40)")
-    p_chk.add_argument("--max-issues", type=int, default=40, help="Max recent issues when auto-ingesting (default: 40)")
+    p_chk.add_argument("--max-issues", type=int, default=0, help="Max recent issues when auto-ingesting (default: 0 for fast conflict checks)")
     p_chk.add_argument("--ui", action="store_true", help="Launch the interactive Web UI focused directly on the PR or conflicting file")
     p_chk.add_argument("--port", type=int, default=None, help="Local port for --ui (default: 8765)")
     p_chk.add_argument("--strict", action="store_true", help="Exit with code 1 when open PR collisions are found (for CI / pre-push hooks)")
+    p_chk.add_argument("--markdown", action="store_true", help="Output clean GitHub-flavored Markdown (ideal for $GITHUB_STEP_SUMMARY)")
     p_chk.add_argument("--json", action="store_true", help="Output JSON report")
     p_chk.set_defaults(func=_cmd_check)
 
