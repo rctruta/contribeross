@@ -26,9 +26,12 @@ permissions:
 jobs:
   digest:
     uses: rctruta/contribeross/.github/workflows/reusable-morning-digest.yml@v0.3.2
-    with:
-      max-prs: 40
-      max-issues: 40
+    # All inputs are optional; defaults are max-prs: 40, max-issues: 40, limit: 25.
+    # For high-traffic repos, raise max-prs (e.g. 100):
+    # with:
+    #   max-prs: 100
+    #   max-issues: 60
+    #   limit: 25
 ```
 
 ---
