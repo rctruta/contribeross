@@ -60,14 +60,16 @@ jobs:
           if [ -n "$PKG_VERSION" ]; then
             PKG="contribeross==${PKG_VERSION}"
           fi
-          ARGS=("${TARGET_REPO}#${PR_NUMBER}" "--refresh" "--dir" ".contribeross-cache" "--max-prs" "$MAX_PRS" "--markdown")
+          ARGS=("${TARGET_REPO}#${PR_NUMBER}" "--refresh" "--dir" ".contribeross-cache" "--max-prs" "$MAX_PRS" "--markdown" "--out" "contribeross-check.md")
           if [ "$STRICT_MODE" = "true" ]; then
             ARGS+=("--strict")
           fi
           set +e
-          uvx --from "$PKG" contribeross check "${ARGS[@]}" > contribeross-check.md
+          uvx --from "$PKG" contribeross check "${ARGS[@]}"
           RC=$?
           set -e
-          cat contribeross-check.md >> "$GITHUB_STEP_SUMMARY"
-          cat contribeross-check.md
+          if [ -f contribeross-check.md ]; then
+            cat contribeross-check.md >> "$GITHUB_STEP_SUMMARY"
+            cat contribeross-check.md
+          fi
           exit "$RC"
