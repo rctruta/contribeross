@@ -120,11 +120,19 @@ jobs:
               "release.json": {"schemaVersion": 1, "label": "release", "message": tag, "color": "blue"},
               "sha.json": {"schemaVersion": 1, "label": "pin", "message": sha[:12], "color": "0969DA"},
               "latest.json": {"tag": tag, "sha": sha},
+              "marketplace.json": {
+                  "schemaVersion": 1,
+                  "label": "Marketplace",
+                  "message": tag,
+                  "color": "2088FF",
+                  "namedLogo": "githubactions",
+                  "logoColor": "white",
+              },
           }
           for name, payload in badges.items():
               (out / name).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
           PY
-          git -C "$BADGE_TMP" add pypi.json release.json sha.json latest.json
+          git -C "$BADGE_TMP" add pypi.json release.json sha.json latest.json marketplace.json
           if ! git -C "$BADGE_TMP" diff --cached --quiet; then
             git -C "$BADGE_TMP" commit -q -m "chore: update release badges to ${TAG}"
             git -C "$BADGE_TMP" push "$REMOTE_URL" badges:refs/heads/badges
