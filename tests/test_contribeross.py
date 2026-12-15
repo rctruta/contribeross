@@ -2173,3 +2173,14 @@ def test_sync_release_version_syncs_reusable_workflows(tmp_path):
     changes = mod.sync_versions("v0.3.2", root=tmp_path)
     assert any("reusable-pr-check.yml: 0.3.1 -> 0.3.2" in c for c in changes)
     assert 'default: "0.3.2"' in (tmp_path / ".github" / "workflows" / "reusable-pr-check.yml").read_text(encoding="utf-8")
+
+
+def test_root_marketplace_action_yml_contract():
+    import yaml
+
+    action_path = Path(__file__).resolve().parents[1] / "action.yml"
+    doc = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+    assert doc["name"] == "contribeross"
+    assert doc["branding"]["icon"] == "git-pull-request"
+    assert doc["runs"]["using"] == "composite"
+    assert set(doc["inputs"].keys()) >= {"mode", "repo", "pr-number", "target", "strict", "write-summary", "version"}

@@ -1,0 +1,163 @@
+name: contribeross
+description: Catch colliding open PRs, post-merge rebase impact, circular code/workflow DAGs, and morning OSS digests via Relate.
+author: Ramona C. Truta
+
+branding:
+  icon: git-pull-request
+  color: blue
+
+inputs:
+  mode:
+    description: Execution mode ('pr-check', 'morning-digest', or 'graph-audit').
+    required: false
+    default: "pr-check"
+  repo:
+    description: GitHub owner/repo slug (defaults to caller repository).
+    required: false
+    default: ""
+  pr-number:
+    description: Pull request number (required for mode 'pr-check'; auto-falls back to event PR number).
+    required: false
+    default: ""
+  target:
+    description: Target local checkout directory or .rl file (used when mode is 'graph-audit'; default '.').
+    required: false
+    default: "."
+  strict:
+    description: Exit 1 when collisions (pr-check) or DAG cycles/branch races (graph-audit) are found ('true'/'false').
+    required: false
+    default: "false"
+  max-prs:
+    description: Maximum recent PRs to index in the Relate graph (default 40).
+    required: false
+    default: "40"
+  max-issues:
+    description: Maximum recent issues to index in morning-digest mode (default 40).
+    required: false
+    default: "40"
+  limit:
+    description: Maximum safe-to-pick issues to include in morning-digest mode (default 25).
+    required: false
+    default: "25"
+  cache-dir:
+    description: Directory for incremental Relate .rl cache (default .contribeross-cache).
+    required: false
+    default: ".contribeross-cache"
+  report-file:
+    description: Optional output path for the Markdown report.
+    required: false
+    default: ""
+  write-summary:
+    description: Append the Markdown report to GitHub Actions Step Summary ('true'/'false').
+    required: false
+    default: "true"
+  version:
+    description: Optional PyPI version pin (e.g. 0.3.2). Use 'local' to run from the action checkout, or 'latest'/empty for latest PyPI.
+    required: false
+    default: ""
+
+outputs:
+  report-file:
+    description: Path to the generated Markdown report file (if report-file was provided).
+    value: ${{ steps.run-contribeross.outputs.report_file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        enable-cache: false
+        ignore-empty-workdir: true
+
+    - name: Run contribeross
+      id: run-contribeross
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GITHUB_TOKEN: ${{ github.token }}
+        DEFAULT_REPO: ${{ github.repository }}
+        EVENT_PR: ${{ github.event.pull_request.number }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_MAX_PRS: ${{ inputs.max-prs }}
+        INPUT_MAX_ISSUES: ${{ inputs.max-issues }}
+        INPUT_LIMIT: ${{ inputs.limit }}
+        INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
+        INPUT_REPORT_FILE: ${{ inputs.report-file }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        if [[ ! "$INPUT_MODE" =~ ^(pr-check|morning-digest|graph-audit)$ ]]; then
+          echo "Error: invalid mode '$INPUT_MODE' (expected pr-check, morning-digest, or graph-audit)." >&2
+          exit 2
+        fi
+        for num_var in INPUT_MAX_PRS INPUT_MAX_ISSUES INPUT_LIMIT; do
+          val="${!num_var}"
+          if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+            echo "Error: invalid integer for $num_var: '$val'." >&2
+            exit 2
+          fi
+        done
+
+        if [ "$INPUT_VERSION" = "local" ]; then
+          runner=(uvx --from "$ACTION_PATH" contribeross)
+        elif [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "latest" ]; then
+          if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9._+-]*)?$ ]]; then
+            echo "Error: invalid version specifier '$INPUT_VERSION'." >&2
+            exit 2
+          fi
+          runner=(uvx --from "contribeross==${INPUT_VERSION}" contribeross)
+        else
+          runner=(uvx contribeross)
+        fi
+
+        target_repo="${INPUT_REPO:-$DEFAULT_REPO}"
+        effective_report="$INPUT_REPORT_FILE"
+        cleanup_report=""
+        if [ "$INPUT_WRITE_SUMMARY" = "true" ] && [ -z "$effective_report" ]; then
+          effective_report="$(mktemp /tmp/contribeross-summary-XXXXXX.md)"
+          cleanup_report="$effective_report"
+        fi
+
+        args=()
+        if [ "$INPUT_MODE" = "pr-check" ]; then
+          pr_num="${INPUT_PR_NUMBER:-$EVENT_PR}"
+          if [[ ! "$pr_num" =~ ^[0-9]+$ ]]; then
+            echo "Error: mode 'pr-check' requires a numeric pr-number (or pull_request event context)." >&2
+            exit 2
+          fi
+          args=(check "${target_repo}#${pr_num}" --refresh --dir "$INPUT_CACHE_DIR" --max-prs "$INPUT_MAX_PRS" --markdown)
+          [ "$INPUT_STRICT" = "true" ] && args+=(--strict)
+          [ -n "$effective_report" ] && args+=(--out "$effective_report")
+        elif [ "$INPUT_MODE" = "morning-digest" ]; then
+          args=(report "$target_repo" --refresh --dir "$INPUT_CACHE_DIR" --max-prs "$INPUT_MAX_PRS" --max-issues "$INPUT_MAX_ISSUES" --limit "$INPUT_LIMIT")
+          [ -n "$effective_report" ] && args+=(--out "$effective_report")
+        else
+          args=(graph-audit "$INPUT_TARGET" --markdown)
+          [ "$INPUT_STRICT" = "true" ] && args+=(--strict)
+          [ -n "$effective_report" ] && args+=(--out "$effective_report")
+        fi
+
+        set +e
+        "${runner[@]}" "${args[@]}"
+        status=$?
+        set -e
+
+        if [ -n "$effective_report" ] && [ -f "$effective_report" ]; then
+          cat "$effective_report"
+          if [ "$INPUT_WRITE_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$effective_report" >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+        [ -n "$cleanup_report" ] && rm -f "$cleanup_report"
+
+        clean_out="${INPUT_REPORT_FILE//$'\r'/}"
+        clean_out="${clean_out//$'\n'/}"
+        printf 'report_file=%s\n' "$clean_out" >> "$GITHUB_OUTPUT"
+        exit "$status"

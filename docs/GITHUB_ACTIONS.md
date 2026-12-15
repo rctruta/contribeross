@@ -71,7 +71,20 @@ jobs:
 
 ---
 
-## 3. Automatic Local Pre-Push Check (Solo Contributors)
+## 3. Composite GitHub Action (Drop Into Any Existing Job / GitHub Marketplace)
+
+If you prefer adding `contribeross` as a step inside an existing workflow job (supporting `pr-check`, `morning-digest`, or offline `graph-audit`):
+
+```yaml
+      - uses: rctruta/contribeross@v0.3.3   # pin to a 40-char commit SHA in production
+        with:
+          mode: graph-audit                  # pr-check | morning-digest | graph-audit
+          strict: "true"
+```
+
+---
+
+## 4. Automatic Local Pre-Push Check (Solo Contributors)
 
 If you contribute to upstream repos that haven't enabled the GitHub Action yet, wire `contribeross check` into `.git/hooks/pre-push` so every `git push` checks your local branch hunks automatically:
 
