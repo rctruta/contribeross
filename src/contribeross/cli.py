@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import stat
 import sys
+import tempfile
 from typing import Any
 from urllib.parse import urlencode
 import webbrowser
@@ -24,6 +25,8 @@ from contribeross import __version__
 from contribeross.branch_check import check_local_branch, detect_git_repo_slug, detect_local_git_context
 from contribeross.github_ingest import ingest_repository
 from contribeross.graph import ContriberossGraph, is_valid_repo_slug
+from contribeross.graph_algos import GraphHealthReport, analyze_repo_graph_health
+from contribeross.local_scanner import scan_local_repo
 from contribeross.handoff import (
     build_contributor_handoff,
     build_pr_handoff,
@@ -1147,6 +1150,49 @@ def _render_branch_check_markdown(report: Any) -> str:
                 f"| #{m.number} ({m.merged_at[:10]}) | **{m.risk}** | "
                 f"{_md_escape_cell(files_desc)} | {_md_escape_cell(m.recommendation)} |"
             )
+    if getattr(report, "import_cycle_warnings", None):
+        lines.extend(["", "#### Circular Import Cycles Touched"])
+        for cyc in report.import_cycle_warnings[:10]:
+            lines.append(f"- **[{cyc.get('severity', 'MEDIUM')}]** {_md_escape_cell(str(cyc.get('detail') or ''))}")
+    return "\n".join(lines) + "\n"
+
+
+def _render_graph_audit_markdown(report: GraphHealthReport, target_label: str) -> str:
+    clean = report.is_code_dag and report.is_workflow_dag and not report.workflow_contention
+    icon = "✅" if clean else "⚠️"
+    lines = [
+        f"### {icon} Graph Health Audit — `{_md_escape_cell(report.repo or target_label)}` ({report.elapsed_ms} ms)",
+        "",
+        "| Check | Status | Findings |",
+        "| --- | --- | ---: |",
+        f"| Code import DAG (`REFERENCES`) | {'PASS (DAG)' if report.is_code_dag else 'CYCLE DETECTED'} | {len(report.code_import_cycles)} |",
+        f"| Workflow call/trigger DAG (`CALLS_WORKFLOW`) | {'PASS (DAG)' if not report.workflow_cycles else 'CYCLE DETECTED'} | {len(report.workflow_cycles)} |",
+        f"| Workflow job `needs:` DAG | {'PASS (DAG)' if not report.workflow_job_cycles else 'CYCLE DETECTED'} | {len(report.workflow_job_cycles)} |",
+        f"| Workflow branch-write contention | {'PASS' if not report.workflow_contention else 'RACE RISK'} | {len(report.workflow_contention)} |",
+        f"| Open PR conflict islands | {'0 islands' if not report.pr_conflict_islands else f'{len(report.pr_conflict_islands)} island(s)'} | {len(report.pr_conflict_islands)} |",
+    ]
+    if report.code_import_cycles:
+        lines.extend(["", "#### Circular Code Import Cycles"])
+        for c in report.code_import_cycles[:20]:
+            lines.append(f"- **[{c.severity}]** {_md_escape_cell(c.detail)}")
+    if report.workflow_cycles or report.workflow_job_cycles:
+        lines.extend(["", "#### Workflow DAG Cycles"])
+        for c in [*report.workflow_cycles, *report.workflow_job_cycles][:20]:
+            lines.append(f"- **[{c.severity}]** {_md_escape_cell(c.detail)}")
+    if report.workflow_contention:
+        lines.extend(["", "#### Workflow Resource Contention"])
+        for w in report.workflow_contention[:20]:
+            lines.append(f"- **[{w.severity}]** {_md_escape_cell(w.recommendation)}")
+    if report.pr_conflict_islands:
+        lines.extend(["", "#### PR Conflict Islands & Suggested Merge Order"])
+        for isl in report.pr_conflict_islands[:10]:
+            order = " → ".join(
+                f"#{int(step['number'])}" + (" (draft)" if step.get("draft") else "")
+                for step in isl.recommended_merge_order[:8]
+            )
+            lines.append(
+                f"- **Island #{isl.island_id}** ({len(isl.pr_numbers)} PRs, {len(isl.shared_files)} shared file(s)): {order}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -1386,7 +1432,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             print(md_text, end="")
         return 1 if (args.strict and report.has_conflicts) else 0
 
-    if not report.has_conflicts and not report.has_merge_lag and not report.dead_code_warnings:
+    if not report.has_conflicts and not report.has_merge_lag and not report.dead_code_warnings and not report.import_cycle_warnings:
         console.print(
             Panel(
                 f"[bold green]{escape_markup(report.verdict)}[/bold green]\n"
@@ -1458,9 +1504,126 @@ def _cmd_check(args: argparse.Namespace) -> int:
     if report.dead_code_warnings:
         for w in report.dead_code_warnings[:5]:
             console.print(f"[yellow]Dead-code warning:[/yellow] {escape_markup(w['path'])} — {escape_markup(w['reason'])}")
+    if report.import_cycle_warnings:
+        for cyc in report.import_cycle_warnings[:5]:
+            console.print(f"[yellow]Import cycle warning:[/yellow] {escape_markup(str(cyc.get('detail') or ''))}")
     if args.ui and report.focus_file:
         return _launch_ui_focused(db_path, query_params={"file": report.focus_file}, port=args.port)
     return 1 if (args.strict and report.has_conflicts) else 0
+
+
+def _cmd_graph_audit(args: argparse.Namespace) -> int:
+    """Run Tarjan SCC cycle detection (code imports + workflow DAG), branch contention, and PR conflict islands."""
+    raw_target = (args.target or ".").strip()
+    p = Path(raw_target)
+    target_label = raw_target
+
+    if p.is_file() and p.suffix.lower() == ".rl":
+        with ContriberossGraph(p, read_only=True) as g:
+            report = analyze_repo_graph_health(g)
+    elif p.is_dir():
+        repo_slug = detect_git_repo_slug(p) or p.resolve().name
+        target_label = repo_slug
+        with tempfile.TemporaryDirectory(prefix="contribeross_audit_") as td:
+            tmp_rl = Path(td) / "audit.rl"
+            with ContriberossGraph(tmp_rl, read_only=False) as g:
+                g.ensure_schema()
+                g.upsert_repo(repo_slug)
+                scan_local_repo(p, repo_slug, g, max_commits=0)
+            with ContriberossGraph(tmp_rl, read_only=True) as g:
+                report = analyze_repo_graph_health(g)
+    else:
+        db_path = _resolve_db_or_slug(
+            raw_target,
+            refresh=bool(args.refresh),
+            full_refresh=bool(getattr(args, "full_refresh", False)),
+            cache_base=args.dir,
+            max_prs=int(args.max_prs),
+            max_issues=0,
+        )
+        with ContriberossGraph(db_path, read_only=True) as g:
+            report = analyze_repo_graph_health(g)
+
+    has_dag_or_race_issues = (
+        not report.is_code_dag or not report.is_workflow_dag or bool(report.workflow_contention)
+    )
+    strict_fail = bool(args.strict and has_dag_or_race_issues)
+
+    if args.json:
+        payload = report.model_dump_json(indent=2) + "\n"
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(payload, encoding="utf-8")
+        else:
+            print(payload, end="")
+        return 1 if strict_fail else 0
+
+    if args.markdown:
+        md = _render_graph_audit_markdown(report, target_label)
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(md, encoding="utf-8")
+        else:
+            print(md, end="")
+        return 1 if strict_fail else 0
+
+    border = "green" if not has_dag_or_race_issues else "yellow"
+    headline = (
+        "PASS — Code imports and workflows form clean DAGs (0 cycles, 0 branch-write races)"
+        if not has_dag_or_race_issues
+        else (
+            f"ISSUES FOUND — {len(report.code_import_cycles)} code cycle(s), "
+            f"{len(report.workflow_cycles) + len(report.workflow_job_cycles)} workflow cycle(s), "
+            f"{len(report.workflow_contention)} workflow race(s)"
+        )
+    )
+    console.print(
+        Panel(
+            f"[bold {border}]{headline}[/bold {border}]\n"
+            f"[dim]{escape_markup(report.repo or target_label)} · "
+            f"{len(report.pr_conflict_islands)} PR conflict island(s) · {report.elapsed_ms} ms[/dim]",
+            title="contribeross graph-audit",
+            border_style=border,
+        )
+    )
+    if report.code_import_cycles:
+        t = Table(title="Circular Code Import Cycles (Tarjan SCC)")
+        t.add_column("Severity", no_wrap=True)
+        t.add_column("Cycle Path", overflow="fold")
+        for c in report.code_import_cycles[:20]:
+            t.add_row(f"[yellow]{c.severity}[/yellow]", escape_markup(" -> ".join(c.cycle_path)))
+        console.print(t)
+    if report.workflow_cycles or report.workflow_job_cycles:
+        tw = Table(title="Workflow DAG Cycles (Tarjan SCC)")
+        tw.add_column("Domain", no_wrap=True)
+        tw.add_column("Details", overflow="fold")
+        for c in [*report.workflow_cycles, *report.workflow_job_cycles][:20]:
+            tw.add_row(f"[red]{c.domain}[/red]", escape_markup(c.detail))
+        console.print(tw)
+    if report.workflow_contention:
+        tc = Table(title="Workflow Branch-Write Contention")
+        tc.add_column("Branch", style="cyan", no_wrap=True)
+        tc.add_column("Contending Workflows", overflow="fold")
+        tc.add_column("Recommendation", overflow="fold")
+        for w in report.workflow_contention[:20]:
+            tc.add_row(escape_markup(w.resource), escape_markup(", ".join(w.workflows)), escape_markup(w.recommendation))
+        console.print(tc)
+    if report.pr_conflict_islands:
+        ti = Table(title="Open PR Conflict Islands (Union-Find Merge Order)")
+        ti.add_column("Island", no_wrap=True)
+        ti.add_column("PRs", no_wrap=True)
+        ti.add_column("Shared Files", no_wrap=True)
+        ti.add_column("Suggested Merge Order", overflow="fold")
+        for isl in report.pr_conflict_islands[:10]:
+            order = " -> ".join(
+                f"#{int(s['number'])}" + (" (draft)" if s.get("draft") else "")
+                for s in isl.recommended_merge_order[:8]
+            )
+            ti.add_row(f"#{isl.island_id}", str(len(isl.pr_numbers)), str(len(isl.shared_files)), escape_markup(order))
+        console.print(ti)
+    return 1 if strict_fail else 0
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
@@ -1733,6 +1896,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--out", "-o", default=None, help="Write --markdown or --json output to a file instead of stdout")
     p_chk.add_argument("--json", action="store_true", help="Output JSON report")
     p_chk.set_defaults(func=_cmd_check)
+
+    p_ga = sub.add_parser(
+        "graph-audit",
+        help="Validate code import & workflow DAGs (Tarjan SCC cycle detection), workflow branch races, and PR conflict islands.",
+    )
+    p_ga.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="Local git checkout directory (offline, default: '.'), Relate .rl file, or GitHub owner/repo slug",
+    )
+    p_ga.add_argument("--refresh", action="store_true", help="Incremental delta refresh when target is owner/repo")
+    p_ga.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest when target is owner/repo")
+    p_ga.add_argument("--max-prs", type=int, default=40, help="Max recent PRs when auto-ingesting owner/repo (default: 40)")
+    p_ga.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
+    p_ga.add_argument("--out", "-o", default=None, help="Write --markdown or --json output to a file instead of stdout")
+    p_ga.add_argument("--markdown", action="store_true", help="Output clean GitHub-flavored Markdown (ideal for $GITHUB_STEP_SUMMARY)")
+    p_ga.add_argument("--json", action="store_true", help="Output JSON report")
+    p_ga.add_argument("--strict", action="store_true", help="Exit with code 1 when code/workflow cycles or branch-write races are found")
+    p_ga.set_defaults(func=_cmd_graph_audit)
 
     p_ui = sub.add_parser("ui", help="Launch live loopback-only interactive Relate web explorer.")
     p_ui.add_argument(

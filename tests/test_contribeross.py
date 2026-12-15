@@ -1972,3 +1972,204 @@ def test_check_markdown_out_and_stderr_progress_isolation(tmp_path, monkeypatch)
         assert args_m.func(args_m) == 0
     assert buf2.getvalue() == ""
     assert "PASS — PR [#7]" in out_md.read_text(encoding="utf-8")
+
+
+def test_tarjan_scc_iterative_cycles_self_loop_and_deep_chain():
+    from contribeross.graph_algos import find_cycles, tarjan_scc
+
+    # Clean DAG -> 0 cycles
+    assert find_cycles({"a": ["b"], "b": ["c"], "c": []}) == []
+
+    # 3-node cycle + self-loop
+    cyc = find_cycles({"a": ["b"], "b": ["c"], "c": ["a"], "self": ["self"], "leaf": []})
+    paths = [p for p, _ in cyc]
+    assert ["a", "b", "c", "a"] in paths
+    assert ["self", "self"] in paths
+
+    # Deep 1,500-node chain proves iterative Tarjan avoids RecursionError
+    deep_adj = {f"n{i:04d}": [f"n{i + 1:04d}"] for i in range(1500)}
+    deep_adj["n1500"] = []
+    sccs = tarjan_scc(deep_adj.keys(), deep_adj)
+    assert len(sccs) == 1501
+    assert find_cycles(deep_adj) == []
+
+
+def test_graph_audit_detects_code_cycles_workflow_cycles_races_and_avoids_pkg_shadow_fp(tmp_path):
+    from contextlib import redirect_stdout
+    import io
+
+    from contribeross.cli import build_parser
+
+    repo = tmp_path / "sample_repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / ".github" / "workflows").mkdir(parents=True)
+
+    # True circular import inside package
+    (repo / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "pkg" / "alpha.py").write_text("from pkg.beta import helper\n", encoding="utf-8")
+    (repo / "pkg" / "beta.py").write_text("from .alpha import thing\n", encoding="utf-8")
+
+    # Python 3 absolute import shadowing sibling filename must NOT be flagged as a cycle
+    (repo / "pkg" / "duckdb.py").write_text("from .duckdb_client import Client\n", encoding="utf-8")
+    (repo / "pkg" / "duckdb_client.py").write_text("import duckdb\nclass Client: pass\n", encoding="utf-8")
+
+    # Docs runbook referencing a script verifies local_scanner link_file_reference fix
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "sync.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / "README.md").write_text("Run `scripts/sync.py`.\n", encoding="utf-8")
+
+    # Workflow cycle (wf_a -> wf_b -> wf_a), job needs cycle, and unguarded branch contention on `badges`
+    (repo / ".github" / "workflows" / "wf_a.yml").write_text(
+        "name: WF A\n"
+        "on: [workflow_call]\n"
+        "jobs:\n"
+        "  call_b:\n"
+        "    uses: ./.github/workflows/wf_b.yml\n"
+        "  push_badges:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: git push origin HEAD:badges\n",
+        encoding="utf-8",
+    )
+    (repo / ".github" / "workflows" / "wf_b.yml").write_text(
+        "name: WF B\n"
+        "on: [workflow_call]\n"
+        "jobs:\n"
+        "  call_a:\n"
+        "    uses: ./.github/workflows/wf_a.yml\n"
+        "  j1:\n"
+        "    needs: [j2]\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps: []\n"
+        "  j2:\n"
+        "    needs: [j1]\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps: []\n"
+        "  push_badges_too:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: git push origin HEAD:badges\n",
+        encoding="utf-8",
+    )
+
+    parser = build_parser()
+    args = parser.parse_args(["graph-audit", str(repo), "--json", "--strict"])
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = args.func(args)
+    assert rc == 1
+    data = json.loads(buf.getvalue())
+    assert data["is_code_dag"] is False
+    assert data["is_workflow_dag"] is False
+    assert len(data["code_import_cycles"]) == 1
+    assert set(data["code_import_cycles"][0]["members"]) == {"pkg/alpha.py", "pkg/beta.py"}
+    assert len(data["workflow_cycles"]) == 1
+    assert len(data["workflow_job_cycles"]) == 1
+    assert any(w["resource"] == "badges" for w in data["workflow_contention"])
+
+    # Also verify --markdown --out writes cleanly
+    out_md = tmp_path / "audit.md"
+    args_md = parser.parse_args(["graph-audit", str(repo), "--markdown", "--out", str(out_md)])
+    assert args_md.func(args_md) == 0
+    md_txt = out_md.read_text(encoding="utf-8")
+    assert "Circular Code Import Cycles" in md_txt
+    assert "Workflow DAG Cycles" in md_txt
+    assert "Workflow Resource Contention" in md_txt
+
+
+def test_pr_conflict_islands_report_branch_cycles_and_mcp_tool(tmp_path):
+    from contribeross.branch_check import check_local_branch
+    from contribeross.graph_algos import analyze_repo_graph_health
+    from contribeross.mcp_server import create_mcp_server
+    from contribeross.report import build_repo_report_data, render_repo_report_markdown
+
+    db = tmp_path / "islands.rl"
+    with ContriberossGraph(db) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/islands", default_branch="main", ingested_at="2026-12-15T12:00:00Z")
+        for fp in ("src/a.py", "src/b.py", "src/c.py", "src/d.py"):
+            g.upsert_file(fp, language="python", category="source")
+        g.link_file_reference("src/a.py", "src/b.py", kind="python_import")
+        g.link_file_reference("src/b.py", "src/a.py", kind="python_import")
+
+        # Island 1: PR #10 (2 shared files), PR #11 (approved, 1 shared file -> merge 1st), PR #12 (draft -> merge last)
+        g.upsert_pr("org/islands", 10, "Big refactor", "open", author="alice", files=["src/a.py", "src/b.py"])
+        g.upsert_pr("org/islands", 11, "Small approved fix", "open", author="bob", files=["src/a.py"])
+        g.upsert_pr("org/islands", 12, "Draft WIP", "open", draft=True, author="carol", files=["src/b.py"])
+        g.link_reviewed("reviewer1", "org/islands#11", state="APPROVED")
+
+        # Island 2: PR #20 & #21 on src/c.py
+        g.upsert_pr("org/islands", 20, "Fix C1", "open", author="dan", files=["src/c.py"])
+        g.upsert_pr("org/islands", 21, "Fix C2", "open", author="eve", files=["src/c.py"])
+
+        # Isolated PR #30 on src/d.py (no conflict island)
+        g.upsert_pr("org/islands", 30, "Solo PR", "open", author="frank", files=["src/d.py"])
+
+    with ContriberossGraph(db, read_only=True) as g:
+        health = analyze_repo_graph_health(g)
+        assert len(health.pr_conflict_islands) == 2
+        isl1 = health.pr_conflict_islands[0]
+        assert isl1.pr_numbers == [10, 11, 12]
+        order = [s["number"] for s in isl1.recommended_merge_order]
+        assert order == [11, 10, 12]
+
+        # Local branch check touching src/a.py surfaces import cycle warning
+        b_rep = check_local_branch(g, {"src/a.py": ["1-5"]}, branch="feat/test", base_ref="origin/main")
+        assert len(b_rep.import_cycle_warnings) == 1
+
+        # Report projection includes Section 6 Graph Health
+        rep_data = build_repo_report_data(g)
+        assert rep_data["summary"]["code_import_cycles"] == 1
+        assert rep_data["summary"]["pr_conflict_islands"] == 2
+        rep_md = render_repo_report_markdown(rep_data)
+        assert "## 6. Graph Health" in rep_md
+        assert "PR CONFLICT ISLAND #1" in rep_md
+
+    # MCP server registers & executes audit_graph_health tool end-to-end (14 total tools)
+    import asyncio
+    from fastmcp import Client
+
+    srv = create_mcp_server(default_db=str(db))
+
+    async def _check_mcp() -> None:
+        async with Client(srv) as client:
+            tools = await client.list_tools()
+            tool_names = {t.name for t in tools}
+            assert "audit_graph_health" in tool_names
+            assert len(tool_names) == 14
+            res = await client.call_tool("audit_graph_health", {})
+            payload = json.loads(res.content[0].text)
+            assert payload["is_code_dag"] is False
+            assert len(payload["pr_conflict_islands"]) == 2
+
+    asyncio.run(_check_mcp())
+
+
+def test_sync_release_version_syncs_reusable_workflows(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "sync_release_version",
+        Path(__file__).resolve().parents[1] / "scripts" / "sync_release_version.py",
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    (tmp_path / "src" / "contribeross").mkdir(parents=True)
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "contribeross"\nversion = "0.3.1"\n', encoding="utf-8")
+    (tmp_path / "src" / "contribeross" / "__init__.py").write_text('__version__ = "0.3.1"\n', encoding="utf-8")
+    (tmp_path / "server.json").write_text(
+        json.dumps({"name": "io.github.rctruta/contribeross", "version": "0.3.1", "packages": [{"version": "0.3.1"}]}),
+        encoding="utf-8",
+    )
+    (tmp_path / "README.md").write_text("<!-- mcp-name: io.github.rctruta/contribeross -->\n", encoding="utf-8")
+    (tmp_path / ".github" / "workflows" / "reusable-pr-check.yml").write_text(
+        "on:\n  workflow_call:\n    inputs:\n      contribeross-version:\n        type: string\n        default: \"0.3.1\"\n",
+        encoding="utf-8",
+    )
+
+    changes = mod.sync_versions("v0.3.2", root=tmp_path)
+    assert any("reusable-pr-check.yml: 0.3.1 -> 0.3.2" in c for c in changes)
+    assert 'default: "0.3.2"' in (tmp_path / ".github" / "workflows" / "reusable-pr-check.yml").read_text(encoding="utf-8")
