@@ -23,18 +23,23 @@ on:
         required: false
         default: 40
       contribeross-version:
-        description: "PyPI version pin for contribeross (empty uses latest)"
+        description: "PyPI version pin for contribeross (defaults to this workflow's release; pass 'latest' to float)"
         type: string
         required: false
-        default: ""
+        default: "0.3.2"
 
 permissions:
   contents: read
   pull-requests: read
 
+concurrency:
+  group: contribeross-pr-check-${{ inputs.repo || github.repository }}-${{ inputs.pr-number }}
+  cancel-in-progress: true
+
 jobs:
   pr-conflict-check:
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -45,9 +50,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .contribeross-cache
-          key: contribeross-pr-${{ inputs.repo || github.repository }}-${{ github.run_id }}
+          key: contribeross-rl-${{ inputs.repo || github.repository }}-${{ github.run_id }}
           restore-keys: |
-            contribeross-pr-${{ inputs.repo || github.repository }}-
+            contribeross-rl-${{ inputs.repo || github.repository }}-
 
       - name: Run contribeross PR conflict & merge-impact check
         env:
@@ -60,7 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           PKG="contribeross"
-          if [ -n "$PKG_VERSION" ]; then
+          if [ -n "$PKG_VERSION" ] && [ "$PKG_VERSION" != "latest" ]; then
             PKG="contribeross==${PKG_VERSION}"
           fi
           ARGS=("${TARGET_REPO}#${PR_NUMBER}" "--refresh" "--dir" ".contribeross-cache" "--max-prs" "$MAX_PRS" "--markdown" "--out" "contribeross-check.md")
