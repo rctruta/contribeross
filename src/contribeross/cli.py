@@ -47,6 +47,7 @@ from contribeross.viz import build_repo_overview_subgraph, render_subgraph_html,
 from contribeross.web_ui import create_ui_server
 
 console = Console()
+err_console = Console(stderr=True)
 
 
 def _parse_int_csv(raw: str | None) -> list[int]:
@@ -905,7 +906,7 @@ def _resolve_ui_targets(
                     mode_label = "Refreshing (incremental delta)"
                 else:
                     mode_label = "Ingesting live GitHub repo"
-                console.print(
+                err_console.print(
                     f"[cyan]{mode_label} [bold]{escape_markup(raw)}[/bold] ({cache_rl})...[/cyan]"
                 )
                 with ContriberossGraph(tmp_rl, read_only=False) as g:
@@ -919,7 +920,7 @@ def _resolve_ui_targets(
                     )
                 tmp_rl.replace(cache_rl)
                 if summary.get("incremental") and not backfill_pr_only:
-                    console.print(
+                    err_console.print(
                         f"[dim]Delta refresh complete: updated {summary.get('prs', 0)} PR(s), "
                         f"{summary.get('issues', 0)} issue(s), skipped {summary.get('skipped_unchanged_prs', 0)} unchanged PR(s).[/dim]"
                     )
@@ -1191,11 +1192,23 @@ def _cmd_check(args: argparse.Namespace) -> int:
         strict_fail = bool(args.strict and lifecycle == "open" and conflicts)
 
         if args.json:
-            print(json.dumps(data, indent=2, default=str))
+            payload_text = json.dumps(data, indent=2, default=str) + "\n"
+            if getattr(args, "out", None):
+                out_p = Path(args.out)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(payload_text, encoding="utf-8")
+            else:
+                print(payload_text, end="")
             return 1 if strict_fail else 0
 
         if getattr(args, "markdown", False):
-            print(_render_pr_check_markdown(data), end="")
+            md_text = _render_pr_check_markdown(data)
+            if getattr(args, "out", None):
+                out_p = Path(args.out)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(md_text, encoding="utf-8")
+            else:
+                print(md_text, end="")
             return 1 if strict_fail else 0
 
         if lifecycle == "closed":
@@ -1354,11 +1367,23 @@ def _cmd_check(args: argparse.Namespace) -> int:
         )
 
     if args.json:
-        print(report.model_dump_json(indent=2))
+        payload_text = report.model_dump_json(indent=2) + "\n"
+        if getattr(args, "out", None):
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(payload_text, encoding="utf-8")
+        else:
+            print(payload_text, end="")
         return 1 if (args.strict and report.has_conflicts) else 0
 
     if getattr(args, "markdown", False):
-        print(_render_branch_check_markdown(report), end="")
+        md_text = _render_branch_check_markdown(report)
+        if getattr(args, "out", None):
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(md_text, encoding="utf-8")
+        else:
+            print(md_text, end="")
         return 1 if (args.strict and report.has_conflicts) else 0
 
     if not report.has_conflicts and not report.has_merge_lag and not report.dead_code_warnings:
@@ -1705,6 +1730,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--port", type=int, default=None, help="Local port for --ui (default: 8765)")
     p_chk.add_argument("--strict", action="store_true", help="Exit with code 1 when open PR collisions are found (for CI / pre-push hooks)")
     p_chk.add_argument("--markdown", action="store_true", help="Output clean GitHub-flavored Markdown (ideal for $GITHUB_STEP_SUMMARY)")
+    p_chk.add_argument("--out", "-o", default=None, help="Write --markdown or --json output to a file instead of stdout")
     p_chk.add_argument("--json", action="store_true", help="Output JSON report")
     p_chk.set_defaults(func=_cmd_check)
 

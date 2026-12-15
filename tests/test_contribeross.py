@@ -1932,3 +1932,43 @@ def test_check_single_pr_backfill_only_fetches_missing_pr(tmp_path, monkeypatch)
     assert captured["max_issues"] == 0
     assert captured["extra_prs"] == [99]
     assert captured["incremental"] is True
+
+
+def test_check_markdown_out_and_stderr_progress_isolation(tmp_path, monkeypatch):
+    """Ingest progress prints to stderr, keeping stdout pure JSON/Markdown and supporting --out."""
+    from contextlib import redirect_stdout
+    import io
+
+    from contribeross import cli
+
+    cache_base = tmp_path / "cache"
+    cached_rl = cache_base / "repos" / "org__pure.rl"
+    cached_rl.parent.mkdir(parents=True)
+
+    def _fake_ingest(repo, graph, **kwargs):
+        graph.ensure_schema()
+        graph.upsert_repo(repo, default_branch="main", ingested_at="2026-12-15T12:00:00Z")
+        graph.upsert_file("src/app.py", language="python", category="source")
+        graph.upsert_pr(repo, 7, "Clean PR", "open", author="alice", files=["src/app.py"])
+        graph.link_pr_touches(f"{repo}#7", "src/app.py", additions=2, deletions=0, hunks=["1-2"])
+        return {"prs": 1, "issues": 0, "incremental": False}
+
+    monkeypatch.setattr(cli, "ingest_repository", _fake_ingest)
+
+    parser = cli.build_parser()
+    # 1. --json stdout must parse cleanly as JSON even on cold ingest (no progress text on stdout)
+    args_j = parser.parse_args(["check", "org/pure#7", "--dir", str(cache_base), "--json"])
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert args_j.func(args_j) == 0
+    parsed = json.loads(buf.getvalue())
+    assert parsed["pr"]["number"] == 7
+
+    # 2. --markdown --out writes file cleanly and leaves stdout empty
+    out_md = tmp_path / "summary.md"
+    args_m = parser.parse_args(["check", "org/pure#7", "--dir", str(cache_base), "--markdown", "--out", str(out_md)])
+    buf2 = io.StringIO()
+    with redirect_stdout(buf2):
+        assert args_m.func(args_m) == 0
+    assert buf2.getvalue() == ""
+    assert "PASS — PR [#7]" in out_md.read_text(encoding="utf-8")
