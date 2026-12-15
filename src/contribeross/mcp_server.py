@@ -10,6 +10,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from contribeross.graph import ContriberossGraph
+from contribeross.graph_algos import analyze_repo_graph_health
 from contribeross.handoff import (
     build_contributor_handoff,
     build_pr_handoff,
@@ -258,6 +259,16 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
             return {
                 "_trust_boundary": _MCP_TRUST_BOUNDARY,
                 **build_portfolio_report(g, login).model_dump(exclude={"subgraph"}),
+            }
+
+    @mcp.tool()
+    def audit_graph_health(db_path: str | None = None) -> dict[str, Any]:
+        """Run Tarjan SCC cycle detection (code imports, workflow calls, job needs), workflow contention, and PR conflict islands."""
+        path = _db(db_path)
+        with ContriberossGraph(path, read_only=True) as g:
+            return {
+                "_trust_boundary": _MCP_TRUST_BOUNDARY,
+                **analyze_repo_graph_health(g).model_dump(),
             }
 
     @mcp.tool()

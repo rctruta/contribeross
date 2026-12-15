@@ -336,15 +336,34 @@ class ContriberossGraph:
             },
         )
 
-    def upsert_workflow(self, name: str, path: str, triggers: list[str] | None = None) -> None:
+    def upsert_workflow(
+        self,
+        name: str,
+        path: str,
+        triggers: list[str] | None = None,
+        *,
+        concurrency_group: str = "",
+        writes_branches: list[str] | None = None,
+        job_needs_cycles: list[str] | None = None,
+    ) -> None:
         clean_path = normalize_repo_path(path)
         self._db.execute(
             """
             MERGE (w:Workflow {path: $path})
             SET w.name = $name,
-                w.triggers = $triggers
+                w.triggers = $triggers,
+                w.concurrency_group = $concurrency_group,
+                w.writes_branches = $writes_branches,
+                w.job_needs_cycles = $job_needs_cycles
             """,
-            {"path": clean_path, "name": name.strip() or clean_path, "triggers": triggers or []},
+            {
+                "path": clean_path,
+                "name": name.strip() or clean_path,
+                "triggers": triggers or [],
+                "concurrency_group": concurrency_group.strip(),
+                "writes_branches": sorted({b.strip() for b in (writes_branches or []) if b.strip()}),
+                "job_needs_cycles": [c.strip() for c in (job_needs_cycles or []) if c.strip()],
+            },
         )
 
     def upsert_issue(
@@ -798,6 +817,26 @@ class ContriberossGraph:
             MERGE (w)-[:CALLS_FILE]->(f)
             """,
             {"wf": wf, "fp": fp},
+        )
+
+    def link_workflow_calls_workflow(
+        self,
+        caller_path: str,
+        callee_path: str,
+        kind: str = "workflow_call",
+    ) -> None:
+        caller = normalize_repo_path(caller_path)
+        callee = normalize_repo_path(callee_path)
+        if not caller or not callee:
+            return
+        self._db.execute(
+            """
+            MERGE (a:Workflow {path: $caller})
+            MERGE (b:Workflow {path: $callee})
+            MERGE (a)-[r:CALLS_WORKFLOW]->(b)
+            SET r.kind = $kind
+            """,
+            {"caller": caller, "callee": callee, "kind": kind},
         )
 
     def link_co_changed(self, path_a: str, path_b: str, count: int) -> None:

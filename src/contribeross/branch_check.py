@@ -18,6 +18,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from contribeross.graph import ContriberossGraph, is_valid_repo_slug, normalize_repo_path
+from contribeross.graph_algos import detect_code_import_cycles
 from contribeross.preflight import (
     PreflightReport,
     compare_hunk_ranges,
@@ -59,6 +60,7 @@ class BranchCheckReport(BaseModel):
     conflicts: list[BranchConflictSummary] = Field(default_factory=list)
     recent_merged_conflicts: list[BranchConflictSummary] = Field(default_factory=list)
     dead_code_warnings: list[dict[str, str]] = Field(default_factory=list)
+    import_cycle_warnings: list[dict[str, Any]] = Field(default_factory=list)
     reviewers: list[dict[str, Any]] = Field(default_factory=list)
     focus_file: str = ""
 
@@ -389,6 +391,9 @@ def check_local_branch(
         for b in rep.blast_radius
         if b.probable_dead_code
     ]
+    cycle_warnings = [
+        c.model_dump() for c in detect_code_import_cycles(graph, filter_files=changed_files)
+    ]
     reviewers = [
         {
             "login": r.login,
@@ -419,6 +424,8 @@ def check_local_branch(
         verdict = f"CAUTION — {len(recent_merged_conflicts)} RECENT MERGE(S) SINCE BRANCH BASE"
     elif dead_warnings:
         verdict = f"CAUTION — {len(dead_warnings)} PROBABLE DEAD-CODE FILE(S)"
+    elif cycle_warnings:
+        verdict = f"CAUTION — {len(cycle_warnings)} CIRCULAR IMPORT CYCLE(S) TOUCHED"
     else:
         verdict = "PASS — 0 COLLIDING OPEN PRs"
 
@@ -435,6 +442,7 @@ def check_local_branch(
         conflicts=conflicts,
         recent_merged_conflicts=recent_merged_conflicts,
         dead_code_warnings=dead_warnings,
+        import_cycle_warnings=cycle_warnings,
         reviewers=reviewers,
         focus_file=focus_file,
     )

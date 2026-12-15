@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from contribeross.graph import ContriberossGraph
+from contribeross.graph_algos import analyze_repo_graph_health
 from contribeross.handoff import _UNTRUSTED_DATA_NOTICE, _safe_md_link, sanitize_untrusted_md
 from contribeross.preflight import repo_hotspots, triage_open_issues
 from contribeross.security_overlay import triage_security_findings
@@ -42,6 +43,7 @@ def build_repo_report_data(graph: ContriberossGraph, *, triage_limit: int = 25) 
     hotspots = repo_hotspots(graph)
     security = triage_security_findings(graph)
     triage = triage_open_issues(graph, limit=max(1, min(int(triage_limit), 100)))
+    graph_health = analyze_repo_graph_health(graph)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
@@ -59,6 +61,10 @@ def build_repo_report_data(graph: ContriberossGraph, *, triage_limit: int = 25) 
             "dead_code_files": len(hotspots.dead_code_files),
             "hidden_maintainers": len(hotspots.hidden_maintainers),
             "coupled_pairs": len(hotspots.coupled_pairs),
+            "code_import_cycles": len(graph_health.code_import_cycles),
+            "workflow_cycles": len(graph_health.workflow_cycles) + len(graph_health.workflow_job_cycles),
+            "workflow_contention": len(graph_health.workflow_contention),
+            "pr_conflict_islands": len(graph_health.pr_conflict_islands),
             "security_total": int(security.total_findings),
             "security_actionable": int(security.actionable_count),
             "security_unreferenced": int(security.unreferenced_script_count),
@@ -69,6 +75,7 @@ def build_repo_report_data(graph: ContriberossGraph, *, triage_limit: int = 25) 
         "dead_code_files": hotspots.dead_code_files,
         "hidden_maintainers": hotspots.hidden_maintainers,
         "coupled_pairs": hotspots.coupled_pairs,
+        "graph_health": graph_health.model_dump(),
         "security": {
             "total_findings": security.total_findings,
             "actionable_count": security.actionable_count,
@@ -110,6 +117,9 @@ def render_repo_report_markdown(data: dict[str, Any]) -> str:
         f"| Overlaid security findings (actionable / total) | {int(s.get('security_actionable', 0))} / {int(s.get('security_total', 0))} |",
         f"| Hidden governance maintainers | {int(s.get('hidden_maintainers', 0))} |",
         f"| Tightly coupled file pairs | {int(s.get('coupled_pairs', 0))} |",
+        f"| Circular code import cycles | {int(s.get('code_import_cycles', 0))} |",
+        f"| Workflow DAG cycles / branch contention | {int(s.get('workflow_cycles', 0))} / {int(s.get('workflow_contention', 0))} |",
+        f"| PR conflict islands | {int(s.get('pr_conflict_islands', 0))} |",
         "",
     ]
 
@@ -220,6 +230,39 @@ def render_repo_report_markdown(data: dict[str, Any]) -> str:
             assoc = sanitize_untrusted_md(hm.get("github_association") or "hidden", max_len=32, table_cell=True)
             revs = int(hm.get("prs_reviewed", 0) or 0)
             lines.append(f"| `@{login}` | {role} | {assoc} | {revs} |")
+        lines.append("")
+
+    # 6. Graph Health: Import Cycles, Workflow DAG & PR Conflict Islands
+    gh = data.get("graph_health") or {}
+    code_cycs = list(gh.get("code_import_cycles") or [])
+    wf_cycs = list(gh.get("workflow_cycles") or []) + list(gh.get("workflow_job_cycles") or [])
+    wf_cont = list(gh.get("workflow_contention") or [])
+    islands = list(gh.get("pr_conflict_islands") or [])
+    lines.append("## 6. Graph Health (DAG Validation, Cycles & PR Conflict Islands)")
+    lines.append("")
+    if not code_cycs and not wf_cycs and not wf_cont and not islands:
+        lines.append("_All inspected code imports and workflow definitions form clean DAGs with 0 PR conflict islands._")
+        lines.append("")
+    else:
+        for c in code_cycs[:15]:
+            lines.append(f"- [ ] **[CODE IMPORT CYCLE · {sanitize_untrusted_md(c.get('severity', 'MEDIUM'), max_len=16)}]** {sanitize_untrusted_md(c.get('detail', ''), max_len=200)}")
+        for c in wf_cycs[:15]:
+            lines.append(f"- [ ] **[WORKFLOW CYCLE · HIGH]** {sanitize_untrusted_md(c.get('detail', ''), max_len=200)}")
+        for w in wf_cont[:15]:
+            lines.append(
+                f"- [ ] **[WORKFLOW CONTENTION · {sanitize_untrusted_md(w.get('severity', 'HIGH'), max_len=16)}]** "
+                f"{sanitize_untrusted_md(w.get('recommendation', ''), max_len=220)}"
+            )
+        for isl in islands[:10]:
+            order_str = " → ".join(
+                f"#{int(step['number'])}" + (" (draft)" if step.get("draft") else "")
+                for step in (isl.get("recommended_merge_order") or [])[:8]
+            )
+            lines.append(
+                f"- [ ] **[PR CONFLICT ISLAND #{int(isl.get('island_id', 1))}]** "
+                f"{len(isl.get('pr_numbers') or [])} coupled open PR(s) across {len(isl.get('shared_files') or [])} shared file(s) — "
+                f"suggested merge order: {order_str}"
+            )
         lines.append("")
 
     lines.append("---")

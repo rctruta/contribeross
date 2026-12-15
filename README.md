@@ -25,19 +25,22 @@ Embedded OSS conflict radar and contributor provenance graph powered by [Relate 
 
 ```bash
 # Paste any GitHub PR URL (open PR -> overlapping open PRs + merge-lag; merged PR -> open PRs needing rebase)
-uvx contribeross check https://github.com/apache/datafusion/pull/27842
+uvx contribeross check https://github.com/<owner>/<repo>/pull/<pr#>
 
-# Same check in shorthand (also works offline with --db repo.rl, or add --ui to inspect visually)
-uvx contribeross check apache/datafusion#27842
+# Same check in shorthand (works offline with --db repo.rl, or add --ui to inspect visually)
+uvx contribeross check <owner>/<repo>#<pr#>
 
 # Inside your own git checkout: check local branch hunks against open PRs + recent merges on base
 uvx contribeross check
 uvx contribeross check --refresh --ui
+
+# Offline local DAG audit: detect circular code imports, workflow call/job cycles, and branch-write races
+uvx contribeross graph-audit .
 ```
 
 ### 2. Map Your OSS Contributions (Interactive Graph Portfolio)
 
-Generate a zero-CDN, single-file interactive provenance graph linking your merged upstream PRs, governance-verified reviewers, exact GitHub GraphQL metrics, and shipped PyPI/npm/MCP packages ([live example](https://ramonactruta.com/graph/)):
+Generate a zero-CDN, single-file interactive provenance graph linking merged upstream PRs, governance-verified reviewers, exact GitHub GraphQL totals, and shipped PyPI/npm/MCP packages:
 
 ```bash
 uvx contribeross profile <github-handle> --out portfolio.rl --html portfolio-graph.html
@@ -74,6 +77,7 @@ jobs:
 Open-source contributors, maintainers, and AI coding agents routinely hit multi-hop blind spots that flat GitHub search and reactive merge-conflict badges miss:
 - **Open-PR vs. open-PR collisions:** GitHub only flags merge conflicts *after* one PR merges. `contribeross` detects overlapping hunk line ranges across *currently open* PRs before review time is wasted.
 - **Post-merge rebase impact:** When a PR merges, `contribeross` immediately flags which still-open PRs touched overlapping hunks and now need a rebase.
+- **Code & workflow DAG cycles (`graph-audit`):** Runs iterative Tarjan SCC cycle detection over code imports (`REFERENCES`), workflow calls/triggers (`CALLS_WORKFLOW`), and job `needs:` graphs, flags unguarded workflow branch-write races, and groups coupled open PRs into conflict islands with merge ordering.
 - **Dead-code & blast-radius traps:** Flags static-analysis findings in scripts referencing deleted CI workflows or zero inbound callers, and traces inbound Sphinx/CI workflows, AST imports, tests, and git co-change pairs.
 - **Hidden governance authority:** Surfaces official Committers/PMC members parsed from `GOVERNANCE.md` even when GitHub's `authorAssociation` hides private org membership.
 - **Verifiable contributor provenance:** Connects upstream merged PRs, reviewers, exact GraphQL totals, and canonical PyPI/npm/MCP artifacts in one auditable `.rl` graph.
@@ -85,11 +89,11 @@ Open-source contributors, maintainers, and AI coding agents routinely hit multi-
 - **Mode:** `single file` (`.rl`)
 - **Why this mode:**
   - **Zero-server portability & offline verification:** One `.rl` file ships in git (`examples/`), refreshes daily via GitHub Actions (`snapshots` branch), caches cleanly between CI runs (`--refresh`), and opens in milliseconds with zero Docker, zero running server, and zero API keys required for querying.
-  - **Safe concurrent read-only access:** CLI commands, the loopback Web Explorer (`contribeross ui`), the 13-tool FastMCP server (`contribeross mcp`), and the official native `relate` binary all read the exact same `.rl` file concurrently (`read_only=True`).
+  - **Safe concurrent read-only access:** CLI commands, the loopback Web Explorer (`contribeross ui`), the 14-tool FastMCP server (`contribeross mcp`), and the official native `relate` binary all read the exact same `.rl` file concurrently (`read_only=True`).
   - **Full Relate v1.6.0 query surface in-process:** Uses persistent `FULLTEXT INDEX`, `VECTOR INDEX` (`WITH [state]`, `SEARCH ... SCORE AS` + Reciprocal Rank Fusion over deterministic 256-dim embeddings), and Cypher 25 `SHORTEST 1` quantified path patterns directly inside `relate-db`.
 - **What the graph models:**
   - **Nodes:** `Person`, `Repo`, `PullRequest`, `Issue`, `File`, `Workflow`, `SecurityFinding`, `Artifact` (`pypi | npm | mcp | crate | site`).
-  - **Relationships:** `AUTHORED`, `REVIEWED`, `GOVERNS`, `OWNS_PATH`, `TOUCHES` (with hunk line ranges & churn), `CLOSES`, `MENTIONS`, `MENTIONS_FILE`, `CALLS_FILE`, `REFERENCES`, `TESTS`, `CO_CHANGED_WITH`, `FOUND_IN`, `CONTRIBUTED_TO`, `SHIPS`.
+  - **Relationships:** `AUTHORED`, `REVIEWED`, `GOVERNS`, `OWNS_PATH`, `TOUCHES` (with hunk line ranges & churn), `CLOSES`, `MENTIONS`, `MENTIONS_FILE`, `CALLS_FILE`, `CALLS_WORKFLOW`, `REFERENCES`, `TESTS`, `CO_CHANGED_WITH`, `FOUND_IN`, `CONTRIBUTED_TO`, `SHIPS`.
 
 ```mermaid
 flowchart LR
@@ -112,6 +116,7 @@ flowchart LR
     PR -- "CLOSES / MENTIONS" --> Issue
     Issue -- "MENTIONS_FILE" --> File
     Workflow -- "CALLS_FILE" --> File
+    Workflow -- "CALLS_WORKFLOW" --> Workflow
     SecurityFinding -- "FOUND_IN" --> File
     File -- "REFERENCES / TESTS / CO_CHANGED_WITH" --> File
 ```
@@ -120,7 +125,7 @@ flowchart LR
 
 ## Agent Integration (Two MCP Surfaces Over the Same `.rl` File)
 
-1. **Official MCP Registry Server (`io.github.rctruta/contribeross` · [`server.json`](server.json))** — listed on the [Official Model Context Protocol Registry](https://registry.modelcontextprotocol.io/v0/servers/io.github.rctruta%2Fcontribeross/versions/latest). Exposes 13 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `security_triage`, `generate_agent_brief`, `get_portfolio_profile`, `graph_stats`, `run_cypher`):
+1. **Official MCP Registry Server (`io.github.rctruta/contribeross` · [`server.json`](server.json))** — listed on the [Official Model Context Protocol Registry](https://registry.modelcontextprotocol.io/v0/servers/io.github.rctruta%2Fcontribeross/versions/latest). Exposes 14 read-only tools backed in-process by `relate-db` (`preflight_work`, `collision_radar`, `reviewer_map`, `blast_radius`, `lineage_paths`, `triage_issues`, `get_contributor_profile`, `get_repo_hotspots`, `security_triage`, `audit_graph_health`, `generate_agent_brief`, `get_portfolio_profile`, `graph_stats`, `run_cypher`):
    ```json
    {
      "mcpServers": {
@@ -136,22 +141,15 @@ flowchart LR
    ```
 2. **Native Relate CLI / MCP / Bolt Server** — open the exact same `.rl` file directly with the official `relate` binary:
    ```bash
-   relate query -d examples/apache-datafusion-demo.rl
-   relate serve --database examples/apache-datafusion-demo.rl --mcp 7475 --bolt 7687
+   relate query -d /path/to/repo.rl
+   relate serve --database /path/to/repo.rl --mcp 7475 --bolt 7687
    ```
 
 ---
 
-## More Workflows, Bundled Offline Snapshots & Cypher
+## More Workflows, Offline Snapshots & Cypher
 
-Four real persistent single-file Relate `.rl` databases are committed directly in [`examples/`](examples/) so judges and practitioners can inspect and query them offline immediately (`--demo` downloads refreshed daily snapshots from the `snapshots` branch):
-
-| Persistent `.rl` Store | Contents |
-| --- | --- |
-| [`examples/apache-datafusion-demo.rl`](examples/apache-datafusion-demo.rl) | `apache/datafusion` open PR collisions (`#27560`), Apache `governance.md` Committers/PMC roles, Sphinx/workflow callers, dead-code flags, and 17 overlaid `ai-sec-gate` security findings |
-| [`examples/datafusion-variant.rl`](examples/datafusion-variant.rl) | `datafusion-contrib/datafusion-variant` live PRs, hunk line-range overlaps, reviews, and issues |
-| [`examples/contribeross-self.rl`](examples/contribeross-self.rl) | Self-ingested dogfood snapshot of `rctruta/contribeross` (Python AST, workflows, git co-change) |
-| [`examples/rctruta-portfolio.rl`](examples/rctruta-portfolio.rl) | Cross-repo Contributor Graph Portfolio with batched GitHub GraphQL population metrics and canonical verified `(:Artifact)` packages ([live hosted HTML output](https://ramonactruta.com/graph/)) |
+Pre-built single-file Relate `.rl` snapshots are committed in [`examples/`](examples/) for offline testing without network access or API keys (`--demo` downloads refreshed daily snapshots from the `snapshots` branch).
 
 <details>
 <summary><strong>Explore interactive UI, Markdown reports, offline preflight, security triage, and raw Cypher commands</strong></summary>
@@ -159,29 +157,28 @@ Four real persistent single-file Relate `.rl` databases are committed directly i
 ```bash
 # Interactive Web Explorer (demo snapshots or any GitHub repo — includes Export .md / .json in header)
 uvx contribeross ui --demo --open
-uvx contribeross ui apache/datafusion --open
+uvx contribeross ui <owner>/<repo> --open
 
 # Export a shareable Markdown checklist or JSON report
-uvx contribeross report apache/datafusion --out report.md
+uvx contribeross report <owner>/<repo> --out report.md
 
-# Clone & run offline against the bundled .rl snapshots in examples/ (zero network, zero API keys)
-git clone https://github.com/rctruta/contribeross.git && cd contribeross && uv sync
-uv run contribeross ui examples/ --open
-uv run contribeross preflight examples/apache-datafusion-demo.rl --file .github/workflows/extended.yml
-uv run contribeross security-triage examples/apache-datafusion-demo.rl
-uv run contribeross triage examples/apache-datafusion-demo.rl
-uv run contribeross hotspots examples/apache-datafusion-demo.rl
-uv run contribeross handoff examples/datafusion-variant.rl --contributor <github-handle>
-uv run contribeross stats examples/apache-datafusion-demo.rl
-uv run contribeross query examples/apache-datafusion-demo.rl \
-  "MATCH (u:Person)-[g:GOVERNS]->(:Repo) WHERE g.role = 'Committer' RETURN u.login, g.role LIMIT 10"
+# Run offline against any local .rl snapshot (or the bundled files in examples/)
+uvx contribeross ui examples/ --open
+uvx contribeross preflight <repo.rl> --file <path/in/repo>
+uvx contribeross security-triage <repo.rl>
+uvx contribeross triage <repo.rl>
+uvx contribeross hotspots <repo.rl>
+uvx contribeross handoff <repo.rl> --contributor <github-handle>
+uvx contribeross stats <repo.rl>
+uvx contribeross query <repo.rl> \
+  "MATCH (u:Person)-[g:GOVERNS]->(:Repo) RETURN u.login, g.role LIMIT 10"
 
 # Full local-checkout ingest (adds Python AST, Rust mod, workflow CALLS_FILE, and git CO_CHANGED_WITH edges)
-uv run contribeross ingest apache/datafusion \
-  --local-repo /path/to/datafusion \
-  --focus .github/,docs/,dev/,ci/ \
-  --max-prs 30 --max-issues 30 \
-  --out datafusion.rl
+uvx contribeross ingest <owner>/<repo> \
+  --local-repo /path/to/checkout \
+  --focus .github/,docs/,src/ \
+  --max-prs 40 --max-issues 40 \
+  --out repo.rl
 ```
 
 </details>

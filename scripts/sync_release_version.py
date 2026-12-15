@@ -91,6 +91,35 @@ def sync_versions(version: str, root: Path = ROOT) -> list[str]:
             if readme_txt and token not in readme_txt:
                 raise ValueError(f"README.md is missing required MCP ownership token {token!r}.")
 
+    # Sync default contribeross-version pins in reusable GitHub Actions workflows
+    wf_dir = root / ".github" / "workflows"
+    if wf_dir.is_dir():
+        for wf_path in sorted(wf_dir.glob("reusable-*.yml")):
+            raw_wf = wf_path.read_text(encoding="utf-8")
+            lines = raw_wf.splitlines(keepends=True)
+            in_ver_input = False
+            wf_changed = False
+            old_wf_ver = ""
+            for idx, line in enumerate(lines):
+                stripped = line.strip()
+                if stripped == "contribeross-version:":
+                    in_ver_input = True
+                    continue
+                if in_ver_input:
+                    if stripped.startswith("default:"):
+                        indent = line[: len(line) - len(line.lstrip())]
+                        newline = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                        old_wf_ver = stripped.split(":", 1)[1].strip().strip('"\'')
+                        if old_wf_ver != ver:
+                            lines[idx] = f'{indent}default: "{ver}"{newline}'
+                            wf_changed = True
+                        break
+                    if stripped and not line.startswith("        "):
+                        in_ver_input = False
+            if wf_changed:
+                wf_path.write_text("".join(lines), encoding="utf-8")
+                changes.append(f".github/workflows/{wf_path.name}: {old_wf_ver} -> {ver}")
+
     return changes
 
 

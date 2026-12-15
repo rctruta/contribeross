@@ -64,7 +64,10 @@ jobs:
       strict: false   # set true to fail CI on overlapping open PRs
 ```
 
-> **Fork safety:** Both workflows use `contents: read` + `pull-requests: read` only, never check out untrusted PR code, and pass all values via `env:` variables.
+> **Fork safety, caching & reproducibility:**
+> - Both workflows use `contents: read` + `pull-requests: read` only, never check out untrusted PR code, bound runtime with `timeout-minutes: 10`, cancel superseded runs via `concurrency`, and pass all values via `env:` variables.
+> - Both workflows share the same `contribeross-rl-<owner>/<repo>-` cache prefix: enabling the Morning Digest warms `main`'s `.rl` cache every weekday so external fork PR checks inherit the warm cache automatically.
+> - Each tagged reusable workflow pins `contribeross-version` to its matching PyPI release for reproducibility (pass `contribeross-version: "latest"` to opt into floating releases).
 
 ---
 

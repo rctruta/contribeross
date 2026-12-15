@@ -14,6 +14,7 @@ from typing import Any
 import yaml
 
 from contribeross.graph import ContriberossGraph, normalize_repo_path
+from contribeross.graph_algos import find_cycles
 
 _SKIP_DIRS = frozenset(
     {
@@ -214,14 +215,78 @@ def _list_repo_files(repo_root: Path, max_files: int = 12_000) -> list[str]:
     return sorted(found)
 
 
+def _extract_workflow_branches(text: str, doc: Any) -> list[str]:
+    """Extract target git branch names pushed by a workflow (without polynomial regexes)."""
+    branches: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if "git push" in line:
+            tokens = line.split()
+            for idx, tok in enumerate(tokens):
+                if tok == "push":
+                    tail = [t.strip("'\"") for t in tokens[idx + 1 :] if not t.startswith("-")]
+                    for arg in tail:
+                        if ":" in arg:
+                            dst = arg.rsplit(":", 1)[1].strip()
+                            if dst and dst not in ("HEAD",):
+                                branches.add(dst.removeprefix("refs/heads/"))
+                    if len(tail) >= 2 and ":" not in tail[1]:
+                        dst = tail[1].removeprefix("refs/heads/")
+                        if dst and dst not in ("HEAD", "--tags"):
+                            branches.add(dst)
+                    break
+        if "reusable-publish-badge.yml" in line:
+            branches.add("badges")
+    if isinstance(doc, dict):
+        jobs = doc.get("jobs")
+        if isinstance(jobs, dict):
+            for job_cfg in jobs.values():
+                if not isinstance(job_cfg, dict):
+                    continue
+                with_cfg = job_cfg.get("with")
+                if isinstance(with_cfg, dict):
+                    b_val = with_cfg.get("publish_branch") or with_cfg.get("branch")
+                    if isinstance(b_val, str) and b_val.strip() and "${{" not in b_val:
+                        branches.add(b_val.strip())
+    return sorted(branches)
+
+
+def _extract_job_needs_cycles(doc: Any) -> list[str]:
+    """Detect intra-workflow job `needs:` cycles via Tarjan SCC."""
+    if not isinstance(doc, dict):
+        return []
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict):
+        return []
+    adj: dict[str, set[str]] = {}
+    for job_id, cfg in jobs.items():
+        jid = str(job_id).strip()
+        if not jid:
+            continue
+        adj.setdefault(jid, set())
+        if not isinstance(cfg, dict):
+            continue
+        needs = cfg.get("needs")
+        if isinstance(needs, str) and needs.strip():
+            adj[jid].add(needs.strip())
+        elif isinstance(needs, list):
+            for dep in needs:
+                if isinstance(dep, str) and dep.strip():
+                    adj[jid].add(dep.strip())
+    return [" -> ".join(cycle_path) for cycle_path, _members in find_cycles(adj)]
+
+
 def _scan_workflows(
     repo_root: Path,
     rel_files: list[str],
     file_set: set[str],
     graph: ContriberossGraph,
 ) -> tuple[set[str], int]:
-    """Ingest GitHub Actions workflows + CALLS_FILE edges; return known workflow names."""
+    """Ingest GitHub Actions workflows, CALLS_FILE, CALLS_WORKFLOW, job cycles, and branch-write targets."""
     workflow_names: set[str] = set()
+    name_to_path: dict[str, str] = {}
+    pending_wf_runs: list[tuple[str, str]] = []
+    pending_wf_calls: list[tuple[str, str]] = []
     edge_count = 0
     script_candidates = [
         f
@@ -241,6 +306,8 @@ def _scan_workflows(
             continue
         wf_name = Path(wf_rel).stem
         triggers: list[str] = []
+        conc_group = ""
+        doc: Any = None
         try:
             doc = yaml.safe_load(text)
             if isinstance(doc, dict):
@@ -249,15 +316,50 @@ def _scan_workflows(
                 on_field = doc.get("on") if "on" in doc else doc.get(True)
                 if isinstance(on_field, dict):
                     triggers = [str(k) for k in on_field]
+                    wf_run = on_field.get("workflow_run")
+                    if isinstance(wf_run, dict):
+                        upstreams = wf_run.get("workflows")
+                        if isinstance(upstreams, list):
+                            for up_name in upstreams:
+                                if isinstance(up_name, str) and up_name.strip():
+                                    pending_wf_runs.append((up_name.strip(), wf_rel))
                 elif isinstance(on_field, list):
                     triggers = [str(x) for x in on_field]
                 elif isinstance(on_field, str):
                     triggers = [on_field]
+                conc = doc.get("concurrency")
+                if isinstance(conc, str):
+                    conc_group = conc.strip()
+                elif isinstance(conc, dict) and isinstance(conc.get("group"), str):
+                    conc_group = conc["group"].strip()
+                jobs = doc.get("jobs")
+                if isinstance(jobs, dict):
+                    for job_cfg in jobs.values():
+                        if not isinstance(job_cfg, dict):
+                            continue
+                        uses_val = job_cfg.get("uses")
+                        if isinstance(uses_val, str):
+                            clean_uses = uses_val.strip().strip("'\"")
+                            m_loc = _LOCAL_USES_RE.match(clean_uses)
+                            if m_loc:
+                                target_wf = normalize_repo_path(m_loc.group(1))
+                                if target_wf.startswith(".github/workflows/") and target_wf.endswith((".yml", ".yaml")):
+                                    pending_wf_calls.append((wf_rel, target_wf))
         except yaml.YAMLError:
             pass
 
         workflow_names.add(wf_name)
-        graph.upsert_workflow(wf_name, wf_rel, triggers=triggers)
+        name_to_path[wf_name] = wf_rel
+        writes_branches = _extract_workflow_branches(text, doc)
+        job_cycles = _extract_job_needs_cycles(doc)
+        graph.upsert_workflow(
+            wf_name,
+            wf_rel,
+            triggers=triggers,
+            concurrency_group=conc_group,
+            writes_branches=writes_branches,
+            job_needs_cycles=job_cycles,
+        )
 
         # Link workflow -> local composite actions (uses: ./.github/actions/...)
         for line in text.splitlines():
@@ -268,6 +370,9 @@ def _scan_workflows(
                 m = _LOCAL_USES_RE.match(target)
                 if m:
                     action_dir = m.group(1).rstrip("/")
+                    if action_dir.startswith(".github/workflows/") and action_dir.endswith((".yml", ".yaml")):
+                        pending_wf_calls.append((wf_rel, normalize_repo_path(action_dir)))
+                        continue
                     for cand in (f"{action_dir}/action.yml", f"{action_dir}/action.yaml", action_dir):
                         if cand in file_set:
                             graph.link_workflow_calls_file(wf_rel, cand)
@@ -280,7 +385,49 @@ def _scan_workflows(
                 graph.link_workflow_calls_file(wf_rel, cand)
                 edge_count += 1
 
+    for caller_wf, callee_wf in sorted(set(pending_wf_calls)):
+        if callee_wf in file_set:
+            graph.link_workflow_calls_workflow(caller_wf, callee_wf, kind="workflow_call")
+            edge_count += 1
+
+    for up_name, downstream_wf in pending_wf_runs:
+        up_path = name_to_path.get(up_name)
+        if up_path:
+            graph.link_workflow_calls_workflow(up_path, downstream_wf, kind="workflow_run")
+            edge_count += 1
+
     return workflow_names, edge_count
+
+
+def _resolve_python_module_targets(
+    parts: list[str],
+    *,
+    rel: str,
+    rel_dir: Path,
+    in_python_pkg: bool,
+    file_set: set[str],
+    base_dir: Path | None = None,
+) -> list[str]:
+    if not parts:
+        return []
+    rel_mod = Path(*parts)
+    roots: list[Path] = []
+    if base_dir is not None:
+        roots.append(base_dir)
+    else:
+        roots.extend([Path("."), Path("src")])
+        if not in_python_pkg:
+            roots.append(rel_dir)
+    hits: list[str] = []
+    for root_prefix in roots:
+        for cand in (
+            (root_prefix / rel_mod).with_suffix(".py").as_posix(),
+            (root_prefix / rel_mod / "__init__.py").as_posix(),
+        ):
+            norm = normalize_repo_path(cand)
+            if norm in file_set and norm != rel:
+                hits.append(norm)
+    return hits
 
 
 def _scan_python_imports(
@@ -307,25 +454,67 @@ def _scan_python_imports(
             continue
 
         rel_dir = Path(rel).parent
+        in_python_pkg = normalize_repo_path((rel_dir / "__init__.py").as_posix()) in file_set
         imported_stems: set[str] = set()
+        resolved_targets: set[str] = set()
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    imported_stems.add(alias.name.split(".")[0])
-                    imported_stems.add(alias.name.split(".")[-1])
+                    parts = [p for p in alias.name.split(".") if p]
+                    if parts:
+                        resolved_targets.update(
+                            _resolve_python_module_targets(
+                                parts,
+                                rel=rel,
+                                rel_dir=rel_dir,
+                                in_python_pkg=in_python_pkg,
+                                file_set=file_set,
+                            )
+                        )
+                        if not in_python_pkg:
+                            imported_stems.add(parts[0])
+                            imported_stems.add(parts[-1])
             elif isinstance(node, ast.ImportFrom):
-                if node.module:
-                    parts = node.module.split(".")
-                    imported_stems.add(parts[-1])
-                    candidate = (rel_dir / Path(*parts)).with_suffix(".py").as_posix()
-                    if candidate in file_set:
-                        graph.link_file_reference(rel, candidate, kind="python_import")
-                        edges += 1
+                base_dir: Path | None = None
+                if getattr(node, "level", 0) > 0:
+                    cur = rel_dir
+                    for _ in range(int(node.level) - 1):
+                        cur = cur.parent
+                    base_dir = cur
+                mod_parts = [p for p in (node.module or "").split(".") if p]
+                if mod_parts:
+                    resolved_targets.update(
+                        _resolve_python_module_targets(
+                            mod_parts,
+                            rel=rel,
+                            rel_dir=rel_dir,
+                            in_python_pkg=in_python_pkg,
+                            file_set=file_set,
+                            base_dir=base_dir,
+                        )
+                    )
+                    if not in_python_pkg:
+                        imported_stems.add(mod_parts[-1])
                 for alias in node.names:
-                    candidate = (rel_dir / f"{alias.name}.py").as_posix()
-                    if candidate in file_set:
-                        graph.link_file_reference(rel, candidate, kind="python_import")
-                        edges += 1
+                    if alias.name == "*":
+                        continue
+                    resolved_targets.update(
+                        _resolve_python_module_targets(
+                            [*mod_parts, alias.name],
+                            rel=rel,
+                            rel_dir=rel_dir,
+                            in_python_pkg=in_python_pkg,
+                            file_set=file_set,
+                            base_dir=base_dir,
+                        )
+                    )
+
+        for target in sorted(resolved_targets):
+            graph.link_file_reference(rel, target, kind="python_import")
+            if classify_file(rel)[1] == "test" and classify_file(target)[1] != "test":
+                graph.link_file_tests(rel, target)
+            edges += 1
 
         # Sphinx conf.py `extensions = [...]` or sibling module strings
         if Path(rel).name == "conf.py":
@@ -338,7 +527,7 @@ def _scan_python_imports(
 
         for stem in imported_stems:
             for target in stem_to_paths.get(stem, []):
-                if target != rel and (
+                if target != rel and target not in resolved_targets and (
                     Path(target).parent == rel_dir
                     or target.startswith(f"src/{stem}")
                     or target.startswith(f"{stem}/")
@@ -568,7 +757,7 @@ def scan_local_repo(
                     continue
                 for cand in candidates:
                     if cand in md_text or (md_dir != "." and cand.startswith(f"{md_dir}/")):
-                        graph.link_file_ref(md, cand, kind="docs_runbook")
+                        graph.link_file_reference(md, cand, kind="docs_runbook")
                         md_edges += 1
 
     # 6. Git co-change history

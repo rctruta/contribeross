@@ -23,3 +23,4 @@ jobs:
       repo: ${{ inputs.repo }}
       max-prs: 40
       max-issues: 40
+      contribeross-version: "latest"
