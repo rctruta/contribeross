@@ -39,6 +39,9 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          ignore-empty-workdir: true
 
       - name: Restore cached Relate .rl graph
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
