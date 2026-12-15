@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -325,18 +326,25 @@ def ingest_repository(
         )
 
     resolved_token = resolve_github_token(token)
+    backfill_only = bool(is_delta and max_prs == 0 and max_issues == 0 and extra_prs)
+    effective_ingested_at = prev_ingested_at if backfill_only else ingested_at
     with GitHubClient(token=resolved_token) as client:
-        meta = client.get_json(f"/repos/{repo}")
-        default_branch = str(meta.get("default_branch") or "main") if isinstance(meta, dict) else "main"
-        repo_desc = str(meta.get("description") or "") if isinstance(meta, dict) else ""
-        repo_url = str(meta.get("html_url") or f"https://github.com/{repo}") if isinstance(meta, dict) else ""
-        graph.upsert_repo(
-            repo,
-            description=repo_desc,
-            default_branch=default_branch,
-            url=repo_url,
-            ingested_at=ingested_at,
-        )
+        if backfill_only:
+            default_branch = "main"
+            repo_desc = ""
+            repo_url = f"https://github.com/{repo}"
+        else:
+            meta = client.get_json(f"/repos/{repo}")
+            default_branch = str(meta.get("default_branch") or "main") if isinstance(meta, dict) else "main"
+            repo_desc = str(meta.get("description") or "") if isinstance(meta, dict) else ""
+            repo_url = str(meta.get("html_url") or f"https://github.com/{repo}") if isinstance(meta, dict) else ""
+            graph.upsert_repo(
+                repo,
+                description=repo_desc,
+                default_branch=default_branch,
+                url=repo_url,
+                ingested_at=effective_ingested_at,
+            )
 
         # 1. Fetch Issues (excluding PRs)
         issues_by_num: dict[int, dict[str, Any]] = {}
@@ -468,7 +476,7 @@ def ingest_repository(
 
         # Reconcile previously-open PRs that disappeared from open_prs (merged or closed since last ingest)
         reconcile_nums: list[int] = []
-        if is_delta and not open_prs_truncated:
+        if is_delta and not open_prs_truncated and not backfill_only:
             for prev_num, prev_meta in existing_prs.items():
                 if prev_meta["state"] == "open" and prev_num not in live_open_nums and prev_num not in prs_by_num:
                     reconcile_nums.append(prev_num)
@@ -481,6 +489,7 @@ def ingest_repository(
                     prs_by_num[num] = pr
 
         pr_refs_pending: list[tuple[str, set[int], set[int]]] = []
+        prs_to_fetch: list[tuple[int, dict[str, Any], dict[str, str] | None]] = []
         for num, pr in prs_by_num.items():
             cur_upd = str(pr.get("updated_at") or "")
             cur_state = "merged" if pr.get("merged_at") else str(pr.get("state") or "open").lower()
@@ -497,10 +506,28 @@ def ingest_repository(
             ):
                 summary["skipped_unchanged_prs"] += 1
                 continue
+            prs_to_fetch.append((num, pr, prev_meta))
+
+        def _fetch_pr_details(pr_num: int) -> tuple[Any, Any]:
+            files_data = client.get_json(f"/repos/{repo}/pulls/{pr_num}/files", params={"per_page": 100})
+            reviews_data = client.get_json(f"/repos/{repo}/pulls/{pr_num}/reviews", params={"per_page": 100})
+            return files_data, reviews_data
+
+        fetched_details: dict[int, tuple[Any, Any]] = {}
+        if len(prs_to_fetch) > 1:
+            with ThreadPoolExecutor(max_workers=min(6, len(prs_to_fetch))) as pool:
+                futs = [(num, pool.submit(_fetch_pr_details, num)) for num, _pr, _pm in prs_to_fetch]
+                for num, fut in futs:
+                    fetched_details[num] = fut.result()
+        elif len(prs_to_fetch) == 1:
+            only_num = prs_to_fetch[0][0]
+            fetched_details[only_num] = _fetch_pr_details(only_num)
+
+        for num, pr, prev_meta in prs_to_fetch:
             body = str(pr.get("body") or "")
             user = pr.get("user") or {}
             labels = [str(lbl.get("name", "")) for lbl in (pr.get("labels") or []) if isinstance(lbl, dict)]
-            pr_files = client.get_json(f"/repos/{repo}/pulls/{num}/files", params={"per_page": 100})
+            pr_files, reviews = fetched_details.get(num, (None, None))
             file_paths: list[str] = []
             file_entries: list[dict[str, Any]] = []
             if isinstance(pr_files, list):
@@ -551,7 +578,6 @@ def ingest_repository(
                     hunks=hunks,
                 )
 
-            reviews = client.get_json(f"/repos/{repo}/pulls/{num}/reviews", params={"per_page": 100})
             if isinstance(reviews, list):
                 for rev in reviews:
                     rev_user = rev.get("user") or {}
@@ -592,7 +618,7 @@ def ingest_repository(
                     graph.link_pr_mentions_pr(pr_key, target_key)
 
         # 4. If no local checkout was given, pull governance/CODEOWNERS/workflows remotely (skip on delta if already populated)
-        if local_repo is None:
+        if local_repo is None and not backfill_only:
             has_remote_gov = False
             if is_delta:
                 wf_rows = graph.execute("MATCH (w:Workflow) RETURN count(w) AS c")

@@ -1,0 +1,73 @@
+name: reusable-pr-check
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "GitHub owner/repo slug (defaults to caller repository)"
+        type: string
+        required: false
+        default: ""
+      pr-number:
+        description: "Pull request number to check (open collision check or post-merge impact)"
+        type: string
+        required: true
+      strict:
+        description: "Fail the workflow (exit 1) when an open PR has overlapping open PRs"
+        type: boolean
+        required: false
+        default: false
+      max-prs:
+        description: "Maximum recent PRs to index in the Relate graph"
+        type: number
+        required: false
+        default: 40
+      contribeross-version:
+        description: "PyPI version pin for contribeross (empty uses latest)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  pr-conflict-check:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Restore cached Relate .rl graph
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .contribeross-cache
+          key: contribeross-pr-${{ inputs.repo || github.repository }}-${{ github.run_id }}
+          restore-keys: |
+            contribeross-pr-${{ inputs.repo || github.repository }}-
+
+      - name: Run contribeross PR conflict & merge-impact check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ inputs.repo || github.repository }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          STRICT_MODE: ${{ inputs.strict }}
+          MAX_PRS: ${{ inputs.max-prs }}
+          PKG_VERSION: ${{ inputs.contribeross-version }}
+        run: |
+          set -euo pipefail
+          PKG="contribeross"
+          if [ -n "$PKG_VERSION" ]; then
+            PKG="contribeross==${PKG_VERSION}"
+          fi
+          ARGS=("${TARGET_REPO}#${PR_NUMBER}" "--refresh" "--dir" ".contribeross-cache" "--max-prs" "$MAX_PRS" "--markdown")
+          if [ "$STRICT_MODE" = "true" ]; then
+            ARGS+=("--strict")
+          fi
+          set +e
+          uvx --from "$PKG" contribeross check "${ARGS[@]}" > contribeross-check.md
+          RC=$?
+          set -e
+          cat contribeross-check.md >> "$GITHUB_STEP_SUMMARY"
+          cat contribeross-check.md
+          exit "$RC"
