@@ -22,7 +22,12 @@ from rich.panel import Panel
 from rich.table import Table
 
 from contribeross import __version__
-from contribeross.branch_check import check_local_branch, detect_git_repo_slug, detect_local_git_context
+from contribeross.branch_check import (
+    check_local_branch,
+    detect_current_github_user,
+    detect_git_repo_slug,
+    detect_local_git_context,
+)
 from contribeross.github_ingest import ingest_repository
 from contribeross.graph import ContriberossGraph, is_valid_repo_slug
 from contribeross.graph_algos import GraphHealthReport, analyze_repo_graph_health
@@ -98,13 +103,21 @@ def _render_report_terminal(report: PreflightReport) -> None:
         t.add_column("Title")
         t.add_column("Evidence")
         for hit in report.collisions[:10]:
-            st_color = "red" if hit.kind == "open_pr_file_overlap" else "dim"
+            if hit.is_own_draft:
+                st_color = "yellow"
+                state_label = f"{hit.state} (your draft)"
+            elif hit.kind == "open_pr_file_overlap":
+                st_color = "red"
+                state_label = f"{hit.state} (draft)" if hit.draft else hit.state
+            else:
+                st_color = "dim"
+                state_label = hit.state
             t.add_row(
                 hit.kind,
                 f"#{hit.number}",
-                f"[{st_color}]{hit.state}[/{st_color}]",
-                hit.title[:58],
-                "; ".join(hit.evidence),
+                f"[{st_color}]{escape_markup(state_label)}[/{st_color}]",
+                escape_markup(hit.title[:58]),
+                escape_markup("; ".join(hit.evidence)),
             )
         console.print(t)
     else:
@@ -178,8 +191,48 @@ def _render_report_terminal(report: PreflightReport) -> None:
         console.print(t)
 
 
+def _render_preflight_markdown(report: PreflightReport) -> str:
+    icon = "🛑" if report.verdict.startswith("STOP") else ("⚠️" if report.verdict.startswith("CAUTION") else "✅")
+    lines: list[str] = [f"### {icon} {report.verdict}"]
+    if report.target_issue:
+        ti = report.target_issue
+        num = ti.get("number")
+        ti_link = f"[#{num}]({ti['url']})" if ti.get("url") else f"#{num}"
+        lines.append(
+            f"> **Issue {ti_link}** ({ti.get('state', '')}) — {_md_escape_cell(str(ti.get('title', '')))} "
+            f"(`{report.repo}`, {report.elapsed_ms} ms)"
+        )
+    else:
+        lines.append(f"> `{report.repo}` ({report.elapsed_ms} ms)")
+    if report.reasons:
+        lines.append("")
+        for reason in report.reasons:
+            lines.append(f"- {_md_escape_cell(reason)}")
+    if report.collisions:
+        lines.extend(["", "#### Collision & Duplicate Radar", "| Type | Item | State | Title | Evidence |", "| --- | --- | --- | --- | --- |"])
+        for hit in report.collisions[:10]:
+            item_link = f"[#{hit.number}]({hit.url})" if hit.url else f"#{hit.number}"
+            st = f"{hit.state} (your draft)" if hit.is_own_draft else (f"{hit.state} (draft)" if hit.draft else hit.state)
+            lines.append(
+                f"| `{hit.kind}` | {item_link} | {st} | {_md_escape_cell(hit.title[:60])} | "
+                f"{_md_escape_cell('; '.join(hit.evidence))} |"
+            )
+    if report.reviewers:
+        lines.extend(["", "#### Likely Reviewers & Owners"])
+        for rev in report.reviewers[:6]:
+            role = f" [{rev.governance_role}]" if rev.governance_role else ""
+            lines.append(f"- `@{rev.login}`{role} ({rev.prs_reviewed} PR(s) reviewed)")
+    return "\n".join(lines) + "\n"
+
+
 def _cmd_ingest(args: argparse.Namespace) -> int:
-    out_path = Path(args.out)
+    if args.out:
+        out_path = Path(args.out)
+    else:
+        if not is_valid_repo_slug(args.repo):
+            raise ValueError(f"Invalid GitHub repository slug {args.repo!r}; expected 'owner/repo'.")
+        owner, repo_name = args.repo.split("/", 1)
+        out_path = _cache_dir("repos", base_dir=getattr(args, "dir", None)) / f"{owner}__{repo_name}.rl"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     focus = tuple(p.strip() for p in args.focus.split(",") if p.strip()) if args.focus else None
     with ContriberossGraph(out_path) as g:
@@ -217,27 +270,61 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
 
 
 def _cmd_preflight(args: argparse.Namespace) -> int:
-    db_path = Path(args.db)
-    if not db_path.exists():
-        console.print(f"[red]Database not found:[/red] {escape_markup(str(db_path))}")
-        return 1
-    if args.issue is None and not (args.file or []) and not (args.query or "").strip():
+    raw_target = (args.db or "").strip()
+    parsed_target, parsed_num, _kind = _parse_check_target(raw_target, None)
+    issue_num = args.issue if args.issue is not None else parsed_num
+    db_target = parsed_target if parsed_num is not None else raw_target
+
+    if issue_num is None and not (args.file or []) and not (args.query or "").strip():
         console.print("[red]Provide at least one target:[/red] --issue N, --file PATH, or --query TEXT.")
         return 2
+
+    repo_dir = getattr(args, "repo_dir", None)
+    db_path = _resolve_db_or_slug(
+        db_target,
+        refresh=bool(getattr(args, "refresh", False)),
+        full_refresh=bool(getattr(args, "full_refresh", False)),
+        cache_base=getattr(args, "dir", None),
+        max_prs=int(getattr(args, "max_prs", 40)),
+        max_issues=int(getattr(args, "max_issues", 40)),
+        extra_issues=[issue_num] if issue_num is not None else None,
+        ensure_issues=issue_num is not None,
+        repo_dir=repo_dir,
+    )
+    if db_path is None or not db_path.exists():
+        console.print(f"[red]Database not found:[/red] {escape_markup(str(db_target or args.db))}")
+        return 1
+
+    actor = detect_current_github_user(getattr(args, "actor", "") or "", repo_dir=repo_dir)
     with ContriberossGraph(db_path, read_only=True) as g:
         report = run_preflight(
             g,
-            issue_number=args.issue,
+            issue_number=issue_num,
             target_files=args.file or [],
             query_text=args.query or "",
             exclude_pr=args.exclude_pr,
+            current_user=actor,
         )
     if args.viz:
         written = write_preflight_html(report, args.viz)
-        if not args.json:
+        if not args.json and not getattr(args, "markdown", False):
             console.print(f"[cyan]Interactive graph written to:[/cyan] {escape_markup(str(written))}")
     if args.json:
-        print(report.model_dump_json(indent=2))
+        payload = report.model_dump_json(indent=2) + "\n"
+        if getattr(args, "out", None):
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(payload, encoding="utf-8")
+        else:
+            print(payload, end="")
+    elif getattr(args, "markdown", False):
+        md = _render_preflight_markdown(report)
+        if getattr(args, "out", None):
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(md, encoding="utf-8")
+        else:
+            print(md, end="")
     else:
         _render_report_terminal(report)
     return 0
@@ -310,10 +397,14 @@ def _resolve_db_or_slug(
     cache_base: str | Path | None = None,
     max_prs: int = 40,
     max_issues: int = 40,
+    extra_prs: list[int] | None = None,
+    extra_issues: list[int] | None = None,
+    ensure_issues: bool = False,
+    repo_dir: str | Path | None = None,
 ) -> Path | None:
     cleaned = (raw or "").strip()
     if not cleaned:
-        slug = detect_git_repo_slug(".")
+        slug = detect_git_repo_slug(repo_dir or ".")
         if not slug:
             return None
         resolved = _resolve_ui_targets(
@@ -322,6 +413,9 @@ def _resolve_db_or_slug(
             full_refresh=full_refresh,
             max_prs=max_prs,
             max_issues=max_issues,
+            extra_prs=extra_prs,
+            extra_issues=extra_issues,
+            ensure_issues=ensure_issues,
             cache_base=cache_base,
             yes=True,
         )
@@ -341,6 +435,9 @@ def _resolve_db_or_slug(
             full_refresh=full_refresh,
             max_prs=max_prs,
             max_issues=max_issues,
+            extra_prs=extra_prs,
+            extra_issues=extra_issues,
+            ensure_issues=ensure_issues,
             cache_base=cache_base,
             yes=True,
         )
@@ -352,6 +449,9 @@ def _resolve_db_or_slug(
             full_refresh=full_refresh,
             max_prs=max_prs,
             max_issues=max_issues,
+            extra_prs=extra_prs,
+            extra_issues=extra_issues,
+            ensure_issues=ensure_issues,
             cache_base=cache_base,
             yes=True,
         )
@@ -365,6 +465,7 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         refresh=bool(getattr(args, "refresh", False)),
         full_refresh=bool(getattr(args, "full_refresh", False)),
         cache_base=getattr(args, "dir", None),
+        repo_dir=getattr(args, "repo_dir", None),
     )
     if db_path is None:
         console.print(f"[red]Database not found:[/red] {escape_markup(str(args.db))}")
@@ -850,6 +951,8 @@ def _resolve_ui_targets(
     max_prs: int = 40,
     max_issues: int = 40,
     extra_prs: list[int] | None = None,
+    extra_issues: list[int] | None = None,
+    ensure_issues: bool = False,
     cache_base: str | Path | None = None,
     yes: bool = False,
 ) -> list[str]:
@@ -879,16 +982,29 @@ def _resolve_ui_targets(
                 shutil.rmtree(cache_rl)
             need_ingest = refresh or full_refresh or not cache_rl.is_file()
             missing_extra_prs: list[int] = []
-            if not need_ingest and extra_prs:
+            missing_extra_issues: list[int] = []
+            need_initial_issues = False
+            if not need_ingest and (extra_prs or extra_issues or ensure_issues):
                 with ContriberossGraph(cache_rl, read_only=True) as g_chk:
-                    for pr_num in extra_prs:
+                    for pr_num in extra_prs or []:
                         found = g_chk.execute(
                             "MATCH (p:PullRequest {number: $n}) RETURN p.number AS n LIMIT 1",
                             {"n": int(pr_num)},
                         )
                         if not found:
                             missing_extra_prs.append(int(pr_num))
-                if missing_extra_prs:
+                    for iss_num in extra_issues or []:
+                        found = g_chk.execute(
+                            "MATCH (i:Issue {number: $n}) RETURN i.number AS n LIMIT 1",
+                            {"n": int(iss_num)},
+                        )
+                        if not found:
+                            missing_extra_issues.append(int(iss_num))
+                    if ensure_issues and max_issues > 0:
+                        cnt_rows = g_chk.execute("MATCH (i:Issue) RETURN count(i) AS c")
+                        if not cnt_rows or int(cnt_rows[0].get("c") or 0) == 0:
+                            need_initial_issues = True
+                if missing_extra_prs or missing_extra_issues or need_initial_issues:
                     need_ingest = True
             if need_ingest:
                 # Keep the `.rl` suffix so Relate writes a single portable .rl file (not a directory!)
@@ -901,10 +1017,25 @@ def _resolve_ui_targets(
                     except OSError:
                         pass
                 use_incremental = (not full_refresh) and _copy_existing_rl_nofollow(cache_rl, tmp_rl)
-                backfill_pr_only = bool(use_incremental and not refresh and not full_refresh and missing_extra_prs)
-                if backfill_pr_only:
-                    pr_list = ", ".join(f"#{n}" for n in missing_extra_prs)
-                    mode_label = f"Fetching PR {pr_list} into cached"
+                backfill_only = bool(
+                    use_incremental
+                    and not refresh
+                    and not full_refresh
+                    and not need_initial_issues
+                    and (missing_extra_prs or missing_extra_issues)
+                )
+                issues_upgrade_only = bool(
+                    use_incremental and not refresh and not full_refresh and need_initial_issues and not missing_extra_prs
+                )
+                if backfill_only:
+                    labels: list[str] = []
+                    if missing_extra_prs:
+                        labels.append("PR " + ", ".join(f"#{n}" for n in missing_extra_prs))
+                    if missing_extra_issues:
+                        labels.append("Issue " + ", ".join(f"#{n}" for n in missing_extra_issues))
+                    mode_label = f"Fetching {' & '.join(labels)} into cached"
+                elif issues_upgrade_only:
+                    mode_label = "Populating issues into cached"
                 elif use_incremental:
                     mode_label = "Refreshing (incremental delta)"
                 else:
@@ -912,17 +1043,22 @@ def _resolve_ui_targets(
                 err_console.print(
                     f"[cyan]{mode_label} [bold]{escape_markup(raw)}[/bold] ({cache_rl})...[/cyan]"
                 )
+                ingest_kwargs: dict[str, Any] = {
+                    "repo": raw,
+                    "graph": None,  # filled inside context manager
+                    "max_prs": 0 if (backfill_only or issues_upgrade_only) else max_prs,
+                    "max_issues": 0 if backfill_only else max_issues,
+                    "extra_prs": missing_extra_prs if backfill_only else extra_prs,
+                    "incremental": use_incremental,
+                }
+                eff_extra_issues = missing_extra_issues if backfill_only else extra_issues
+                if eff_extra_issues:
+                    ingest_kwargs["extra_issues"] = eff_extra_issues
                 with ContriberossGraph(tmp_rl, read_only=False) as g:
-                    summary = ingest_repository(
-                        repo=raw,
-                        graph=g,
-                        max_prs=0 if backfill_pr_only else max_prs,
-                        max_issues=0 if backfill_pr_only else max_issues,
-                        extra_prs=missing_extra_prs if backfill_pr_only else extra_prs,
-                        incremental=use_incremental,
-                    )
+                    ingest_kwargs["graph"] = g
+                    summary = ingest_repository(**ingest_kwargs)
                 tmp_rl.replace(cache_rl)
-                if summary.get("incremental") and not backfill_pr_only:
+                if summary.get("incremental") and not backfill_only:
                     err_console.print(
                         f"[dim]Delta refresh complete: updated {summary.get('prs', 0)} PR(s), "
                         f"{summary.get('issues', 0)} issue(s), skipped {summary.get('skipped_unchanged_prs', 0)} unchanged PR(s).[/dim]"
@@ -939,16 +1075,18 @@ def _print_quickstart() -> None:
     console.print(
         Panel(
             "[bold]Embedded OSS Preflight & Contributor Graph powered by Relate by Neo4j[/bold]\n\n"
-            "[bold cyan]1. Check PR or Local Branch Conflicts (no clone needed for GitHub URLs):[/bold cyan]\n"
+            "[bold cyan]1. Universal Check (Local Branch, PR URL/Ref, or Issue Preflight — auto-detected):[/bold cyan]\n"
             "   [green]uvx contribeross check[/green]                                              [dim]# check local branch before pushing[/dim]\n"
-            "   [green]uvx contribeross check https://github.com/owner/repo/pull/123[/green]        [dim]# check any PR URL (or owner/repo#123)[/dim]\n"
-            "   [green]uvx contribeross check --ui[/green]                                          [dim]# inspect conflicts visually[/dim]\n\n"
-            "[bold cyan]2. Map Your OSS Contributions (zero-CDN Interactive Graph Portfolio):[/bold cyan]\n"
-            "   [green]uvx contribeross profile <github-handle> --html portfolio-graph.html[/green]\n\n"
+            "   [green]uvx contribeross check owner/repo#123[/green]                               [dim]# PR conflict check OR Issue preflight (auto-detects!)[/dim]\n"
+            "   [green]uvx contribeross check https://github.com/owner/repo/pull/123[/green]       [dim]# paste any GitHub PR or Issue URL[/dim]\n"
+            "   [green]uvx contribeross check --ui[/green]                                         [dim]# inspect conflicts visually[/dim]\n\n"
+            "[bold cyan]2. Triage Open Issues & Map Your OSS Contributions:[/bold cyan]\n"
+            "   [green]uvx contribeross triage <owner>/<repo>[/green]                              [dim]# rank safe-to-pick open issues[/dim]\n"
+            "   [green]uvx contribeross profile <github-handle> --html portfolio.html[/green]      [dim]# zero-CDN interactive Graph Portfolio[/dim]\n\n"
             "[bold cyan]3. Automation (GitHub Actions Morning Digest / PR Check & MCP Server):[/bold cyan]\n"
-            "   [green]uvx contribeross report <owner>/<repo> --refresh --out digest.md[/green]     [dim]# weekday cron step summary[/dim]\n"
-            "   [green]uvx contribeross mcp --db repo.rl[/green]                                    [dim]# 13-tool FastMCP server[/dim]\n\n"
-            "[dim]Run `contribeross --help` for all subcommands and flags.[/dim]",
+            "   [green]uvx contribeross report <owner>/<repo> --refresh --out digest.md[/green]    [dim]# weekday cron step summary[/dim]\n"
+            "   [green]uvx contribeross mcp --db repo.rl[/green]                                   [dim]# 14-tool FastMCP server[/dim]\n\n"
+            "[dim]Run `contribeross --help` for Core vs. Advanced commands and flags.[/dim]",
             title=f"contribeross v{__version__}",
             border_style="blue",
         )
@@ -993,14 +1131,17 @@ def _parse_pr_arg(raw: str | None) -> int | None:
     return int(cleaned) if cleaned.isdigit() else None
 
 
-def _parse_pr_target(target_arg: str, pr_arg_raw: str | None) -> tuple[str, int | None]:
-    """Parse PR check inputs: GitHub PR URL, `owner/repo#123`, `owner/repo 123`, or bare `123`."""
+def _parse_check_target(target_arg: str, pr_arg_raw: str | None) -> tuple[str, int | None, str]:
+    """Parse check inputs into `(target, number, kind_hint)` where `kind_hint` is `'pr' | 'issue' | ''`.
+
+    Accepts GitHub PR/Issue URLs, `owner/repo#123`, `owner/repo 123`, or bare `123` / `#123`.
+    """
     target = (target_arg or "").strip()
     pr_num = _parse_pr_arg(pr_arg_raw)
     if not target or pr_num is not None:
-        return target, pr_num
+        return target, pr_num, ""
 
-    # 1. GitHub PR URL: https://github.com/<owner>/<repo>/pull/<num>[/files|...]
+    # 1. GitHub PR or Issue URL: https://github.com/<owner>/<repo>/(pull|issues)/<num>
     lower = target.lower()
     if lower.startswith(("https://github.com/", "http://github.com/", "github.com/")):
         path_part = target.split("github.com/", 1)[1].split("?", 1)[0].split("#", 1)[0]
@@ -1008,20 +1149,30 @@ def _parse_pr_target(target_arg: str, pr_arg_raw: str | None) -> tuple[str, int 
         if len(parts) >= 4 and parts[2] in ("pull", "pulls") and parts[3].isdigit():
             slug = f"{parts[0]}/{parts[1]}"
             if is_valid_repo_slug(slug):
-                return slug, int(parts[3])
+                return slug, int(parts[3]), "pr"
+        if len(parts) >= 4 and parts[2] in ("issue", "issues") and parts[3].isdigit():
+            slug = f"{parts[0]}/{parts[1]}"
+            if is_valid_repo_slug(slug):
+                return slug, int(parts[3]), "issue"
 
     # 2. Shorthand `owner/repo#123`
     if "#" in target and not Path(target).exists():
         left, right = target.rsplit("#", 1)
         if right.isdigit() and is_valid_repo_slug(left):
-            return left, int(right)
+            return left, int(right), ""
 
-    # 3. Single PR number inside a git checkout (`contribeross check 227` or `#227`)
+    # 3. Single PR/Issue number inside a git checkout (`contribeross check 227` or `#227`)
     bare_num = _parse_pr_arg(target)
     if bare_num is not None and not Path(target).exists():
-        return "", bare_num
+        return "", bare_num, ""
 
-    return target, None
+    return target, None, ""
+
+
+def _parse_pr_target(target_arg: str, pr_arg_raw: str | None) -> tuple[str, int | None]:
+    """Parse PR/Issue check inputs: GitHub URL, `owner/repo#123`, `owner/repo 123`, or bare `123`."""
+    target, num, _kind = _parse_check_target(target_arg, pr_arg_raw)
+    return target, num
 
 
 def _md_escape_cell(text: str) -> str:
@@ -1196,11 +1347,64 @@ def _render_graph_audit_markdown(report: GraphHealthReport, target_label: str) -
     return "\n".join(lines) + "\n"
 
 
-def _cmd_check(args: argparse.Namespace) -> int:
-    """Fast daily check: `contribeross check [<url|repo#pr|repo pr#|db.rl>]` or local git branch diff."""
-    target_arg, pr_arg = _parse_pr_target(args.target or "", args.pr)
+def _peek_cached_item_kind(target_arg: str, item_num: int, cache_base: str | Path | None = None) -> str:
+    """Return `'pr'`, `'issue'`, or `''` if an existing local/cached `.rl` already knows `#item_num`."""
+    cand_path: Path | None = None
+    p = Path(target_arg)
+    if p.is_file() or (p.is_dir() and p.suffix.lower() == ".rl"):
+        cand_path = p
+    elif is_valid_repo_slug(target_arg):
+        owner, repo = target_arg.split("/", 1)
+        root = Path(cache_base).expanduser() if cache_base else (Path.home() / ".cache" / "contribeross")
+        cached = root / "repos" / f"{owner}__{repo}.rl"
+        if cached.is_file():
+            cand_path = cached
+    if cand_path is None:
+        return ""
+    try:
+        with ContriberossGraph(cand_path, read_only=True) as g:
+            if g.execute("MATCH (p:PullRequest {number: $n}) RETURN p.number AS n LIMIT 1", {"n": int(item_num)}):
+                return "pr"
+            if g.execute("MATCH (i:Issue {number: $n}) RETURN i.number AS n LIMIT 1", {"n": int(item_num)}):
+                return "issue"
+    except (relate.OperationalError, OSError):
+        return ""
+    return ""
 
-    # Mode 1: Specific PR check (reviewer / maintainer quick check or post-merge impact)
+
+def _emit_check_issue_report(report: PreflightReport, args: argparse.Namespace, db_path: str, issue_num: int) -> int:
+    strict_fail = bool(args.strict and report.verdict.startswith("STOP"))
+    if args.json:
+        payload_text = report.model_dump_json(indent=2) + "\n"
+        if getattr(args, "out", None):
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(payload_text, encoding="utf-8")
+        else:
+            print(payload_text, end="")
+        return 1 if strict_fail else 0
+
+    if getattr(args, "markdown", False):
+        md_text = _render_preflight_markdown(report)
+        if getattr(args, "out", None):
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(md_text, encoding="utf-8")
+        else:
+            print(md_text, end="")
+        return 1 if strict_fail else 0
+
+    _render_report_terminal(report)
+    if args.ui:
+        return _launch_ui_focused(db_path, query_params={"issue": issue_num}, port=args.port)
+    return 1 if strict_fail else 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    """Universal check: local git branch diff, GitHub PR conflict check, or Issue preflight (auto-detected)."""
+    target_arg, pr_arg, kind_hint = _parse_check_target(args.target or "", args.pr)
+
+    # Mode 1: Specific PR or Issue check (auto-detects PR vs Issue)
     if pr_arg is not None:
         if not target_arg:
             if args.db:
@@ -1211,8 +1415,41 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 if not target_arg:
                     raise ValueError(
                         "Could not detect a GitHub remote slug from this checkout. "
-                        "Pass a GitHub PR URL, `<owner>/<repo>#<pr#>`, or `--db <path.rl>` explicitly."
+                        "Pass a GitHub PR/Issue URL, `<owner>/<repo>#<num>`, or `--db <path.rl>` explicitly."
                     )
+
+        actor = detect_current_github_user(getattr(args, "actor", "") or "", repo_dir=args.repo_dir)
+        effective_issue_limit = int(args.max_issues) if int(args.max_issues) > 0 else 40
+
+        if not kind_hint:
+            kind_hint = _peek_cached_item_kind(target_arg, pr_arg, cache_base=args.dir)
+
+        # Direct Issue route (GitHub /issues/<N> URL or already known as Issue in cached .rl)
+        if kind_hint == "issue":
+            db_paths = _resolve_ui_targets(
+                [target_arg],
+                refresh=bool(args.refresh),
+                full_refresh=bool(getattr(args, "full_refresh", False)),
+                max_prs=int(args.max_prs),
+                max_issues=effective_issue_limit,
+                extra_issues=[pr_arg],
+                ensure_issues=True,
+                cache_base=args.dir,
+                yes=True,
+            )
+            db_path = db_paths[0]
+            with ContriberossGraph(db_path, read_only=True) as g:
+                issue_report = run_preflight(
+                    g,
+                    issue_number=pr_arg,
+                    exclude_pr=args.exclude_pr,
+                    current_user=actor,
+                )
+            if issue_report.verdict == "NOT FOUND IN SNAPSHOT":
+                console.print(f"[red]Issue #{pr_arg} not found in {escape_markup(db_path)}.[/red]")
+                return 1
+            return _emit_check_issue_report(issue_report, args, db_path, pr_arg)
+
         db_paths = _resolve_ui_targets(
             [target_arg],
             refresh=bool(args.refresh),
@@ -1228,7 +1465,31 @@ def _cmd_check(args: argparse.Namespace) -> int:
             data = conflict_focus(g, pr_arg)
 
         if not data.get("found"):
-            console.print(f"[red]PR #{pr_arg} not found in {escape_markup(db_path)}.[/red]")
+            # Auto-fallback: `#pr_arg` may be an Issue rather than a PR!
+            if kind_hint != "pr":
+                if is_valid_repo_slug(target_arg):
+                    db_paths = _resolve_ui_targets(
+                        [target_arg],
+                        refresh=False,
+                        full_refresh=False,
+                        max_prs=int(args.max_prs),
+                        max_issues=effective_issue_limit,
+                        extra_issues=[pr_arg],
+                        ensure_issues=True,
+                        cache_base=args.dir,
+                        yes=True,
+                    )
+                    db_path = db_paths[0]
+                with ContriberossGraph(db_path, read_only=True) as g:
+                    issue_report = run_preflight(
+                        g,
+                        issue_number=pr_arg,
+                        exclude_pr=args.exclude_pr,
+                        current_user=actor,
+                    )
+                if issue_report.verdict != "NOT FOUND IN SNAPSHOT":
+                    return _emit_check_issue_report(issue_report, args, db_path, pr_arg)
+            console.print(f"[red]PR or Issue #{pr_arg} not found in {escape_markup(db_path)}.[/red]")
             return 1
 
         pr = data["pr"]
@@ -1712,34 +1973,116 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+_CORE_COMMANDS: tuple[str, ...] = ("check", "triage", "profile", "ui")
+_ADVANCED_COMMAND_ORDER: tuple[str, ...] = (
+    "preflight",
+    "report",
+    "graph-audit",
+    "hotspots",
+    "ingest",
+    "handoff",
+    "security-triage",
+    "overlay-asg",
+    "contributor",
+    "viz",
+    "query",
+    "stats",
+    "mcp",
+)
+
+
+class _GroupedSubparsersFormatter(argparse.RawDescriptionHelpFormatter):
+    """Render top-level subcommands grouped into Core vs. Advanced / Plumbing sections."""
+
+    def _format_action(self, action: argparse.Action) -> str:
+        if not isinstance(action, argparse._SubParsersAction):
+            return super()._format_action(action)
+        by_name: dict[str, argparse.Action] = {sub.dest: sub for sub in action._get_subactions()}
+        core = [by_name[n] for n in _CORE_COMMANDS if n in by_name]
+        adv_ordered = [by_name[n] for n in _ADVANCED_COMMAND_ORDER if n in by_name]
+        seen = {a.dest for a in core} | {a.dest for a in adv_ordered}
+        extra = [sub for sub in action._get_subactions() if sub.dest not in seen]
+        advanced = [*adv_ordered, *extra]
+
+        lines: list[str] = []
+        if core:
+            lines.append("Core commands:")
+            for sub in core:
+                lines.append(f"  {sub.dest:<18} {sub.help or ''}")
+        if advanced:
+            if lines:
+                lines.append("")
+            lines.append("Advanced / plumbing commands:")
+            for sub in advanced:
+                lines.append(f"  {sub.dest:<18} {sub.help or ''}")
+        return "\n".join(lines) + "\n"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="contribeross",
         description="Embedded graph preflight for open-source contributors, powered by Relate by Neo4j.",
+        formatter_class=_GroupedSubparsersFormatter,
     )
     parser.add_argument("-V", "--version", action="version", version=f"contribeross {__version__}")
-    sub = parser.add_subparsers(dest="command", required=False)
+    sub = parser.add_subparsers(dest="command", required=False, title="commands", metavar="<command>")
 
     p_ing = sub.add_parser("ingest", help="Ingest a GitHub repo (+ optional local checkout) into a Relate .rl graph.")
     p_ing.add_argument("repo", help="GitHub owner/repo (e.g. datafusion-contrib/datafusion-variant)")
-    p_ing.add_argument("--out", "-o", required=True, help="Output Relate .rl file path")
-    p_ing.add_argument("--local-repo", default=None, help="Optional path to a local git checkout for AST/workflow/co-change edges")
+    p_ing.add_argument("--out", "-o", default=None, help="Output Relate .rl file path (default: <cache>/repos/<owner>__<repo>.rl)")
+    p_ing.add_argument(
+        "--local-repo",
+        "--repo-dir",
+        dest="local_repo",
+        default=None,
+        help="Optional path to a local git checkout for AST/workflow/co-change edges",
+    )
+    p_ing.add_argument("--dir", default=None, help="Cache directory when --out is omitted (default: ~/.cache/contribeross)")
     p_ing.add_argument("--max-prs", type=int, default=40, help="Max recent PRs to ingest (default: 40)")
     p_ing.add_argument("--max-issues", type=int, default=40, help="Max recent issues to ingest (default: 40)")
     p_ing.add_argument("--prs", default=None, help="Comma-separated extra PR numbers to include")
     p_ing.add_argument("--issues", default=None, help="Comma-separated extra issue numbers to include")
     p_ing.add_argument("--focus", default=None, help="Comma-separated path prefixes when scanning huge local monorepos")
-    p_ing.add_argument("--incremental", action="store_true", help="Only fetch issues/PRs updated since the graph's ingested_at watermark")
+    p_ing.add_argument(
+        "--incremental",
+        "--refresh",
+        dest="incremental",
+        action="store_true",
+        help="Only fetch issues/PRs updated since the graph's ingested_at watermark",
+    )
     p_ing.add_argument("--json", action="store_true", help="Output JSON summary")
     p_ing.set_defaults(func=_cmd_ingest)
 
-    p_pre = sub.add_parser("preflight", help="Run 4-engine OSS contribution preflight against a Relate .rl graph.")
-    p_pre.add_argument("db", help="Path to a Relate .rl graph file")
+    p_pre = sub.add_parser(
+        "preflight",
+        help="Run 4-engine OSS contribution preflight against a .rl file, owner/repo, or owner/repo#issue.",
+    )
+    p_pre.add_argument(
+        "db",
+        nargs="?",
+        default="",
+        help="Relate .rl file, GitHub owner/repo, owner/repo#issue, or local checkout (default: current repo)",
+    )
     p_pre.add_argument("--issue", type=int, default=None, help="Issue number to analyze")
     p_pre.add_argument("--file", "-f", action="append", default=[], help="Target file path(s) to check (repeatable)")
     p_pre.add_argument("--query", "-q", default="", help="Free-text topic or symbol query for hybrid search")
     p_pre.add_argument("--exclude-pr", type=int, default=None, help="Exclude a specific PR number from collisions")
+    p_pre.add_argument("--actor", default="", help="Current GitHub login (downgrades own draft PRs to soft warnings; auto-detected if omitted)")
+    p_pre.add_argument(
+        "--repo-dir",
+        "--local-repo",
+        dest="repo_dir",
+        default=".",
+        help="Local git checkout directory for repo/actor detection (default: current directory)",
+    )
+    p_pre.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
+    p_pre.add_argument("--refresh", action="store_true", help="Incremental delta refresh when target is owner/repo")
+    p_pre.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest when target is owner/repo")
+    p_pre.add_argument("--max-prs", type=int, default=40, help="Max recent PRs when auto-ingesting (default: 40)")
+    p_pre.add_argument("--max-issues", type=int, default=40, help="Max recent issues when auto-ingesting (default: 40)")
     p_pre.add_argument("--viz", default=None, help="Optional output .html path for interactive graph visualization")
+    p_pre.add_argument("--markdown", action="store_true", help="Output clean GitHub-flavored Markdown")
+    p_pre.add_argument("--out", "-o", default=None, help="Write --markdown or --json output to a file instead of stdout")
     p_pre.add_argument("--json", action="store_true", help="Output JSON report")
     p_pre.set_defaults(func=_cmd_preflight)
 
@@ -1764,6 +2107,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr = sub.add_parser("triage", help="Rank open issues by Safe-to-Pick score using Relate graph signals.")
     p_tr.add_argument("db", nargs="?", default="", help="Relate .rl file, GitHub owner/repo slug, or local git checkout (default: current repo)")
     p_tr.add_argument("--limit", type=int, default=15, help="Max issues to display (default: 15)")
+    p_tr.add_argument(
+        "--repo-dir",
+        "--local-repo",
+        dest="repo_dir",
+        default=".",
+        help="Local git checkout directory when target is omitted (default: current directory)",
+    )
     p_tr.add_argument("--refresh", action="store_true", help="Incremental delta refresh when target is owner/repo")
     p_tr.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest when target is owner/repo")
     p_tr.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
@@ -1866,24 +2216,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chk = sub.add_parser(
         "check",
-        help="Check local branch diff (`contribeross check`) or any GitHub PR URL / `owner/repo#pr` for conflicts & merge impact.",
+        help="Check local branch diff, GitHub PR (`owner/repo#pr`), or Issue (`owner/repo#issue` preflight) — auto-detected.",
     )
     p_chk.add_argument(
         "target",
         nargs="?",
         default="",
-        help="Optional GitHub PR URL, `owner/repo#pr`, `owner/repo`, local .rl file, or PR # (auto-detects local git repo if omitted)",
+        help="Optional GitHub PR/Issue URL, `owner/repo#num`, `owner/repo`, local .rl file, or #num (auto-detects local git repo if omitted)",
     )
     p_chk.add_argument(
         "pr",
         nargs="?",
         default=None,
-        help="Optional PR number when target is `owner/repo` or `.rl` (omit to check local git branch diff)",
+        help="Optional PR or Issue number when target is `owner/repo` or `.rl` (omit to check local git branch diff)",
     )
     p_chk.add_argument("--db", default=None, help="Existing local Relate .rl snapshot to check against offline")
     p_chk.add_argument("--base", default="", help="Git base ref for local branch diff (auto-detects upstream/main or origin/main)")
     p_chk.add_argument("--exclude-pr", type=int, default=None, help="Exclude a specific PR number (auto-excluded if head_ref matches local branch)")
-    p_chk.add_argument("--repo-dir", default=".", help="Local git checkout directory (default: current directory)")
+    p_chk.add_argument("--actor", default="", help="Current GitHub login (downgrades own draft PRs to soft warnings; auto-detected if omitted)")
+    p_chk.add_argument(
+        "--repo-dir",
+        "--local-repo",
+        dest="repo_dir",
+        default=".",
+        help="Local git checkout directory (default: current directory)",
+    )
     p_chk.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
     p_chk.add_argument("--refresh", action="store_true", help="Incremental delta refresh of cached GitHub snapshot before checking")
     p_chk.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest of GitHub snapshot before checking")

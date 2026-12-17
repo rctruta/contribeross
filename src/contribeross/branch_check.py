@@ -9,6 +9,7 @@ Enables two zero-friction daily workflows over an embedded Relate `.rl` graph:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -16,6 +17,7 @@ import time
 from typing import Any
 
 from pydantic import BaseModel, Field
+import yaml
 
 from contribeross.graph import ContriberossGraph, is_valid_repo_slug, normalize_repo_path
 from contribeross.graph_algos import detect_code_import_cycles
@@ -161,6 +163,62 @@ def detect_git_repo_slug(repo_dir: str | Path = ".") -> str | None:
             if slug:
                 return slug
     return None
+
+
+def detect_current_github_user(explicit_user: str = "", repo_dir: str | Path | None = None) -> str:
+    """Best-effort local-only GitHub login detection (0 network calls).
+
+    Order: explicit flag -> CONTRIBEROSS_USER / GITHUB_ACTOR env -> git config github.user
+    -> personal fork `origin` owner (when distinct from `upstream`) -> gh CLI hosts.yml user.
+    """
+    cleaned = str(explicit_user or "").strip().lstrip("@")
+    if cleaned:
+        return cleaned
+
+    for env_key in ("CONTRIBEROSS_USER", "GITHUB_ACTOR"):
+        val = os.environ.get(env_key, "").strip().lstrip("@")
+        if val:
+            return val
+
+    target_dir = Path(repo_dir) if repo_dir else Path(".")
+    cfg = _run_git(target_dir, ["config", "--get", "github.user"])
+    if cfg.returncode == 0 and cfg.stdout.strip():
+        return cfg.stdout.strip().lstrip("@")
+
+    # Fork heuristic: if origin and upstream exist with different owners, origin owner is the user.
+    up_res = _run_git(target_dir, ["remote", "get-url", "upstream"])
+    or_res = _run_git(target_dir, ["remote", "get-url", "origin"])
+    if up_res.returncode == 0 and or_res.returncode == 0:
+        up_slug = parse_github_remote_slug(up_res.stdout.strip())
+        or_slug = parse_github_remote_slug(or_res.stdout.strip())
+        if up_slug and or_slug:
+            up_owner = up_slug.split("/", 1)[0]
+            or_owner = or_slug.split("/", 1)[0]
+            if or_owner and or_owner.lower() != up_owner.lower():
+                return or_owner
+
+    gh_cfg_root = Path(os.environ.get("GH_CONFIG_DIR") or (Path.home() / ".config" / "gh"))
+    hosts_file = gh_cfg_root / "hosts.yml"
+    try:
+        raw_yaml = hosts_file.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    try:
+        parsed = yaml.safe_load(raw_yaml)
+    except yaml.YAMLError:
+        return ""
+    if isinstance(parsed, dict):
+        gh_entry = parsed.get("github.com")
+        if isinstance(gh_entry, dict):
+            user = str(gh_entry.get("user") or "").strip().lstrip("@")
+            if user:
+                return user
+            users_map = gh_entry.get("users")
+            if isinstance(users_map, dict) and len(users_map) == 1:
+                only_user = str(next(iter(users_map.keys()))).strip().lstrip("@")
+                if only_user:
+                    return only_user
+    return ""
 
 
 def detect_local_git_context(

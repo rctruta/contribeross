@@ -326,7 +326,7 @@ def ingest_repository(
         )
 
     resolved_token = resolve_github_token(token)
-    backfill_only = bool(is_delta and max_prs == 0 and max_issues == 0 and extra_prs)
+    backfill_only = bool(is_delta and max_prs == 0 and max_issues == 0 and (extra_prs or extra_issues))
     effective_ingested_at = prev_ingested_at if backfill_only else ingested_at
     with GitHubClient(token=resolved_token) as client:
         if backfill_only:
@@ -355,7 +355,7 @@ def ingest_repository(
                 "direction": "desc",
                 "per_page": min(100, max_issues * 2),
             }
-            if is_delta:
+            if is_delta and existing_issue_nums:
                 issue_params["since"] = prev_ingested_at
             raw_issues = client.get_json(
                 f"/repos/{repo}/issues",

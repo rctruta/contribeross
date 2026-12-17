@@ -71,6 +71,7 @@ class CollisionHit(BaseModel):
     title: str
     state: str
     draft: bool = False
+    is_own_draft: bool = False
     updated_at: str = ""
     url: str = ""
     files_url: str = ""
@@ -126,7 +127,7 @@ class SubgraphPayload(BaseModel):
 
 class PreflightReport(BaseModel):
     repo: str = ""
-    verdict: str  # "STOP — ACTIVE COLLISION" | "STOP — PROBABLE DEAD CODE" | "CAUTION — HIGH BLAST RADIUS" | "CLEAR — READY TO BRANCH"
+    verdict: str  # "STOP — ACTIVE COLLISION" | "STOP — PROBABLE DEAD CODE" | "CAUTION — HIGH BLAST RADIUS" | "CAUTION — YOUR OWN DRAFT PR" | "CLEAR — READY TO BRANCH"
     elapsed_ms: float = 0.0
     reasons: list[str] = Field(default_factory=list)
     target_issue: dict[str, Any] | None = None
@@ -1173,6 +1174,7 @@ def run_preflight(
     target_files: list[str] | None = None,
     query_text: str = "",
     exclude_pr: int | None = None,
+    current_user: str = "",
 ) -> PreflightReport:
     """Execute all 4 Relate preflight engines and synthesize a clear GO/STOP verdict."""
     t0 = time.perf_counter()
@@ -1245,7 +1247,28 @@ def run_preflight(
                     subgraph.edges.append({"source": pr_node_id, "target": fid, "type": "TOUCHES"})
 
     reasons: list[str] = []
+    actor = str(current_user or "").strip().lstrip("@").lower()
     open_direct = [c for c in collisions if c.kind == "open_pr_file_overlap"]
+    own_draft_direct: list[CollisionHit] = []
+    blocking_direct: list[CollisionHit] = []
+    for hit in open_direct:
+        if actor and hit.draft and hit.author.strip().lower() == actor:
+            hit.is_own_draft = True
+            hit.risk = "LOW"
+            overlap_paths = [
+                str(d.get("path", "")) for d in (hit.overlap_details or []) if isinstance(d, dict) and d.get("path")
+            ]
+            file_preview = ", ".join(f"`{p}`" for p in overlap_paths[:3]) or "target file(s)"
+            hit.recommendation = (
+                f"Your own draft PR #{hit.number} touches {file_preview} — soft warning only "
+                "(not an external contributor collision). Coordinate or stack with your own branch as needed."
+            )
+            if not any("your own draft PR" in ev for ev in hit.evidence):
+                hit.evidence.append("your own draft PR")
+            own_draft_direct.append(hit)
+        else:
+            blocking_direct.append(hit)
+
     dead_files = [b for b in blast if b.probable_dead_code]
     high_blast = [
         b
@@ -1255,9 +1278,9 @@ def run_preflight(
     issue_assignees = list(issue_meta.get("assignees") or []) if issue_meta else []
     issue_claims = list(issue_meta.get("claim_signals") or []) if issue_meta else []
 
-    if open_direct:
+    if blocking_direct:
         verdict = "STOP — ACTIVE COLLISION"
-        pr_nums = ", ".join(f"#{c.number}" for c in open_direct[:3])
+        pr_nums = ", ".join(f"#{c.number}" for c in blocking_direct[:3])
         reasons.append(f"Open PR(s) already touch target file(s): {pr_nums}.")
     elif dead_files:
         verdict = "STOP — PROBABLE DEAD CODE"
@@ -1276,9 +1299,19 @@ def run_preflight(
                 f"{hb.path} is called by {len(hb.workflows_calling)} workflow(s), "
                 f"{len(hb.inbound_references)} file(s), and co-changes with {len(hb.co_changed_files)} sibling(s)."
             )
+    elif own_draft_direct:
+        verdict = "CAUTION — YOUR OWN DRAFT PR"
+        pr_nums = ", ".join(f"#{c.number}" for c in own_draft_direct[:3])
+        reasons.append(
+            f"Your own draft PR(s) touch target file(s): {pr_nums} (soft warning — no other contributor collision)."
+        )
     else:
         verdict = "CLEAR — READY TO BRANCH"
         reasons.append("No open colliding PRs or dead-code traps found on target files.")
+
+    if own_draft_direct and verdict != "CAUTION — YOUR OWN DRAFT PR":
+        pr_nums = ", ".join(f"#{c.number}" for c in own_draft_direct[:3])
+        reasons.append(f"Note: your own draft PR(s) also touch target file(s): {pr_nums} (soft warning).")
 
     repo_meta = graph.execute(
         "MATCH (r:Repo) RETURN coalesce(r.ingested_at, '') AS ingested_at, coalesce(r.open_prs_truncated, false) AS trunc LIMIT 1"
