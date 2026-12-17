@@ -22,14 +22,15 @@ Embedded OSS conflict radar and contributor provenance graph powered by [Relate 
 
 **Prerequisites:** Python `>= 3.11` and [`uv`](https://docs.astral.sh/uv/) (optional: `gh auth login` or `GITHUB_TOKEN` for higher GitHub API rate limits). Or install once with `uv tool install contribeross`.
 
-### 1. Check PR & Branch Conflicts (No Clone or Fork Needed for PR URLs)
+### 1. Check PR, Issue, or Branch Conflicts (No Clone or Fork Needed for GitHub URLs)
 
 ```bash
-# Paste any GitHub PR URL (open PR -> overlapping open PRs + merge-lag; merged PR -> open PRs needing rebase)
+# Paste any GitHub PR or Issue URL (auto-detects PR conflict check vs. Issue preflight)
 uvx contribeross check https://github.com/<owner>/<repo>/pull/<pr#>
+uvx contribeross check https://github.com/<owner>/<repo>/issues/<issue#>
 
-# Same check in shorthand (works offline with --db repo.rl, or add --ui to inspect visually)
-uvx contribeross check <owner>/<repo>#<pr#>
+# Same universal check in shorthand (auto-detects PR vs. Issue; works offline with --db repo.rl)
+uvx contribeross check <owner>/<repo>#<num>
 
 # Inside your own git checkout: check local branch hunks against open PRs + recent merges on base
 uvx contribeross check
