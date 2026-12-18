@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from contribeross.claim_detector import detect_claim_in_text, extract_claim_signals
 from contribeross.graph import ContriberossGraph, is_valid_repo_slug, normalize_repo_path
 from contribeross.local_scanner import (
     classify_file,
@@ -31,11 +32,9 @@ _FILE_MENTION_RE = re.compile(
     r"""(?:^|[\s`(\["'])(\.?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:py|rs|yml|yaml|toml|md|sh|js|ts|sql))\b"""
 )
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d{1,7})(?:,(\d{1,7}))? \+\d{1,7}(?:,\d{1,7})? @@")
-_CLAIM_PHRASE_RE = re.compile(
-    r"\b(?:local patch|have a (?:fix|patch)|working on (?:this|a fix|a pr)|"
-    r"open(?:ing|ed)? a pr|like to open a pr|taking this|i['’]?ll (?:fix|work on|take) this)\b",
-    re.IGNORECASE,
-)
+
+# Re-exported for callers/tests importing claim detection from github_ingest
+__all_claim_exports = (detect_claim_in_text, extract_claim_signals)
 
 
 def _extract_repo_slug_from_source_issue(src_issue: dict[str, Any]) -> str:
@@ -113,26 +112,50 @@ def extract_timeline_cross_refs(events: Any, current_repo: str) -> list[dict[str
     return list(seen.values())
 
 
-def extract_claim_signals(comments: list[dict[str, Any]]) -> list[str]:
-    """Detect informal contributor claim phrases in issue comments (e.g. 'have a local patch')."""
-    signals: list[str] = []
-    seen_authors: set[str] = set()
-    for cm in comments:
-        if not isinstance(cm, dict):
+def _batch_reconcile_open_prs_graphql(
+    client: GitHubClient,
+    repo: str,
+    pr_numbers: list[int],
+) -> dict[int, dict[str, Any]] | None:
+    """Batch-check state/mergedAt/updatedAt of up to 50 PRs in a single GitHub GraphQL call."""
+    if not getattr(client, "has_token", False) or not hasattr(client, "graphql") or not pr_numbers or not is_valid_repo_slug(repo):
+        return None
+    owner, name = repo.split("/", 1)
+    safe_nums = [int(n) for n in pr_numbers[:50] if int(n) > 0]
+    if not safe_nums:
+        return {}
+    aliases = "\n".join(
+        f"  p{idx}: pullRequest(number: {num}) {{ number state mergedAt updatedAt isDraft }}"
+        for idx, num in enumerate(safe_nums)
+    )
+    query = (
+        "query($owner: String!, $name: String!) {\n"
+        "  repository(owner: $owner, name: $name) {\n"
+        f"{aliases}\n"
+        "  }\n"
+        "}"
+    )
+    data = client.graphql(query, {"owner": owner, "name": name})
+    if not isinstance(data, dict):
+        return None
+    repo_data = data.get("repository")
+    if not isinstance(repo_data, dict):
+        return None
+    out: dict[int, dict[str, Any]] = {}
+    for idx, num in enumerate(safe_nums):
+        node = repo_data.get(f"p{idx}")
+        if not isinstance(node, dict):
             continue
-        body = str(cm.get("body") or "")
-        match = _CLAIM_PHRASE_RE.search(body)
-        if not match:
-            continue
-        user = cm.get("user") or {}
-        login = str(user.get("login") or "contributor").strip()
-        if login in seen_authors:
-            continue
-        seen_authors.add(login)
-        signals.append(f"@{login} commented: '{match.group(0)}'")
-        if len(signals) >= 5:
-            break
-    return signals
+        raw_state = str(node.get("state") or "").strip().lower()
+        merged_at = str(node.get("mergedAt") or "").strip()
+        norm_state = "merged" if (merged_at or raw_state == "merged") else raw_state
+        out[num] = {
+            "state": norm_state or "open",
+            "merged_at": merged_at,
+            "updated_at": str(node.get("updatedAt") or "").strip(),
+            "draft": bool(node.get("isDraft", False)),
+        }
+    return out
 
 
 def extract_patch_hunks(patch: str, max_hunks: int = 24) -> list[str]:
@@ -389,6 +412,7 @@ def ingest_repository(
         "issues": 0,
         "reviews": 0,
         "external_refs": 0,
+        "reconciled_prs": 0,
         "incremental": is_delta,
         "skipped_unchanged_prs": 0,
     }
@@ -537,65 +561,122 @@ def ingest_repository(
                         same_repo_timeline_refs.append((issue_key, xref["kind"], xref["number"]))
             summary["issues"] += 1
 
-        # 2. Fetch Pull Requests (open prioritized, then recent merged/closed)
+        # 2. Fetch Pull Requests (open prioritized with multi-page pagination, then recent merged/closed)
         prs_by_num: dict[int, dict[str, Any]] = {}
         open_prs_truncated = False
         live_open_nums: set[int] = set()
         if max_prs > 0:
-            open_prs = client.get_json(
-                f"/repos/{repo}/pulls",
-                params={"state": "open", "sort": "updated", "direction": "desc", "per_page": min(100, max_prs)},
-            )
-            if isinstance(open_prs, list):
-                if len(open_prs) >= max_prs:
-                    open_prs_truncated = True
+            page = 1
+            while len(prs_by_num) < max_prs:
+                remaining = max_prs - len(prs_by_num)
+                page_size = min(100, remaining)
+                req_params: dict[str, Any] = {
+                    "state": "open",
+                    "sort": "updated",
+                    "direction": "desc",
+                    "per_page": page_size,
+                }
+                if page > 1:
+                    req_params["page"] = page
+                open_prs = client.get_json(f"/repos/{repo}/pulls", params=req_params)
+                if not isinstance(open_prs, list) or not open_prs:
+                    break
                 for pr in open_prs:
                     pnum = int(pr["number"])
                     live_open_nums.add(pnum)
                     prs_by_num[pnum] = pr
                     if len(prs_by_num) >= max_prs:
                         break
-        if open_prs_truncated:
-            graph.upsert_repo(
-                repo,
-                description=repo_desc,
-                default_branch=default_branch,
-                url=repo_url,
-                ingested_at=ingested_at,
-                open_prs_truncated=True,
+                if len(open_prs) < page_size:
+                    break
+                if len(prs_by_num) >= max_prs:
+                    open_prs_truncated = True
+                    break
+                page += 1
+
+        if not backfill_only and max_prs > 0:
+            graph.execute(
+                "MATCH (r:Repo {full_name: $repo}) SET r.open_prs_truncated = $trunc",
+                {"repo": repo, "trunc": bool(open_prs_truncated)},
             )
-        if max_prs > 0 and len(prs_by_num) < max_prs:
+
+        # Fetch recently closed/merged PRs:
+        # - On cold/untruncated runs: fills remaining budget up to max_prs.
+        # - On delta runs even when open_prs_truncated=True: checks recently updated closed/merged PRs
+        #   since prev_ingested_at (1 REST call) so fresh merges update cached open PRs & feed merge-lag radar.
+        if max_prs > 0 and (len(prs_by_num) < max_prs or is_delta):
+            closed_budget = (max_prs - len(prs_by_num)) if len(prs_by_num) < max_prs else min(30, max_prs)
             closed_prs = client.get_json(
                 f"/repos/{repo}/pulls",
                 params={
                     "state": "closed",
                     "sort": "updated",
                     "direction": "desc",
-                    "per_page": min(100, max_prs - len(prs_by_num)),
+                    "per_page": min(100, closed_budget),
                 },
             )
             if isinstance(closed_prs, list):
+                added_closed = 0
                 for pr in closed_prs:
                     pr_upd = str(pr.get("updated_at") or "")
                     if is_delta and pr_upd and pr_upd < prev_ingested_at:
                         break
-                    prs_by_num.setdefault(int(pr["number"]), pr)
-                    if len(prs_by_num) >= max_prs:
+                    pnum = int(pr["number"])
+                    if pnum not in prs_by_num:
+                        prs_by_num[pnum] = pr
+                        added_closed += 1
+                    if added_closed >= closed_budget:
                         break
 
-        # Reconcile previously-open PRs that disappeared from open_prs (merged or closed since last ingest)
+        # Reconcile previously-open PRs that disappeared from live_open_nums (merged or closed since last ingest).
+        # Runs EVEN when open_prs_truncated=True so merged PRs never stay zombie 'open' on high-velocity repos.
         reconcile_nums: list[int] = []
-        if is_delta and not open_prs_truncated and not backfill_only:
-            for prev_num, prev_meta in existing_prs.items():
-                if prev_meta["state"] == "open" and prev_num not in live_open_nums and prev_num not in prs_by_num:
-                    reconcile_nums.append(prev_num)
+        if is_delta and not backfill_only:
+            stale_candidates = [
+                (prev_meta.get("updated_at", ""), prev_num)
+                for prev_num, prev_meta in existing_prs.items()
+                if prev_meta["state"] == "open" and prev_num not in live_open_nums and prev_num not in prs_by_num
+            ]
+            # Check oldest-updated cached open PRs first (most likely to have merged/closed)
+            stale_candidates.sort(key=lambda pair: (pair[0], pair[1]))
+            reconcile_nums = [num for _upd, num in stale_candidates]
+
+        rest_reconcile_nums: list[int] = []
+        if reconcile_nums:
+            gql_states = _batch_reconcile_open_prs_graphql(client, repo, reconcile_nums)
+            if gql_states is not None:
+                for num, info in gql_states.items():
+                    if info["state"] != "open":
+                        graph.execute(
+                            """
+                            MATCH (p:PullRequest {key: $key})
+                            SET p.state = $state,
+                                p.merged_at = CASE WHEN $merged_at <> '' THEN $merged_at ELSE coalesce(p.merged_at, '') END,
+                                p.updated_at = CASE WHEN $updated_at <> '' THEN $updated_at ELSE coalesce(p.updated_at, '') END,
+                                p.draft = $draft
+                            """,
+                            {
+                                "key": f"{repo}#{num}",
+                                "state": info["state"],
+                                "merged_at": info["merged_at"],
+                                "updated_at": info["updated_at"],
+                                "draft": bool(info["draft"]),
+                            },
+                        )
+                        summary["reconciled_prs"] += 1
+            else:
+                rest_reconcile_nums = reconcile_nums[:25]
 
         extra_pr_set = {int(n) for n in (extra_prs or [])}
-        for num in [*extra_pr_set, *reconcile_nums[:25]]:
+        for num in [*extra_pr_set, *rest_reconcile_nums]:
             if num not in prs_by_num:
                 pr = client.get_json(f"/repos/{repo}/pulls/{num}")
                 if isinstance(pr, dict) and "number" in pr:
                     prs_by_num[num] = pr
+                    if num in rest_reconcile_nums:
+                        pr_state = "merged" if pr.get("merged_at") else str(pr.get("state") or "open").lower()
+                        if pr_state != "open":
+                            summary["reconciled_prs"] += 1
 
         pr_refs_pending: list[tuple[str, set[int], set[int]]] = []
         prs_to_fetch: list[tuple[int, dict[str, Any], dict[str, str] | None]] = []

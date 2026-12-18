@@ -502,6 +502,8 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         refresh=bool(getattr(args, "refresh", False)),
         full_refresh=bool(getattr(args, "full_refresh", False)),
         cache_base=getattr(args, "dir", None),
+        max_prs=int(getattr(args, "max_prs", 40)),
+        max_issues=int(getattr(args, "max_issues", 40)),
         repo_dir=getattr(args, "repo_dir", None),
     )
     if db_path is None:
@@ -2153,6 +2155,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tr.add_argument("--refresh", action="store_true", help="Incremental delta refresh when target is owner/repo")
     p_tr.add_argument("--full-refresh", action="store_true", help="Force full clean re-ingest when target is owner/repo")
+    p_tr.add_argument("--max-prs", type=int, default=40, help="Max recent PRs when auto-ingesting (default: 40; raise on high-velocity repos)")
+    p_tr.add_argument("--max-issues", type=int, default=40, help="Max recent issues when auto-ingesting (default: 40)")
     p_tr.add_argument("--dir", default=None, help="Cache directory for live-ingested .rl snapshots")
     p_tr.add_argument("--json", action="store_true", help="Output JSON")
     p_tr.set_defaults(func=_cmd_triage)
