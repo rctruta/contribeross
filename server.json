@@ -3,7 +3,7 @@
   "name": "io.github.rctruta/contribeross",
   "title": "contribeross \u2014 OSS Preflight & Contributor Graph",
   "description": "Embedded Relate by Neo4j (.rl) graph preflight for PR conflicts, reviewers, blast radius & security.",
-  "version": "0.3.1",
+  "version": "0.3.5",
   "websiteUrl": "https://github.com/rctruta/contribeross",
   "repository": {
     "url": "https://github.com/rctruta/contribeross",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "contribeross",
-      "version": "0.3.1",
+      "version": "0.3.5",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

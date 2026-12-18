@@ -260,3 +260,36 @@ def test_ingest_timeline_persists_external_refs_without_number_collision(
     md = buf_m.getvalue()
     assert "Cross-Repo References (GitHub Timeline)" in md
     assert "[`org/cookbook#19`](https://github.com/org/cookbook/pull/19)" in md
+
+
+def test_cross_repo_terminal_table_preserves_title_at_80_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At 80 columns, long repo/ref strings must fold instead of squeezing Title to 0 width."""
+    from rich.console import Console
+
+    from contribeross.preflight import ExternalCrossRef, PreflightReport
+
+    rec_console = Console(width=80, record=True, force_terminal=False)
+    monkeypatch.setattr(cli, "console", rec_console)
+    rep = PreflightReport(
+        repo="datafusion-contrib/datafusion-variant",
+        verdict="CLEAR — READY TO BRANCH",
+        elapsed_ms=10.0,
+        external_references=[
+            ExternalCrossRef(
+                key="datafusion-contrib/datafusion-cookbook#19",
+                repo="datafusion-contrib/datafusion-cookbook",
+                number=19,
+                kind="pr",
+                title="Add variant recipe and variant-cli prompt on DataFusion 56",
+                state="merged",
+                author="alamb",
+                url="https://github.com/datafusion-contrib/datafusion-cookbook/pull/19",
+            )
+        ],
+    )
+    cli._render_report_terminal(rep)
+    rendered = rec_console.export_text()
+    assert "Title" in rendered
+    assert "Add variant" in rendered
+    assert "DataFusion 56" in rendered
+    assert "@alamb" in rendered
