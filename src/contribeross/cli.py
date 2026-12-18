@@ -193,11 +193,11 @@ def _render_report_terminal(report: PreflightReport) -> None:
     # 5. External cross-repo timeline references
     if report.external_references:
         te = Table(title="5. Cross-Repo References (GitHub Timeline)")
-        te.add_column("Reference", style="bold cyan", no_wrap=True)
+        te.add_column("Reference", style="bold cyan", overflow="fold", ratio=2)
         te.add_column("Kind", no_wrap=True)
         te.add_column("State", no_wrap=True)
-        te.add_column("Title", overflow="fold")
-        te.add_column("Author / Actor", no_wrap=True)
+        te.add_column("Title", overflow="fold", min_width=18, ratio=3)
+        te.add_column("Author", no_wrap=True)
         for xref in report.external_references[:12]:
             st_color = "magenta" if xref.state == "merged" else ("green" if xref.state == "open" else "dim")
             state_lbl = f"{xref.state} (draft)" if xref.draft else xref.state
@@ -206,7 +206,7 @@ def _render_report_terminal(report: PreflightReport) -> None:
                 escape_markup(xref.key),
                 "PR" if xref.kind == "pr" else "Issue",
                 f"[{st_color}]{escape_markup(state_lbl)}[/{st_color}]",
-                escape_markup(xref.title[:70]),
+                escape_markup(xref.title[:90]),
                 escape_markup(who),
             )
         console.print(te)
