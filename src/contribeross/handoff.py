@@ -352,6 +352,16 @@ def build_preflight_handoff(
             hidden = " (HIDDEN GOVERNANCE ROLE)" if r.hidden_governance_role else ""
             lines.append(f"- `{sanitize_untrusted_md(r.login, max_len=60)}`{role}{hidden} — {r.prs_reviewed} PRs reviewed")
 
+    if rep.external_references:
+        lines.append("")
+        lines.append(f"## Cross-Repo References (GitHub Timeline, {len(rep.external_references)})")
+        for xref in rep.external_references[:10]:
+            x_link = _safe_md_link(xref.key, xref.url, max_len=120)
+            x_kind = "PR" if xref.kind == "pr" else "Issue"
+            x_state = sanitize_untrusted_md(xref.state, max_len=24)
+            x_title = sanitize_untrusted_md(xref.title, max_len=140)
+            lines.append(f"- **{x_link}** (`{x_kind}`, `{x_state}`): {x_title}")
+
     dead = [b for b in rep.blast_radius if b.probable_dead_code]
     tests = sorted({sanitize_untrusted_md(t, max_len=120) for b in rep.blast_radius for t in b.tests_covering})
     if dead or tests:

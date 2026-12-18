@@ -190,6 +190,27 @@ def _render_report_terminal(report: PreflightReport) -> None:
             t.add_row(lp.source, lp.target, str(lp.hops), lp.summary)
         console.print(t)
 
+    # 5. External cross-repo timeline references
+    if report.external_references:
+        te = Table(title="5. Cross-Repo References (GitHub Timeline)")
+        te.add_column("Reference", style="bold cyan", no_wrap=True)
+        te.add_column("Kind", no_wrap=True)
+        te.add_column("State", no_wrap=True)
+        te.add_column("Title", overflow="fold")
+        te.add_column("Author / Actor", no_wrap=True)
+        for xref in report.external_references[:12]:
+            st_color = "magenta" if xref.state == "merged" else ("green" if xref.state == "open" else "dim")
+            state_lbl = f"{xref.state} (draft)" if xref.draft else xref.state
+            who = f"@{xref.author}" if xref.author else (f"@{xref.actor}" if xref.actor else "-")
+            te.add_row(
+                escape_markup(xref.key),
+                "PR" if xref.kind == "pr" else "Issue",
+                f"[{st_color}]{escape_markup(state_lbl)}[/{st_color}]",
+                escape_markup(xref.title[:70]),
+                escape_markup(who),
+            )
+        console.print(te)
+
 
 def _render_preflight_markdown(report: PreflightReport) -> str:
     icon = "🛑" if report.verdict.startswith("STOP") else ("⚠️" if report.verdict.startswith("CAUTION") else "✅")
@@ -222,6 +243,22 @@ def _render_preflight_markdown(report: PreflightReport) -> str:
         for rev in report.reviewers[:6]:
             role = f" [{rev.governance_role}]" if rev.governance_role else ""
             lines.append(f"- `@{rev.login}`{role} ({rev.prs_reviewed} PR(s) reviewed)")
+    if report.external_references:
+        lines.extend(
+            [
+                "",
+                "#### Cross-Repo References (GitHub Timeline)",
+                "| Reference | Kind | State | Title |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for xref in report.external_references[:12]:
+            ref_link = f"[`{xref.key}`]({xref.url})" if xref.url else f"`{xref.key}`"
+            st = f"{xref.state} (draft)" if xref.draft else xref.state
+            lines.append(
+                f"| {ref_link} | {'PR' if xref.kind == 'pr' else 'Issue'} | {st} | "
+                f"{_md_escape_cell(xref.title[:80])} |"
+            )
     return "\n".join(lines) + "\n"
 
 
