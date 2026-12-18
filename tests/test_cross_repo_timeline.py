@@ -73,6 +73,22 @@ def test_extract_timeline_cross_refs_parses_external_merged_pr_and_same_repo() -
                 },
             },
         },
+        # Spoofed host containing github.com/ in path must be rejected (CodeQL URL sanitization guard)
+        {
+            "event": "cross-referenced",
+            "created_at": "2026-12-03T10:00:00Z",
+            "actor": {"login": "attacker"},
+            "source": {
+                "type": "issue",
+                "issue": {
+                    "number": 99,
+                    "title": "Spoofed URL",
+                    "state": "open",
+                    "html_url": "https://evil.example/github.com/org/fake/pull/99",
+                    "repository_url": "https://evil.example/repos/org/fake",
+                },
+            },
+        },
         # Same-repo PR cross-ref
         {
             "event": "cross-referenced",

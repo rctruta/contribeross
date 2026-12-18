@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -38,28 +39,30 @@ _CLAIM_PHRASE_RE = re.compile(
 
 
 def _extract_repo_slug_from_source_issue(src_issue: dict[str, Any]) -> str:
-    """Resolve `owner/repo` from a GitHub timeline `source.issue` payload."""
+    """Resolve `owner/repo` from a GitHub timeline `source.issue` payload using strict URL host parsing."""
     repo_obj = src_issue.get("repository")
     if isinstance(repo_obj, dict):
         full_name = str(repo_obj.get("full_name") or "").strip()
         if is_valid_repo_slug(full_name):
             return full_name
     repo_url = str(src_issue.get("repository_url") or "").strip()
-    if "/repos/" in repo_url:
-        tail = repo_url.split("/repos/", 1)[1].strip("/")
-        parts = tail.split("/")
-        if len(parts) >= 2:
-            cand = f"{parts[0]}/{parts[1]}"
-            if is_valid_repo_slug(cand):
-                return cand
+    if repo_url:
+        parsed_api = urlparse(repo_url)
+        if parsed_api.scheme in ("https", "http") and parsed_api.hostname == "api.github.com":
+            parts = [p for p in parsed_api.path.split("/") if p]
+            if len(parts) >= 3 and parts[0] == "repos":
+                cand = f"{parts[1]}/{parts[2]}"
+                if is_valid_repo_slug(cand):
+                    return cand
     html_url = str(src_issue.get("html_url") or "").strip()
-    if "github.com/" in html_url:
-        tail = html_url.split("github.com/", 1)[1].split("?", 1)[0].split("#", 1)[0]
-        parts = [p for p in tail.split("/") if p]
-        if len(parts) >= 2:
-            cand = f"{parts[0]}/{parts[1]}"
-            if is_valid_repo_slug(cand):
-                return cand
+    if html_url:
+        parsed_web = urlparse(html_url)
+        if parsed_web.scheme in ("https", "http") and parsed_web.hostname in ("github.com", "www.github.com"):
+            parts = [p for p in parsed_web.path.split("/") if p]
+            if len(parts) >= 2:
+                cand = f"{parts[0]}/{parts[1]}"
+                if is_valid_repo_slug(cand):
+                    return cand
     return ""
 
 
