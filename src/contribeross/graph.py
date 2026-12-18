@@ -191,6 +191,7 @@ class ContriberossGraph:
             "CREATE INDEX finding_key IF NOT EXISTS FOR (sf:SecurityFinding) ON (sf.key)",
             "CREATE INDEX finding_rule IF NOT EXISTS FOR (sf:SecurityFinding) ON (sf.rule_id)",
             "CREATE INDEX artifact_key IF NOT EXISTS FOR (a:Artifact) ON (a.key)",
+            "CREATE INDEX external_ref_key IF NOT EXISTS FOR (e:ExternalRef) ON (e.key)",
             "CREATE FULLTEXT INDEX issue_ft IF NOT EXISTS FOR (i:Issue) ON EACH [i.search_text]",
             "CREATE FULLTEXT INDEX pr_ft IF NOT EXISTS FOR (p:PullRequest) ON EACH [p.search_text]",
             "CREATE FULLTEXT INDEX file_ft IF NOT EXISTS FOR (f:File) ON EACH [f.search_text]",
@@ -629,6 +630,88 @@ class ContriberossGraph:
             MERGE (i)-[:IN_REPO]->(r)
             """,
             {"issue_key": issue_key, "repo": repo},
+        )
+
+    def upsert_external_ref(
+        self,
+        *,
+        repo: str,
+        number: int,
+        kind: str = "issue",
+        title: str = "",
+        state: str = "open",
+        draft: bool = False,
+        author: str = "",
+        url: str = "",
+        referenced_at: str = "",
+    ) -> str:
+        """Upsert a canonical external-repo Issue/PR reference without colliding with local Issue/PR numbers."""
+        clean_repo = repo.strip()
+        if not is_valid_repo_slug(clean_repo) or int(number) <= 0:
+            return ""
+        clean_kind = "pr" if str(kind).strip().lower() == "pr" else "issue"
+        key = f"{clean_repo}#{int(number)}"
+        default_url = (
+            f"https://github.com/{clean_repo}/pull/{int(number)}"
+            if clean_kind == "pr"
+            else f"https://github.com/{clean_repo}/issues/{int(number)}"
+        )
+        safe_url = sanitize_http_url(url) or default_url
+        self._db.execute(
+            """
+            MERGE (e:ExternalRef {key: $key})
+            SET e.repo = $repo,
+                e.number = $number,
+                e.kind = $kind,
+                e.title = CASE WHEN $title <> '' THEN $title ELSE coalesce(e.title, '') END,
+                e.state = CASE WHEN $state <> '' THEN $state ELSE coalesce(e.state, 'open') END,
+                e.draft = $draft,
+                e.author = CASE WHEN $author <> '' THEN $author ELSE coalesce(e.author, '') END,
+                e.url = CASE WHEN $url <> '' THEN $url ELSE coalesce(e.url, '') END,
+                e.referenced_at = CASE WHEN $referenced_at <> '' THEN $referenced_at ELSE coalesce(e.referenced_at, '') END
+            """,
+            {
+                "key": key,
+                "repo": clean_repo,
+                "number": int(number),
+                "kind": clean_kind,
+                "title": title.strip()[:300],
+                "state": str(state or "open").strip().lower(),
+                "draft": bool(draft),
+                "author": author.strip().lstrip("@"),
+                "url": safe_url,
+                "referenced_at": referenced_at.strip(),
+            },
+        )
+        return key
+
+    def link_external_cross_ref(
+        self,
+        ext_key: str,
+        target_key: str,
+        *,
+        target_label: str = "Issue",
+        actor: str = "",
+        created_at: str = "",
+    ) -> None:
+        """Link (:ExternalRef)-[:CROSS_REFERENCES]->(:Issue|:PullRequest)."""
+        if target_label not in ("Issue", "PullRequest"):
+            raise ValueError(f"Unsupported cross-reference target label: {target_label}")
+        if not ext_key or not target_key:
+            return
+        self._db.execute(
+            f"""
+            MATCH (e:ExternalRef {{key: $ext_key}}), (t:{target_label} {{key: $target_key}})
+            MERGE (e)-[r:CROSS_REFERENCES]->(t)
+            SET r.actor = CASE WHEN $actor <> '' THEN $actor ELSE coalesce(r.actor, '') END,
+                r.created_at = CASE WHEN $created_at <> '' THEN $created_at ELSE coalesce(r.created_at, '') END
+            """,
+            {
+                "ext_key": ext_key,
+                "target_key": target_key,
+                "actor": actor.strip().lstrip("@"),
+                "created_at": created_at.strip(),
+            },
         )
 
     def upsert_repo_artifact(

@@ -120,6 +120,20 @@ class LineagePath(BaseModel):
     summary: str
 
 
+class ExternalCrossRef(BaseModel):
+    key: str
+    repo: str
+    number: int
+    kind: str = "issue"  # "pr" | "issue"
+    title: str = ""
+    state: str = "open"
+    draft: bool = False
+    author: str = ""
+    url: str = ""
+    actor: str = ""
+    referenced_at: str = ""
+
+
 class SubgraphPayload(BaseModel):
     nodes: list[dict[str, Any]] = Field(default_factory=list)
     edges: list[dict[str, Any]] = Field(default_factory=list)
@@ -137,6 +151,7 @@ class PreflightReport(BaseModel):
     reviewers: list[ReviewerCandidate] = Field(default_factory=list)
     blast_radius: list[FileBlastRadius] = Field(default_factory=list)
     lineage_paths: list[LineagePath] = Field(default_factory=list)
+    external_references: list[ExternalCrossRef] = Field(default_factory=list)
     subgraph: SubgraphPayload = Field(default_factory=SubgraphPayload)
 
 
@@ -1167,6 +1182,47 @@ def trace_lineage(
     return paths, SubgraphPayload(nodes=list(nodes_map.values()), edges=edges)
 
 
+def find_external_cross_refs(
+    graph: ContriberossGraph,
+    issue_number: int | None = None,
+    *,
+    target_label: str = "Issue",
+) -> list[ExternalCrossRef]:
+    """Return cross-repository GitHub timeline references linked to a local Issue or PullRequest."""
+    if issue_number is None or target_label not in ("Issue", "PullRequest"):
+        return []
+    rows = graph.execute(
+        f"""
+        MATCH (e:ExternalRef)-[r:CROSS_REFERENCES]->(t:{target_label} {{number: $num}})
+        RETURN e.key AS key, e.repo AS repo, e.number AS number,
+               coalesce(e.kind, 'issue') AS kind, coalesce(e.title, '') AS title,
+               coalesce(e.state, 'open') AS state, coalesce(e.draft, false) AS draft,
+               coalesce(e.author, '') AS author, coalesce(e.url, '') AS url,
+               coalesce(r.actor, '') AS actor,
+               coalesce(r.created_at, coalesce(e.referenced_at, '')) AS referenced_at
+        ORDER BY e.repo ASC, e.number DESC
+        LIMIT 25
+        """,
+        {"num": int(issue_number)},
+    )
+    return [
+        ExternalCrossRef(
+            key=str(row["key"]),
+            repo=str(row["repo"]),
+            number=int(row["number"]),
+            kind=str(row["kind"] or "issue"),
+            title=str(row["title"] or ""),
+            state=str(row["state"] or "open"),
+            draft=bool(row["draft"]),
+            author=str(row["author"] or ""),
+            url=str(row["url"] or ""),
+            actor=str(row["actor"] or ""),
+            referenced_at=str(row["referenced_at"] or ""),
+        )
+        for row in rows
+    ]
+
+
 def run_preflight(
     graph: ContriberossGraph,
     *,
@@ -1219,6 +1275,8 @@ def run_preflight(
     )
     reviewers = find_reviewers(graph, target_files=files)
     blast = check_blast_radius(graph, target_files=files)
+    target_label = "PullRequest" if (issue_meta and issue_meta.get("kind") == "pr") else "Issue"
+    external_refs = find_external_cross_refs(graph, issue_number=issue_number, target_label=target_label)
     lineage_paths, subgraph = trace_lineage(
         graph,
         issue_number=issue_number if (issue_meta and issue_meta.get("kind") == "issue") else None,
@@ -1245,6 +1303,36 @@ def run_preflight(
                 fid = f"File:{fp}"
                 if any(n["id"] == fid for n in subgraph.nodes):
                     subgraph.edges.append({"source": pr_node_id, "target": fid, "type": "TOUCHES"})
+
+    if external_refs and issue_meta:
+        focus_node_id = (
+            f"PR:{issue_meta['key']}" if issue_meta.get("kind") == "pr" else f"Issue:{issue_meta['key']}"
+        )
+        existing_node_ids = {n["id"] for n in subgraph.nodes}
+        for xref in external_refs[:10]:
+            ext_id = f"ExternalRef:{xref.key}"
+            if ext_id not in existing_node_ids:
+                subgraph.nodes.append(
+                    {
+                        "id": ext_id,
+                        "label": "ExternalRef",
+                        "title": f"{xref.key}: {xref.title}" if xref.title else xref.key,
+                        "state": xref.state,
+                        "kind": xref.kind,
+                        "repo": xref.repo,
+                        "url": xref.url,
+                    }
+                )
+                existing_node_ids.add(ext_id)
+            if focus_node_id in existing_node_ids:
+                subgraph.edges.append(
+                    {
+                        "source": ext_id,
+                        "target": focus_node_id,
+                        "type": "CROSS_REFERENCES",
+                        "actor": xref.actor,
+                    }
+                )
 
     reasons: list[str] = []
     actor = str(current_user or "").strip().lstrip("@").lower()
@@ -1328,6 +1416,14 @@ def run_preflight(
             f"Governance alert: {names} hold repo authority in governance docs even though GitHub association is '{hidden_gov[0].github_association or 'hidden'}'."
         )
 
+    if external_refs:
+        preview = ", ".join(
+            f"{x.key} ({x.state} {'PR' if x.kind == 'pr' else 'issue'})"
+            for x in external_refs[:3]
+        )
+        extra = f" (+{len(external_refs) - 3} more)" if len(external_refs) > 3 else ""
+        reasons.append(f"Cross-repo context: {len(external_refs)} external timeline reference(s) — {preview}{extra}.")
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return PreflightReport(
         repo=repo,
@@ -1341,6 +1437,7 @@ def run_preflight(
         reviewers=reviewers,
         blast_radius=blast,
         lineage_paths=lineage_paths,
+        external_references=external_refs,
         subgraph=subgraph,
     )
 

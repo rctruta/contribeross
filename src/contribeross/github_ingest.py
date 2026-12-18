@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -35,6 +36,81 @@ _CLAIM_PHRASE_RE = re.compile(
     r"open(?:ing|ed)? a pr|like to open a pr|taking this|i['’]?ll (?:fix|work on|take) this)\b",
     re.IGNORECASE,
 )
+
+
+def _extract_repo_slug_from_source_issue(src_issue: dict[str, Any]) -> str:
+    """Resolve `owner/repo` from a GitHub timeline `source.issue` payload using strict URL host parsing."""
+    repo_obj = src_issue.get("repository")
+    if isinstance(repo_obj, dict):
+        full_name = str(repo_obj.get("full_name") or "").strip()
+        if is_valid_repo_slug(full_name):
+            return full_name
+    repo_url = str(src_issue.get("repository_url") or "").strip()
+    if repo_url:
+        parsed_api = urlparse(repo_url)
+        if parsed_api.scheme in ("https", "http") and parsed_api.hostname == "api.github.com":
+            parts = [p for p in parsed_api.path.split("/") if p]
+            if len(parts) >= 3 and parts[0] == "repos":
+                cand = f"{parts[1]}/{parts[2]}"
+                if is_valid_repo_slug(cand):
+                    return cand
+    html_url = str(src_issue.get("html_url") or "").strip()
+    if html_url:
+        parsed_web = urlparse(html_url)
+        if parsed_web.scheme in ("https", "http") and parsed_web.hostname in ("github.com", "www.github.com"):
+            parts = [p for p in parsed_web.path.split("/") if p]
+            if len(parts) >= 2:
+                cand = f"{parts[0]}/{parts[1]}"
+                if is_valid_repo_slug(cand):
+                    return cand
+    return ""
+
+
+def extract_timeline_cross_refs(events: Any, current_repo: str) -> list[dict[str, Any]]:
+    """Extract deduplicated `cross-referenced` items from a GitHub `/issues/{n}/timeline` payload."""
+    if not isinstance(events, list):
+        return []
+    cur_low = current_repo.strip().lower()
+    seen: dict[tuple[str, int], dict[str, Any]] = {}
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("event") != "cross-referenced":
+            continue
+        source = ev.get("source")
+        if not isinstance(source, dict):
+            continue
+        src_issue = source.get("issue")
+        if not isinstance(src_issue, dict):
+            continue
+        src_num = src_issue.get("number")
+        if not isinstance(src_num, int) or src_num <= 0:
+            continue
+        src_repo = _extract_repo_slug_from_source_issue(src_issue)
+        if not src_repo:
+            continue
+        dedup_key = (src_repo.lower(), src_num)
+        if dedup_key in seen:
+            continue
+        pr_obj = src_issue.get("pull_request")
+        is_pr = isinstance(pr_obj, dict)
+        merged_at = str(pr_obj.get("merged_at") or "") if is_pr else ""
+        raw_state = str(src_issue.get("state") or "open").strip().lower()
+        norm_state = "merged" if (is_pr and merged_at) else raw_state
+        user_obj = src_issue.get("user") if isinstance(src_issue.get("user"), dict) else {}
+        actor_obj = ev.get("actor") if isinstance(ev.get("actor"), dict) else {}
+        seen[dedup_key] = {
+            "repo": src_repo,
+            "number": src_num,
+            "kind": "pr" if is_pr else "issue",
+            "title": str(src_issue.get("title") or "").strip(),
+            "state": norm_state,
+            "draft": bool(src_issue.get("draft", False)),
+            "author": str(user_obj.get("login") or "").strip(),
+            "url": str(src_issue.get("html_url") or "").strip(),
+            "actor": str(actor_obj.get("login") or "").strip(),
+            "created_at": str(ev.get("created_at") or "").strip(),
+            "is_external": src_repo.lower() != cur_low,
+        }
+    return list(seen.values())
 
 
 def extract_claim_signals(comments: list[dict[str, Any]]) -> list[str]:
@@ -312,6 +388,7 @@ def ingest_repository(
         "prs": 0,
         "issues": 0,
         "reviews": 0,
+        "external_refs": 0,
         "incremental": is_delta,
         "skipped_unchanged_prs": 0,
     }
@@ -377,15 +454,18 @@ def ingest_repository(
                     issues_by_num[num] = item
 
         issue_refs_pending: list[tuple[str, set[int]]] = []
+        same_repo_timeline_refs: list[tuple[str, str, int]] = []
         comment_fetches = 0
+        timeline_fetches = 0
         for num, item in issues_by_num.items():
             body = str(item.get("body") or "")
             comment_count = int(item.get("comments") or 0)
             comment_texts: list[str] = []
             claim_signals: list[str] = []
+            is_open_issue = str(item.get("state") or "").lower() == "open"
             should_fetch_comments = comment_count > 0 and (
                 num in extra_issue_set
-                or (str(item.get("state") or "").lower() == "open" and comment_fetches < 15)
+                or (is_open_issue and comment_fetches < 15)
             )
             if should_fetch_comments:
                 comments = client.get_json(f"/repos/{repo}/issues/{num}/comments", params={"per_page": 15})
@@ -426,6 +506,35 @@ def ingest_repository(
                 lang, cat = classify_file(fp)
                 graph.upsert_file(fp, language=lang, category=cat)
                 graph.link_issue_mentions_file(issue_key, fp)
+
+            should_fetch_timeline = num in extra_issue_set or (is_open_issue and timeline_fetches < 15)
+            if should_fetch_timeline:
+                timeline_events = client.get_json(f"/repos/{repo}/issues/{num}/timeline", params={"per_page": 50})
+                timeline_fetches += 1
+                for xref in extract_timeline_cross_refs(timeline_events, repo):
+                    if xref["is_external"]:
+                        ext_key = graph.upsert_external_ref(
+                            repo=xref["repo"],
+                            number=xref["number"],
+                            kind=xref["kind"],
+                            title=xref["title"],
+                            state=xref["state"],
+                            draft=xref["draft"],
+                            author=xref["author"],
+                            url=xref["url"],
+                            referenced_at=xref["created_at"],
+                        )
+                        if ext_key:
+                            graph.link_external_cross_ref(
+                                ext_key,
+                                issue_key,
+                                target_label="Issue",
+                                actor=xref["actor"],
+                                created_at=xref["created_at"],
+                            )
+                            summary["external_refs"] += 1
+                    else:
+                        same_repo_timeline_refs.append((issue_key, xref["kind"], xref["number"]))
             summary["issues"] += 1
 
         # 2. Fetch Pull Requests (open prioritized, then recent merged/closed)
@@ -604,6 +713,13 @@ def ingest_repository(
                 target_key = f"{repo}#{ref_num}"
                 if ref_num in all_issue_nums:
                     graph.link_issue_mentions_issue(issue_key, target_key)
+
+        for issue_key, src_kind, src_num in same_repo_timeline_refs:
+            src_key = f"{repo}#{src_num}"
+            if src_kind == "pr" and src_num in all_pr_nums:
+                graph.link_pr_issue(src_key, issue_key, rel_type="MENTIONS")
+            elif src_kind == "issue" and src_num in all_issue_nums:
+                graph.link_issue_mentions_issue(src_key, issue_key)
 
         for pr_key, closed_refs, mention_refs in pr_refs_pending:
             for ref_num in closed_refs:
