@@ -36,29 +36,52 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          LIVE_DIR="${RUNNER_TEMP}/live-snapshots"
+          mkdir -p "$LIVE_DIR"
+
           uv run contribeross ingest datafusion-contrib/datafusion-variant \
             --max-prs 40 --max-issues 40 \
-            --out /tmp/datafusion-variant.rl
-          mv /tmp/datafusion-variant.rl examples/datafusion-variant.rl
+            --out "$LIVE_DIR/datafusion-variant.rl"
 
           uv run contribeross ingest rctruta/contribeross \
             --local-repo . --max-prs 40 --max-issues 40 \
-            --out /tmp/contribeross-self.rl
-          mv /tmp/contribeross-self.rl examples/contribeross-self.rl
+            --out "$LIVE_DIR/contribeross-self.rl"
 
           uv run contribeross profile rctruta \
             --policy curated \
-            --out /tmp/rctruta-portfolio.rl
-          mv /tmp/rctruta-portfolio.rl examples/rctruta-portfolio.rl
+            --out "$LIVE_DIR/rctruta-portfolio.rl"
 
-      - name: Verify refreshed snapshots pass contribeross test suite
-        run: uv run pytest -q tests/test_contribeross.py
+      - name: Verify live snapshots integrity and core test suite
+        run: |
+          set -euo pipefail
+          uv run python -c '
+          import json, os
+          from pathlib import Path
+          from contribeross.graph import ContriberossGraph
+          from contribeross.web_ui import dispatch_ui_request
+
+          live_dir = Path(os.environ["RUNNER_TEMP"]) / "live-snapshots"
+          expected = ["datafusion-variant.rl", "contribeross-self.rl", "rctruta-portfolio.rl"]
+          for name in expected:
+              path = live_dir / name
+              assert path.is_file(), f"Missing refreshed snapshot: {path}"
+              with ContriberossGraph(path, read_only=True) as g:
+                  st = g.stats()
+                  assert st["total_nodes"] > 0 and st["total_edges"] > 0, f"Empty snapshot {name}: {st}"
+                  code, _, raw = dispatch_ui_request(g, "GET", "/api/overview")
+                  assert code == 200 and isinstance(json.loads(raw), dict), f"/api/overview failed for {name}: {code}"
+                  nodes = st["total_nodes"]
+                  edges = st["total_edges"]
+                  print(f"OK {name}: {nodes} nodes, {edges} edges")
+          '
+          uv run pytest -q tests/test_contribeross.py
 
       - name: Publish refreshed snapshots to orphan snapshots branch
         run: |
           set -euo pipefail
           STAGE="$(mktemp -d)"
           cp examples/*.rl "$STAGE/"
+          cp "${RUNNER_TEMP}/live-snapshots/"*.rl "$STAGE/"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git checkout --orphan snapshots
