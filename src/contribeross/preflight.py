@@ -52,6 +52,59 @@ def normalize_iso_utc(raw: str) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def snapshot_freshness(
+    ingested_at: str,
+    *,
+    stale_days: int = 7,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Classify a snapshot's capture watermark as fresh, stale, or unwatermarked."""
+    norm = normalize_iso_utc(ingested_at)
+    if not norm:
+        return {
+            "ingested_at": "",
+            "age_days": None,
+            "status": "unwatermarked",
+            "label": "Frozen snapshot (no capture timestamp)",
+        }
+    dt = datetime.fromisoformat(norm.replace("Z", "+00:00"))
+    if now is None:
+        ref_now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        ref_now = now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = now.astimezone(timezone.utc)
+    age_days = max(0, int((ref_now - dt).total_seconds() // 86400))
+    date_part = norm[:10]
+    if age_days > stale_days:
+        return {
+            "ingested_at": norm,
+            "age_days": age_days,
+            "status": "stale",
+            "label": f"Snapshot: {date_part} UTC ({age_days}d old — stale)",
+        }
+    return {
+        "ingested_at": norm,
+        "age_days": age_days,
+        "status": "fresh",
+        "label": f"Snapshot: {date_part} UTC",
+    }
+
+
+def graph_snapshot_freshness(
+    graph: ContriberossGraph,
+    *,
+    stale_days: int = 7,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Read the newest Repo.ingested_at watermark from a Relate graph and classify its freshness."""
+    rows = graph.execute(
+        "MATCH (r:Repo) RETURN coalesce(r.ingested_at, '') AS ingested_at ORDER BY ingested_at DESC LIMIT 1"
+    )
+    raw_ts = str(rows[0]["ingested_at"]) if rows else ""
+    return snapshot_freshness(raw_ts, stale_days=stale_days, now=now)
+
+
 def _sanitize_fulltext_query(text: str, max_terms: int = 12) -> str:
     """Convert free text or file paths into safe alphanumeric full-text terms."""
     seen: list[str] = []
@@ -143,6 +196,8 @@ class PreflightReport(BaseModel):
     repo: str = ""
     verdict: str  # "STOP — ACTIVE COLLISION" | "STOP — PROBABLE DEAD CODE" | "CAUTION — HIGH BLAST RADIUS" | "CAUTION — YOUR OWN DRAFT PR" | "CLEAR — READY TO BRANCH"
     elapsed_ms: float = 0.0
+    snapshot_ingested_at: str = ""
+    snapshot_status: str = "unwatermarked"  # "fresh" | "stale" | "unwatermarked"
     reasons: list[str] = Field(default_factory=list)
     target_issue: dict[str, Any] | None = None
     target_files: list[str] = Field(default_factory=list)
@@ -1259,10 +1314,13 @@ def run_preflight(
                 effective_query = issue_title
 
     if not_found_msg and not files and not effective_query:
+        fresh = graph_snapshot_freshness(graph)
         return PreflightReport(
             repo=repo,
             verdict="NOT FOUND IN SNAPSHOT",
             elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            snapshot_ingested_at=str(fresh["ingested_at"]),
+            snapshot_status=str(fresh["status"]),
             reasons=[not_found_msg],
         )
 
@@ -1402,8 +1460,9 @@ def run_preflight(
         reasons.append(f"Note: your own draft PR(s) also touch target file(s): {pr_nums} (soft warning).")
 
     repo_meta = graph.execute(
-        "MATCH (r:Repo) RETURN coalesce(r.ingested_at, '') AS ingested_at, coalesce(r.open_prs_truncated, false) AS trunc LIMIT 1"
+        "MATCH (r:Repo) RETURN coalesce(r.ingested_at, '') AS ingested_at, coalesce(r.open_prs_truncated, false) AS trunc ORDER BY ingested_at DESC LIMIT 1"
     )
+    fresh = snapshot_freshness(str(repo_meta[0].get("ingested_at") or "") if repo_meta else "")
     if repo_meta and repo_meta[0].get("trunc"):
         reasons.append(
             "Snapshot caveat: open-PR ingestion hit its page cap; verify live open PRs on GitHub before branching."
@@ -1429,6 +1488,8 @@ def run_preflight(
         repo=repo,
         verdict=verdict,
         elapsed_ms=elapsed_ms,
+        snapshot_ingested_at=str(fresh["ingested_at"]),
+        snapshot_status=str(fresh["status"]),
         reasons=reasons,
         target_issue=issue_meta,
         target_files=files,
