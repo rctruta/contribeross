@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -245,11 +247,39 @@ def extract_mentioned_files(text: str) -> set[str]:
     return {normalize_repo_path(m) for m in _FILE_MENTION_RE.findall(text)}
 
 
-class GitHubClient:
-    """Minimal, timeout-bounded GitHub REST v3 client."""
+_TRANSIENT_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+_MAX_RETRY_DELAY_SECONDS = 30.0
 
-    def __init__(self, token: str = "", timeout: float = 20.0) -> None:
+
+def _retry_delay_seconds(
+    attempt: int, base_delay: float, retry_after: str | None = None
+) -> float:
+    if retry_after:
+        try:
+            parsed = float(retry_after.strip())
+            if parsed >= 0:
+                return min(parsed, _MAX_RETRY_DELAY_SECONDS)
+        except ValueError:
+            pass
+    return min(float(base_delay) * (2**attempt), _MAX_RETRY_DELAY_SECONDS)
+
+
+class GitHubClient:
+    """Minimal, timeout-bounded GitHub REST v3 client with transient 5xx retry backoff."""
+
+    def __init__(
+        self,
+        token: str = "",
+        timeout: float = 20.0,
+        *,
+        max_retries: int = 3,
+        backoff_seconds: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.has_token = bool(token)
+        self._max_retries = max(0, int(max_retries))
+        self._backoff_seconds = max(0.0, float(backoff_seconds))
+        self._sleep_fn = sleep_fn
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "contribeross/0.2.0",
@@ -274,25 +304,58 @@ class GitHubClient:
         self._client.close()
 
     def get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        resp = self._client.get(path, params=params)
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        return resp.json()
+        attempts = self._max_retries + 1
+        for attempt in range(attempts):
+            try:
+                resp = self._client.get(path, params=params)
+            except httpx.TransportError:
+                if attempt < attempts - 1:
+                    self._sleep_fn(_retry_delay_seconds(attempt, self._backoff_seconds))
+                    continue
+                raise
+            if resp.status_code == 404:
+                return None
+            if resp.status_code in _TRANSIENT_HTTP_STATUS and attempt < attempts - 1:
+                self._sleep_fn(
+                    _retry_delay_seconds(
+                        attempt, self._backoff_seconds, resp.headers.get("Retry-After")
+                    )
+                )
+                continue
+            resp.raise_for_status()
+            return resp.json()
+        return None
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Execute a GitHub GraphQL v4 query (requires auth token; returns None if unavailable)."""
         if not self.has_token:
             return None
-        try:
-            resp = self._client.post("/graphql", json={"query": query, "variables": variables or {}})
-            if resp.status_code != 200:
+        attempts = self._max_retries + 1
+        for attempt in range(attempts):
+            try:
+                resp = self._client.post(
+                    "/graphql", json={"query": query, "variables": variables or {}}
+                )
+                if resp.status_code in _TRANSIENT_HTTP_STATUS and attempt < attempts - 1:
+                    self._sleep_fn(
+                        _retry_delay_seconds(
+                            attempt, self._backoff_seconds, resp.headers.get("Retry-After")
+                        )
+                    )
+                    continue
+                if resp.status_code != 200:
+                    return None
+                payload = resp.json()
+                if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                    return payload["data"]
                 return None
-            payload = resp.json()
-            if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-                return payload["data"]
-        except (httpx.HTTPError, ValueError):
-            return None
+            except httpx.TransportError:
+                if attempt < attempts - 1:
+                    self._sleep_fn(_retry_delay_seconds(attempt, self._backoff_seconds))
+                    continue
+                return None
+            except (httpx.HTTPError, ValueError):
+                return None
         return None
 
     def get_text_file(self, repo: str, file_path: str) -> str:
