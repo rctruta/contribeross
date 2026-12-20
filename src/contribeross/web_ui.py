@@ -23,6 +23,7 @@ from contribeross.handoff import (
 from contribeross.preflight import (
     conflict_focus,
     contributor_profile,
+    graph_snapshot_freshness,
     list_catalog,
     repo_hotspots,
     run_preflight,
@@ -277,6 +278,7 @@ __GRAPH_VIEWER_CSS__
     <h1>contribeross</h1>
     <select id="repo-select" title="Switch loaded Relate .rl snapshot"></select>
     <span class="pill" id="stats-pill">loading...</span>
+    <span class="pill" id="snapshot-pill" title="When this Relate .rl snapshot was captured from GitHub">snapshot...</span>
   </div>
   <div style="display:flex;align-items:center;gap:8px;">
     <button class="sm" id="export-md-btn" title="Download shareable Markdown checklist report (conflicts, dead code, security, triage)">Export .md</button>
@@ -288,9 +290,9 @@ __GRAPH_VIEWER_CSS__
 
 <div class="toolbar">
   <div class="toolbar-row">
-    <input id="issue-input" list="dl-items" type="text" placeholder="Issue or PR # (e.g. #227, #28008)" style="width:195px">
+    <input id="issue-input" list="dl-items" type="text" placeholder="Issue or PR # (e.g. #42)" style="width:195px">
     <datalist id="dl-items"></datalist>
-    <input id="file-input" list="dl-files" type="text" placeholder="File path (e.g. extended.yml)" style="width:240px">
+    <input id="file-input" list="dl-files" type="text" placeholder="File path (e.g. src/app.py)" style="width:240px">
     <datalist id="dl-files"></datalist>
     <input id="query-input" type="text" placeholder="Topic search (Relate fulltext + vector)" style="flex:1;min-width:170px">
     <button class="primary" id="run-btn">Run Preflight</button>
@@ -1382,6 +1384,18 @@ async function loadOverview() {
     const totalE = data.stats.total_edges || 0;
     document.getElementById("stats-pill").textContent =
       "DB: " + totalN + " nodes · " + totalE + " edges";
+    const snapEl = document.getElementById("snapshot-pill");
+    if (snapEl) {
+      const snap = data.snapshot || {};
+      snapEl.textContent = snap.label || "Frozen snapshot (no capture timestamp)";
+      if (snap.status === "fresh") {
+        snapEl.className = "pill clear";
+        snapEl.title = "Captured from GitHub at " + (snap.ingested_at || "unknown");
+      } else {
+        snapEl.className = "pill caution";
+        snapEl.title = "Point-in-time snapshot (may differ from live GitHub). Run `contribeross ui owner/repo --refresh` for live state.";
+      }
+    }
     setVerdict("OVERVIEW", data.elapsed_ms);
     const shownN = ((data.subgraph && data.subgraph.nodes) || []).length;
     loadSubgraph(
@@ -1881,6 +1895,7 @@ def dispatch_ui_request(
             stats = graph.stats()
             repo_rows = graph.execute("MATCH (r:Repo) RETURN r.full_name AS name LIMIT 1")
             repo = str(repo_rows[0]["name"]) if repo_rows else fallback_repo
+            snap = graph_snapshot_freshness(graph)
             sub = build_repo_overview_subgraph(graph)
             presets = _detect_presets(graph)
             return _json_resp(
@@ -1889,6 +1904,7 @@ def dispatch_ui_request(
                     "db_id": db_id or fallback_repo,
                     "available_dbs": available_dbs or [{"id": db_id or fallback_repo, "label": repo or fallback_repo}],
                     "stats": stats,
+                    "snapshot": snap,
                     "subgraph": sub.model_dump(),
                     "presets": presets,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),

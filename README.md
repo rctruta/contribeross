@@ -67,7 +67,7 @@ permissions:
   issues: read
 jobs:
   digest:
-    uses: rctruta/contribeross/.github/workflows/reusable-morning-digest.yml@v0.3.2
+    uses: rctruta/contribeross/.github/workflows/reusable-morning-digest.yml@v0.3.6
 ```
 
 - **Full automation guide (Morning Digest, automatic PR Conflict & Post-Merge Impact Check, and local `pre-push` git hook):** [`docs/GITHUB_ACTIONS.md`](docs/GITHUB_ACTIONS.md)
@@ -151,7 +151,7 @@ flowchart LR
 
 ## More Workflows, Offline Snapshots & Cypher
 
-Pre-built single-file Relate `.rl` snapshots are committed in [`examples/`](examples/) for offline testing without network access or API keys (`--demo` downloads refreshed daily snapshots from the `snapshots` branch).
+Pre-built **frozen historical demo snapshots** (captured Dec 2026) are committed in [`examples/`](examples/) for offline exploration without network access or API keys. They are point-in-time demo fixtures independent of live GitHub state (the UI and CLI display each snapshot's capture watermark and flag frozen/stale snapshots). For live repository state, pass `<owner>/<repo>` directly or `--demo --refresh` (which downloads daily-refreshed snapshots from the `snapshots` branch).
 
 <details>
 <summary><strong>Explore interactive UI, Markdown reports, offline preflight, security triage, and raw Cypher commands</strong></summary>

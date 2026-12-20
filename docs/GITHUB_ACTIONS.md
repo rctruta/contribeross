@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   digest:
-    uses: rctruta/contribeross/.github/workflows/reusable-morning-digest.yml@v0.3.2
+    uses: rctruta/contribeross/.github/workflows/reusable-morning-digest.yml@v0.3.6
     # All inputs are optional; defaults are max-prs: 40, max-issues: 40, limit: 25.
     # For high-traffic repos, raise max-prs (e.g. 100):
     # with:
@@ -58,7 +58,7 @@ permissions:
 jobs:
   check:
     if: github.event.action != 'closed' || github.event.pull_request.merged == true
-    uses: rctruta/contribeross/.github/workflows/reusable-pr-check.yml@v0.3.2
+    uses: rctruta/contribeross/.github/workflows/reusable-pr-check.yml@v0.3.6
     with:
       pr-number: ${{ github.event.pull_request.number }}
       strict: false   # set true to fail CI on overlapping open PRs

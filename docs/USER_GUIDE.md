@@ -12,10 +12,10 @@ Point `contribeross ui` at any `.rl` file — or an entire folder of `.rl` snaps
 uv run contribeross ui examples/
 ```
 
-Open **`http://127.0.0.1:8765`** in your browser. Use the **top-left dropdown** to switch between the three bundled real-world snapshots:
-- **`apache/datafusion`** — Includes real PR collisions (`#27560`), Apache `governance.md` Committers/PMC members, dead-code scripts, and overlaid **`ai-sec-gate` security findings**.
-- **`datafusion-contrib/datafusion-variant`** — Includes real open PRs (`#226`, `#227`) with live per-file conflict playbooks against draft PRs (`#211`, `#225`, `#194`).
-- **`rctruta/contribeross`** — Self-ingested dogfood snapshot of this repository itself.
+Open **`http://127.0.0.1:8765`** in your browser. Use the **top-left dropdown** to switch between the bundled **frozen historical demo snapshots** (captured Dec 2026 for offline exploration — the header snapshot pill explicitly flags them as point-in-time snapshots, independent of live GitHub state; pass `contribeross ui <owner>/<repo>` for live repositories):
+- **`apache/datafusion`** — Historical demo snapshot showing PR collisions (`#27560`), Apache `governance.md` Committers/PMC members, dead-code scripts, and overlaid **`ai-sec-gate` security findings**.
+- **`datafusion-contrib/datafusion-variant`** — Historical demo snapshot showing PR conflict playbooks (`#226`, `#227` against draft PRs `#211`, `#225`, `#194`).
+- **`rctruta/contribeross`** — Self-ingested historical snapshot of this repository.
 
 ---
 

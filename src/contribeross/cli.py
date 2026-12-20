@@ -46,6 +46,7 @@ from contribeross.preflight import (
     contributor_profile,
     repo_hotspots,
     run_preflight,
+    snapshot_freshness,
     triage_open_issues,
 )
 from contribeross.profile import PortfolioManifest, build_portfolio_report, ingest_contributor_profile
@@ -79,6 +80,18 @@ def _render_report_terminal(report: PreflightReport) -> None:
     header_lines = [
         f"[bold]Repository:[/bold] {report.repo or '(unknown)'}   [dim](Relate query: {report.elapsed_ms} ms)[/dim]"
     ]
+    if report.snapshot_ingested_at:
+        fresh = snapshot_freshness(report.snapshot_ingested_at)
+        if fresh["status"] == "stale":
+            header_lines.append(
+                f"[bold yellow]Snapshot:[/bold yellow] [yellow]{escape_markup(str(fresh['label']))} — pass --refresh for live GitHub state[/yellow]"
+            )
+        else:
+            header_lines.append(f"[bold]Snapshot:[/bold] [dim]{escape_markup(str(fresh['label']))}[/dim]")
+    elif report.repo:
+        header_lines.append(
+            "[bold yellow]Snapshot:[/bold yellow] [yellow]Frozen/unwatermarked snapshot — pass --refresh or owner/repo for live GitHub state[/yellow]"
+        )
     if report.target_issue:
         header_lines.append(
             f"[bold]Issue:[/bold] #{report.target_issue['number']} ({escape_markup(str(report.target_issue['state']))}) — {escape_markup(str(report.target_issue['title']))}"
@@ -905,6 +918,10 @@ def _ensure_demo_snapshots(
     """Return local examples/ if inside a clone, or fetch prebuilt demo .rl snapshots with explicit consent."""
     local_examples = Path("examples")
     if not refresh and not cache_base and (local_examples / _DEMO_SNAPSHOTS[0]).is_file():
+        console.print(
+            "[yellow]Note:[/yellow] Loading frozen offline demo snapshots from [cyan]examples/[/cyan] "
+            "(pass [bold]--refresh[/bold] for daily snapshots, or [bold]owner/repo[/bold] for live GitHub state)."
+        )
         return [str(local_examples)]
 
     cache_dir = _cache_dir("demo", base_dir=cache_base)

@@ -52,7 +52,7 @@ inputs:
     required: false
     default: "true"
   version:
-    description: Optional PyPI version pin (e.g. 0.3.2). Use 'local' to run from the action checkout, or 'latest'/empty for latest PyPI.
+    description: Optional PyPI version pin (e.g. 0.3.6). Use 'local' to run from the action checkout, or 'latest'/empty for latest PyPI.
     required: false
     default: ""
 

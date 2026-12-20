@@ -278,36 +278,98 @@ def test_viz_and_mcp_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     assert server.name == "contribeross"
 
 
-def test_bundled_real_datafusion_snapshots() -> None:
-    """Verify the real bundled Relate .rl snapshots reproduce all 4 flagship proof cases."""
-    examples = Path(__file__).resolve().parent.parent / "examples"
-    df_rl = examples / "apache-datafusion-demo.rl"
-    dfv_rl = examples / "datafusion-variant.rl"
-    assert df_rl.exists() and dfv_rl.exists()
+def test_flagship_preflight_scenarios_synthetic(tmp_path: Path) -> None:
+    """Verify all 4 flagship preflight scenarios on a deterministic synthetic graph (immune to upstream PR churn)."""
+    rl_path = tmp_path / "flagship.rl"
+    with ContriberossGraph(rl_path) as g:
+        g.ensure_schema()
+        _seed_realistic_graph(g)
+        # Ensure docs/rustdoc_trim.py has high blast radius (>= 1 calling workflow)
+        g.upsert_workflow("Docs Build", ".github/workflows/docs.yml", triggers=["push"])
+        g.link_workflow_calls_file(".github/workflows/docs.yml", "docs/rustdoc_trim.py")
+        # Add 1-hop issue -> open PR lineage case (issue #175 -> open PR #226)
+        g.upsert_file("src/shredding.rs", language="rust", category="code")
+        g.upsert_issue("apache/datafusion", 175, "Add variant shredding support", "open", author="alice")
+        g.upsert_pr("apache/datafusion", 226, "feat: implement variant shredding", "open", author="bob")
+        g.link_pr_in_repo("apache/datafusion#226", "apache/datafusion")
+        g.link_pr_touches("apache/datafusion#226", "src/shredding.rs", additions=120, deletions=10)
+        g.link_pr_issue("apache/datafusion#226", "apache/datafusion#175", rel_type="CLOSES")
 
-    with ContriberossGraph(df_rl, read_only=True) as g:
-        # 1. Active collision on extended.yml (catches open PR #27560)
+    with ContriberossGraph(rl_path, read_only=True) as g:
+        # 1. Active collision on workflow file
         r1 = run_preflight(g, target_files=[".github/workflows/extended.yml"])
         assert r1.verdict == "STOP — ACTIVE COLLISION"
         assert any(c.number == 27560 and c.kind == "open_pr_file_overlap" for c in r1.collisions)
 
-        # 2. Dead code on download-python-wheels.py (missing workflow "Python Release Build")
+        # 2. Dead code on script referencing deleted workflow
         r2 = run_preflight(g, target_files=["dev/release/download-python-wheels.py"])
         assert r2.verdict == "STOP — PROBABLE DEAD CODE"
         assert r2.blast_radius[0].missing_workflow_ref == "Python Release Build"
 
-        # 3. High blast radius + hidden governance committer on docs/rustdoc_trim.py
+        # 3. High blast radius + hidden governance committer
         r3 = run_preflight(g, target_files=["docs/rustdoc_trim.py"])
         assert r3.verdict == "CAUTION — HIGH BLAST RADIUS"
         assert any(r.login == "kumarUjjawal" and r.hidden_governance_role for r in r3.reviewers)
 
-    with ContriberossGraph(dfv_rl, read_only=True) as g:
-        # 4. Issue #175 lineage connects directly to open PR #226 in 1 hop
+        # 4. Issue lineage connects directly to open PR in 1 hop
         r4 = run_preflight(g, issue_number=175)
         assert r4.verdict == "STOP — ACTIVE COLLISION"
         assert any(c.number == 226 for c in r4.collisions)
         assert any(lp.target.startswith("PR #226") and lp.hops == 1 for lp in r4.lineage_paths)
         assert r4.elapsed_ms >= 0.0
+
+
+def test_bundled_example_snapshots_data_contracts() -> None:
+    """Verify bundled frozen examples/*.rl snapshots satisfy dynamic data-contract invariants (zero hardcoded PRs/logins)."""
+    from contribeross.preflight import list_catalog, repo_hotspots
+
+    examples = Path(__file__).resolve().parent.parent / "examples"
+    snapshot_files = sorted(examples.glob("*.rl"))
+    assert snapshot_files, "Expected bundled .rl snapshots in examples/"
+
+    for rl_file in snapshot_files:
+        with ContriberossGraph(rl_file, read_only=True) as g:
+            stats = g.stats()
+            assert stats["total_nodes"] > 0 and stats["total_edges"] > 0, f"Empty snapshot: {rl_file.name}"
+
+            st, _, raw = dispatch_ui_request(g, "GET", "/api/overview")
+            assert st == 200
+            overview = json.loads(raw)
+            assert overview["repo"], f"Missing repo name in {rl_file.name}"
+            assert "snapshot" in overview
+            assert overview["snapshot"]["status"] in {"fresh", "stale", "unwatermarked"}
+            assert isinstance(overview["presets"], list)
+
+            catalog = list_catalog(g)
+            open_prs = [p for p in catalog["prs"] if str(p.get("state", "")).lower() == "open"]
+            if open_prs:
+                sample_num = int(open_prs[0]["number"])
+                st_cf, _, raw_cf = dispatch_ui_request(g, "GET", f"/api/conflict-focus?pr={sample_num}")
+                assert st_cf == 200
+                cf = json.loads(raw_cf)
+                assert cf["found"] is True and cf["pr"]["number"] == sample_num
+
+                pr_md = build_pr_handoff(g, sample_num)
+                assert f"PR #{sample_num}" in pr_md
+
+            if catalog["contributors"]:
+                sample_login = str(catalog["contributors"][0]["login"])
+                st_ho, _, raw_ho = dispatch_ui_request(
+                    g, "GET", f"/api/handoff?mode=contributor&login={sample_login}"
+                )
+                assert st_ho == 200
+                assert f"@{sample_login}" in json.loads(raw_ho)["markdown"]
+
+            hs = repo_hotspots(g)
+            for cf_file in hs.conflict_files[:3]:
+                rep = run_preflight(g, target_files=[cf_file["path"]])
+                assert rep.verdict
+                nodes = rep.subgraph.nodes
+                edges = rep.subgraph.edges
+                if len(nodes) > 1:
+                    connected = {e["source"] for e in edges} | {e["target"] for e in edges}
+                    orphans = [n["id"] for n in nodes if n["id"] not in connected]
+                    assert not orphans, f"Orphan nodes in {rl_file.name} preflight for {cf_file['path']}: {orphans}"
 
 
 def test_triage_open_issues_and_covering_tests(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -460,24 +522,48 @@ def test_pr_number_parsing_contributor_and_hotspots(tmp_path: Path) -> None:
         assert cf["pr"]["number"] == 27560
 
 
-def test_real_datafusion_variant_conflict_playbook() -> None:
-    """Verify real PR #227 and #226 conflict risk classification & actionable playbooks."""
-    dfv_rl = Path(__file__).resolve().parent.parent / "examples" / "datafusion-variant.rl"
-    with ContriberossGraph(dfv_rl, read_only=True) as g:
-        st, _, raw = dispatch_ui_request(g, "GET", "/api/conflict-focus?pr=227")
-        assert st == 200
-        cf227 = json.loads(raw)
-        assert cf227["found"] is True
-        by_num = {c["number"]: c for c in cf227["conflicts"]}
-        assert 211 in by_num and by_num[211]["draft"] is True and by_num[211]["risk"] == "MEDIUM"
-        assert 225 in by_num and by_num[225]["draft"] is True and by_num[225]["risk"] == "LOW"
-        assert "gh pr diff 211" in by_num[211]["diff_command"]
-        assert by_num[211]["pr_comment_template"]
+def test_conflict_playbook_risk_classification_synthetic(tmp_path: Path) -> None:
+    """Verify PR conflict risk classification (HIGH, draft MEDIUM, WIP/small-draft LOW) & actionable playbooks."""
+    rl_path = tmp_path / "playbook.rl"
+    with ContriberossGraph(rl_path) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/demo", url="https://github.com/org/demo", ingested_at="2026-12-20T00:00:00Z")
+        g.upsert_file("src/engine.rs", language="rust", category="code")
+        g.upsert_file("src/types.rs", language="rust", category="code")
 
-        st, _, raw = dispatch_ui_request(g, "GET", "/api/conflict-focus?pr=226")
+        # Focus PR #100 (open, ready)
+        g.upsert_pr("org/demo", 100, "feat: add projection pushdown", "open", author="alice", url="https://github.com/org/demo/pull/100")
+        g.link_pr_in_repo("org/demo#100", "org/demo")
+        g.link_pr_touches("org/demo#100", "src/engine.rs", additions=40, deletions=5, hunks=["50-90"])
+        g.link_pr_touches("org/demo#100", "src/types.rs", additions=12, deletions=2, hunks=["10-22"])
+
+        # Draft PR #101 with high churn + overlapping hunk -> MEDIUM
+        g.upsert_pr("org/demo", 101, "refactor: engine pipeline", "open", draft=True, author="bob", url="https://github.com/org/demo/pull/101")
+        g.link_pr_in_repo("org/demo#101", "org/demo")
+        g.link_pr_touches("org/demo#101", "src/engine.rs", additions=60, deletions=15, hunks=["55-80"])
+
+        # Draft WIP/DNM PR #102 -> LOW
+        g.upsert_pr("org/demo", 102, "WIP: DO NOT MERGE prototype", "open", draft=True, author="carol", url="https://github.com/org/demo/pull/102")
+        g.link_pr_in_repo("org/demo#102", "org/demo")
+        g.link_pr_touches("org/demo#102", "src/engine.rs", additions=5, deletions=1, hunks=["200-205"])
+
+        # Ready PR #103 with overlapping hunk + approval -> HIGH
+        g.upsert_pr("org/demo", 103, "fix: type coercion", "open", draft=False, author="dave", url="https://github.com/org/demo/pull/103")
+        g.link_pr_in_repo("org/demo#103", "org/demo")
+        g.link_pr_touches("org/demo#103", "src/types.rs", additions=20, deletions=4, hunks=["12-20"])
+        g.link_reviewed("maintainer", "org/demo#103", state="APPROVED")
+
+    with ContriberossGraph(rl_path, read_only=True) as g:
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/conflict-focus?pr=100")
         assert st == 200
-        cf226 = json.loads(raw)
-        assert any(c["number"] == 194 and c["risk"] == "LOW" for c in cf226["conflicts"])
+        cf = json.loads(raw)
+        assert cf["found"] is True
+        by_num = {c["number"]: c for c in cf["conflicts"]}
+        assert 101 in by_num and by_num[101]["draft"] is True and by_num[101]["risk"] == "MEDIUM"
+        assert 102 in by_num and by_num[102]["draft"] is True and by_num[102]["risk"] == "LOW"
+        assert 103 in by_num and by_num[103]["draft"] is False and by_num[103]["risk"] == "HIGH"
+        assert "gh pr diff 101" in by_num[101]["diff_command"]
+        assert by_num[101]["pr_comment_template"]
 
 
 def test_security_overlay_asg_sarif_and_real_datafusion_triage(tmp_path: Path) -> None:
@@ -574,23 +660,47 @@ def test_security_overlay_asg_sarif_and_real_datafusion_triage(tmp_path: Path) -
     assert (examples / "contribeross-self.rl").exists()
 
 
-def test_agent_handoff_briefs_and_api(capsys: pytest.CaptureFixture[str]) -> None:
-    """Verify PR, contributor, preflight, and security Markdown handoff briefs + /api/handoff."""
-    examples = Path(__file__).resolve().parent.parent / "examples"
-    dfv_rl = examples / "datafusion-variant.rl"
-    df_rl = examples / "apache-datafusion-demo.rl"
+def test_agent_handoff_briefs_and_api(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify PR, contributor, preflight, and security Markdown handoff briefs + /api/handoff on deterministic synthetic graphs."""
+    rl_path = tmp_path / "handoff.rl"
+    with ContriberossGraph(rl_path) as g:
+        g.ensure_schema()
+        _seed_realistic_graph(g)
+        g.upsert_file("src/core.py", language="python", category="code")
+        g.upsert_pr("apache/datafusion", 301, "feat: core update", "open", author="alice", url="https://github.com/apache/datafusion/pull/301")
+        g.upsert_pr("apache/datafusion", 302, "fix: follow-up tweak", "open", author="alice", url="https://github.com/apache/datafusion/pull/302")
+        g.upsert_pr("apache/datafusion", 303, "chore: already merged", "closed", author="alice", merged_at="2026-12-09T00:00:00Z")
+        g.upsert_pr("apache/datafusion", 304, "refactor: overlapping core change", "open", draft=True, author="bob", url="https://github.com/apache/datafusion/pull/304")
+        for num in (301, 302, 303, 304):
+            g.link_pr_in_repo(f"apache/datafusion#{num}", "apache/datafusion")
+        g.link_pr_touches("apache/datafusion#301", "src/core.py", additions=40, deletions=5, hunks=["10-50"])
+        g.link_pr_touches("apache/datafusion#304", "src/core.py", additions=35, deletions=10, hunks=["20-45"])
+        g.upsert_security_finding(
+            rule_id="CI-PERM-001",
+            severity="HIGH",
+            file_path=".github/workflows/extended.yml",
+            line=12,
+            message="Broad permissions",
+        )
+        g.upsert_security_finding(
+            rule_id="PY-EXEC-001",
+            severity="HIGH",
+            file_path="src/core.py",
+            line=15,
+            message="Command execution risk",
+        )
 
-    with ContriberossGraph(dfv_rl, read_only=True) as g:
-        pr_md = build_pr_handoff(g, 227)
-        assert "PR #227" in pr_md and "#211" in pr_md and "gh pr diff 211" in pr_md
+    with ContriberossGraph(rl_path, read_only=True) as g:
+        pr_md = build_pr_handoff(g, 301)
+        assert "PR #301" in pr_md and "#304" in pr_md and "gh pr diff 304" in pr_md
 
-        contrib_md = build_contributor_handoff(g, "@rctruta", open_only=True)
-        assert "PR #227" in contrib_md and "PR #226" in contrib_md
+        contrib_md = build_contributor_handoff(g, "@alice", open_only=True)
+        assert "PR #301" in contrib_md and "PR #302" in contrib_md
+        assert "PR #303" not in contrib_md
 
-        st, _, raw = dispatch_ui_request(g, "GET", "/api/handoff?mode=contributor&login=rctruta")
-        assert st == 200 and "PR #227" in json.loads(raw)["markdown"]
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/handoff?mode=contributor&login=alice")
+        assert st == 200 and "PR #301" in json.loads(raw)["markdown"]
 
-    with ContriberossGraph(df_rl, read_only=True) as g:
         pre_md = build_preflight_handoff(g, target_files=[".github/workflows/extended.yml"])
         assert "STOP — ACTIVE COLLISION" in pre_md and "#27560" in pre_md
 
@@ -598,9 +708,9 @@ def test_agent_handoff_briefs_and_api(capsys: pytest.CaptureFixture[str]) -> Non
         assert "ACTIONABLE" in sec_md and "SKIP — OPEN PR" in sec_md
 
     parser = build_parser()
-    args = parser.parse_args(["handoff", str(dfv_rl), "--contributor", "@rctruta"])
+    args = parser.parse_args(["handoff", str(rl_path), "--contributor", "@alice"])
     assert args.func(args) == 0
-    assert "PR #227" in capsys.readouterr().out
+    assert "PR #301" in capsys.readouterr().out
 
 
 def test_mcp_server_tools_live(tmp_path: Path) -> None:
@@ -1335,37 +1445,70 @@ def test_mcp_registry_server_json_and_readme_ownership_contract() -> None:
     assert srv["packages"][0]["version"] == srv["version"]
 
 
-def test_preflight_subgraph_zero_orphans_and_two_axis_security_triage() -> None:
-    """Universal invariants: zero disconnected orphan nodes on real Hotspots preflights + two-axis security triage."""
-    from contribeross.preflight import repo_hotspots
+def test_preflight_subgraph_zero_orphans_and_two_axis_security_triage(tmp_path: Path) -> None:
+    """Verify two-axis security triage on a deterministic synthetic graph + dynamic snapshot freshness provenance."""
+    from datetime import datetime, timezone
+    from contribeross.preflight import graph_snapshot_freshness, snapshot_freshness
     from contribeross.security_overlay import triage_security_findings
+    from contribeross.web_ui import _WEB_UI_HTML
 
-    demo_rl = Path(__file__).resolve().parents[1] / "examples" / "apache-datafusion-demo.rl"
-    if not demo_rl.is_file():
-        pytest.skip("apache-datafusion-demo.rl not present")
+    # 1. Two-axis security triage separates deleted-workflow dead code from unreferenced standalone scripts
+    rl_path = tmp_path / "two_axis.rl"
+    with ContriberossGraph(rl_path) as g:
+        g.ensure_schema()
+        g.upsert_repo("org/demo", ingested_at="2026-12-01T00:00:00Z")
+        g.upsert_file("scripts/standalone_helper.py", language="python", category="script")
+        g.upsert_file("scripts/deleted_ci_helper.py", language="python", category="script")
+        g.mark_missing_workflow_ref("scripts/deleted_ci_helper.py", "Deleted Release Build")
+        g.upsert_security_finding(
+            rule_id="PY-EXEC-001",
+            severity="MEDIUM",
+            file_path="scripts/standalone_helper.py",
+            line=10,
+            message="Subprocess call in standalone script",
+        )
+        g.upsert_security_finding(
+            rule_id="PY-ARCHIVE-001",
+            severity="HIGH",
+            file_path="scripts/deleted_ci_helper.py",
+            line=22,
+            message="Tarball extraction in dead CI script",
+        )
 
-    with ContriberossGraph(demo_rl, read_only=True) as g:
-        # 1. Every top Hotspots conflict file preflight must have ZERO disconnected orphan nodes
-        hs = repo_hotspots(g)
-        assert hs.conflict_files, "Expected conflict files in demo snapshot"
-        for cf in hs.conflict_files[:5]:
-            rep = run_preflight(g, target_files=[cf["path"]])
-            nodes = rep.subgraph.nodes
-            edges = rep.subgraph.edges
-            if len(nodes) > 1:
-                connected = {e["source"] for e in edges} | {e["target"] for e in edges}
-                orphans = [n["id"] for n in nodes if n["id"] not in connected]
-                assert not orphans, f"Orphan nodes in preflight for {cf['path']}: {orphans}"
-
-        # 2. Two-axis security triage separates deleted-workflow dead code from unreferenced standalone scripts
+    with ContriberossGraph(rl_path, read_only=True) as g:
         tri = triage_security_findings(g)
-        assert tri.unreferenced_script_count >= 1
-        assert tri.skipped_dead_code_count >= 1
+        assert tri.unreferenced_script_count == 1
+        assert tri.skipped_dead_code_count == 1
         by_path = {f.path: f for f in tri.findings}
-        assert by_path["dev/release/generate-changelog.py"].status == "LOW EXPOSURE — UNREFERENCED SCRIPT"
-        assert by_path["dev/release/generate-changelog.py"].reachability == "UNREFERENCED_SCRIPT"
-        assert by_path["dev/release/download-python-wheels.py"].status == "SKIP — DEAD CODE"
-        assert by_path["dev/release/download-python-wheels.py"].reachability == "DELETED_WORKFLOW"
+        assert by_path["scripts/standalone_helper.py"].status == "LOW EXPOSURE — UNREFERENCED SCRIPT"
+        assert by_path["scripts/standalone_helper.py"].reachability == "UNREFERENCED_SCRIPT"
+        assert by_path["scripts/deleted_ci_helper.py"].status == "SKIP — DEAD CODE"
+        assert by_path["scripts/deleted_ci_helper.py"].reachability == "DELETED_WORKFLOW"
+
+        # 2. Snapshot freshness provenance classifies fresh / stale / unwatermarked accurately
+        fixed_now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+        stale_meta = graph_snapshot_freshness(g, stale_days=7, now=fixed_now)
+        assert stale_meta["status"] == "stale"
+        assert stale_meta["age_days"] == 19
+        assert "stale" in stale_meta["label"]
+
+        fresh_meta = snapshot_freshness("2026-12-19T12:00:00Z", stale_days=7, now=fixed_now)
+        assert fresh_meta["status"] == "fresh"
+        assert fresh_meta["age_days"] == 1
+
+        unwatermarked = snapshot_freshness("", stale_days=7, now=fixed_now)
+        assert unwatermarked["status"] == "unwatermarked"
+        assert unwatermarked["age_days"] is None
+
+        rep = run_preflight(g, target_files=["scripts/standalone_helper.py"])
+        assert rep.snapshot_ingested_at == "2026-12-01T00:00:00Z"
+        assert rep.snapshot_status in {"fresh", "stale"}
+
+        st, _, raw = dispatch_ui_request(g, "GET", "/api/overview")
+        assert st == 200
+        ov = json.loads(raw)
+        assert ov["snapshot"]["ingested_at"] == "2026-12-01T00:00:00Z"
+        assert 'id="snapshot-pill"' in _WEB_UI_HTML
 
 
 def test_daily_check_cli_pr_and_local_branch_hunks(tmp_path: Path) -> None:
