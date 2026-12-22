@@ -26,7 +26,7 @@ on:
         description: "PyPI version pin for contribeross (defaults to this workflow's release; pass 'latest' to float)"
         type: string
         required: false
-        default: "0.3.7"
+        default: "0.3.8"
 
 permissions:
   contents: read

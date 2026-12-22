@@ -384,6 +384,7 @@ class ContriberossGraph:
         comment_count: int = 0,
         claim_signals: list[str] | None = None,
         deprecation_signals: list[str] | None = None,
+        epic_health_signals: list[str] | None = None,
         mentioned_dirs: list[str] | None = None,
     ) -> None:
         key = f"{repo}#{number}"
@@ -391,6 +392,7 @@ class ContriberossGraph:
         assignee_list = [str(a).strip().lstrip("@") for a in (assignees or []) if str(a).strip()]
         claim_list = [str(c).strip() for c in (claim_signals or []) if str(c).strip()][:5]
         dep_list = [str(d).strip() for d in (deprecation_signals or []) if str(d).strip()][:5]
+        epic_health_list = [str(e).strip() for e in (epic_health_signals or []) if str(e).strip()][:5]
         dir_list = sorted({normalize_repo_path(d).rstrip("/") for d in (mentioned_dirs or []) if normalize_repo_path(d).rstrip("/")})[:25]
         safe_url = sanitize_http_url(url) or (
             f"https://github.com/{repo}/issues/{number}" if is_valid_repo_slug(repo) else ""
@@ -413,6 +415,7 @@ class ContriberossGraph:
                 i.comment_count = $comment_count,
                 i.claim_signals = $claim_signals,
                 i.deprecation_signals = $deprecation_signals,
+                i.epic_health_signals = $epic_health_signals,
                 i.mentioned_dirs = $mentioned_dirs,
                 i.search_text = $search_text,
                 i.embedding = vector($emb, $dim, FLOAT32)
@@ -431,6 +434,7 @@ class ContriberossGraph:
                 "comment_count": int(comment_count),
                 "claim_signals": claim_list,
                 "deprecation_signals": dep_list,
+                "epic_health_signals": epic_health_list,
                 "mentioned_dirs": dir_list,
                 "search_text": search_text,
                 "emb": emb,
@@ -629,6 +633,17 @@ class ContriberossGraph:
             MERGE (a)-[:MENTIONS]->(b)
             """,
             {"src": src_key, "dst": dst_key},
+        )
+
+    def link_issue_part_of(self, child_key: str, parent_key: str) -> None:
+        if child_key == parent_key:
+            return
+        self._db.execute(
+            """
+            MATCH (c:Issue {key: $child}), (p:Issue {key: $parent})
+            MERGE (c)-[:PART_OF]->(p)
+            """,
+            {"child": child_key, "parent": parent_key},
         )
 
     def link_pr_mentions_pr(self, src_key: str, dst_key: str) -> None:

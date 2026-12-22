@@ -366,6 +366,16 @@ def build_preflight_handoff(
         for sig in rep.deprecation_signals[:5]:
             lines.append(f"- {sanitize_untrusted_md(sig, max_len=180)}")
 
+    if rep.parent_epics:
+        lines.append("")
+        lines.append(f"## Parent Epic Health ({len(rep.parent_epics)})")
+        for pe in rep.parent_epics[:5]:
+            pe_link = _safe_md_link(f"#{pe.number}", pe.url, max_len=40)
+            pe_title = sanitize_untrusted_md(pe.title, max_len=120)
+            all_msgs = pe.warnings or pe.deprecation_signals
+            detail = sanitize_untrusted_md("; ".join(all_msgs[:2]), max_len=200) if all_msgs else "no staffing/priority warnings detected"
+            lines.append(f"- **{pe_link}** (`{sanitize_untrusted_md(pe.state, max_len=16)}`): {pe_title} — {detail}")
+
     if rep.missing_at_head:
         lines.append("")
         lines.append(f"## Missing / Deleted Paths at HEAD ({len(rep.missing_at_head)})")
