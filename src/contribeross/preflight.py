@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
+import os
+from pathlib import Path
 import re
 import shlex
+import subprocess
 import time
 from typing import Any
 
@@ -164,6 +167,7 @@ class FileBlastRadius(BaseModel):
     missing_workflow_ref: str = ""
     probable_dead_code: bool = False
     dead_code_reason: str = ""
+    exists_at_head: bool | None = None
 
 
 class LineagePath(BaseModel):
@@ -207,6 +211,10 @@ class PreflightReport(BaseModel):
     blast_radius: list[FileBlastRadius] = Field(default_factory=list)
     lineage_paths: list[LineagePath] = Field(default_factory=list)
     external_references: list[ExternalCrossRef] = Field(default_factory=list)
+    partially_addressed_by: list[dict[str, Any]] = Field(default_factory=list)
+    deprecation_signals: list[str] = Field(default_factory=list)
+    mentioned_dirs: list[str] = Field(default_factory=list)
+    missing_at_head: list[dict[str, Any]] = Field(default_factory=list)
     subgraph: SubgraphPayload = Field(default_factory=SubgraphPayload)
 
 
@@ -279,13 +287,18 @@ def _resolve_issue_context(
         """
         MATCH (i:Issue {number: $num})
         OPTIONAL MATCH (i)-[:MENTIONS_FILE]->(f:File)
+        OPTIONAL MATCH (i)-[:MENTIONS_DIR]->(d:Directory)
         OPTIONAL MATCH (p:PullRequest)-[:CLOSES|MENTIONS]->(i)
         OPTIONAL MATCH (p)-[:TOUCHES]->(pf:File)
         RETURN i.key AS key, i.repo AS repo, i.number AS number, i.title AS title,
                i.state AS state, i.url AS url, i.labels AS labels,
+               coalesce(i.created_at, '') AS created_at,
                coalesce(i.assignees, []) AS assignees,
                coalesce(i.comment_count, 0) AS comment_count,
                coalesce(i.claim_signals, []) AS claim_signals,
+               coalesce(i.deprecation_signals, []) AS deprecation_signals,
+               coalesce(i.mentioned_dirs, []) AS prop_dirs,
+               collect(DISTINCT d.path) AS edge_dirs,
                collect(DISTINCT f.path) AS mentioned_files,
                collect(DISTINCT pf.path) AS linked_pr_files
         LIMIT 1
@@ -295,6 +308,13 @@ def _resolve_issue_context(
     if rows:
         row = rows[0]
         files = sorted({p for p in (row["mentioned_files"] + row["linked_pr_files"]) if p})
+        dirs = sorted(
+            {
+                normalize_repo_path(str(d)).rstrip("/")
+                for d in list(row.get("prop_dirs") or []) + list(row.get("edge_dirs") or [])
+                if d and normalize_repo_path(str(d)).rstrip("/")
+            }
+        )
         issue_meta = {
             "kind": "issue",
             "key": row["key"],
@@ -303,10 +323,13 @@ def _resolve_issue_context(
             "title": row["title"],
             "state": row["state"],
             "url": row["url"],
+            "created_at": str(row.get("created_at") or ""),
             "labels": row["labels"] or [],
             "assignees": [str(a) for a in (row["assignees"] or []) if a],
             "comment_count": int(row["comment_count"] or 0),
             "claim_signals": [str(c) for c in (row["claim_signals"] or []) if c],
+            "deprecation_signals": [str(c) for c in (row.get("deprecation_signals") or []) if c],
+            "mentioned_dirs": dirs,
         }
         return issue_meta, files, str(row["title"] or ""), None
 
@@ -520,8 +543,9 @@ def check_collisions(
     query_text: str = "",
     exclude_pr: int | None = None,
     exclude_issue: int | None = None,
+    issue_number: int | None = None,
 ) -> list[CollisionHit]:
-    """Detect colliding PRs (direct + 2-hop file overlap) and hybrid full-text/vector matches."""
+    """Detect colliding PRs (direct/2-hop file overlap + direct issue links) and hybrid matches."""
     files = [normalize_repo_path(f) for f in (target_files or []) if f.strip()]
     repo = _resolve_repo_name(graph)
     hits: list[CollisionHit] = []
@@ -550,6 +574,8 @@ def check_collisions(
             if exclude_pr is not None and int(row["number"]) == exclude_pr:
                 continue
             key = str(row["key"])
+            if key in seen_pr_keys:
+                continue
             seen_pr_keys.add(key)
             is_open = str(row["state"]).lower() == "open"
             is_draft = bool(row["draft"])
@@ -630,6 +656,76 @@ def check_collisions(
                         f"linked to {', '.join(sorted(row['via_files'])[:2])}"
                     ],
                     score=0.8,
+                )
+            )
+
+    # 2b. Open same-repo PRs directly linked to the target issue via CLOSES / MENTIONS (incl. timeline cross-refs)
+    if issue_number is not None:
+        linked_rows = graph.execute(
+            """
+            MATCH (p:PullRequest)-[r:CLOSES|MENTIONS]->(i:Issue {number: $inum})
+            WHERE p.state = 'open'
+            OPTIONAL MATCH (u:Person)-[:AUTHORED]->(p)
+            OPTIONAL MATCH (:Person)-[rev:REVIEWED]->(p)
+            OPTIONAL MATCH (p)-[t:TOUCHES]->(f:File)
+            RETURN p.key AS key, p.number AS number, p.title AS title, p.state AS state,
+                   coalesce(p.draft, false) AS draft,
+                   coalesce(p.updated_at, '') AS updated_at,
+                   coalesce(p.url, '') AS url, coalesce(u.login, '') AS author,
+                   collect(DISTINCT type(r)) AS rel_types,
+                   collect(DISTINCT rev.state) AS rev_states,
+                   collect(DISTINCT {path: f.path, additions: coalesce(t.additions, 0), deletions: coalesce(t.deletions, 0), other_hunks: coalesce(t.hunks, [])}) AS overlap_details
+            ORDER BY p.number DESC
+            LIMIT 15
+            """,
+            {"inum": int(issue_number)},
+        )
+        for row in linked_rows:
+            pr_num = int(row["number"])
+            if exclude_pr is not None and pr_num == exclude_pr:
+                continue
+            key = str(row["key"])
+            if key in seen_pr_keys:
+                continue
+            seen_pr_keys.add(key)
+            is_draft = bool(row["draft"])
+            details = [d for d in (row["overlap_details"] or []) if isinstance(d, dict) and d.get("path")]
+            overlap_paths = [str(d["path"]) for d in details]
+            other_churn = sum(int(d.get("additions", 0)) + int(d.get("deletions", 0)) for d in details)
+            has_approval = "APPROVED" in (row["rev_states"] or [])
+            risk, rec, diff_cmd, comment = _classify_conflict_action(
+                repo=repo,
+                other_num=pr_num,
+                other_title=str(row["title"]),
+                other_state="open",
+                other_draft=is_draft,
+                other_author=str(row["author"] or ""),
+                overlap_files=overlap_paths or [f"#{issue_number}"],
+                other_churn=other_churn,
+                has_approval=has_approval,
+                my_pr_num=exclude_pr,
+            )
+            pr_url = str(row["url"] or "")
+            rel_lbl = "/".join(sorted({str(rt) for rt in (row["rel_types"] or []) if rt})) or "MENTIONS"
+            hits.append(
+                CollisionHit(
+                    kind="open_pr_issue_link",
+                    key=key,
+                    number=pr_num,
+                    title=str(row["title"]),
+                    state="open",
+                    draft=is_draft,
+                    updated_at=str(row["updated_at"] or ""),
+                    url=pr_url,
+                    files_url=f"{pr_url}/files" if pr_url else "",
+                    author=str(row["author"] or ""),
+                    risk=risk,
+                    recommendation=rec,
+                    diff_command=diff_cmd,
+                    pr_comment_template=comment,
+                    overlap_details=details,
+                    evidence=[f"Open PR #{pr_num} directly references #{issue_number} ({rel_lbl})"],
+                    score=1.0 if not is_draft else 0.9,
                 )
             )
 
@@ -1278,6 +1374,199 @@ def find_external_cross_refs(
     ]
 
 
+def find_partially_addressed_by(
+    graph: ContriberossGraph,
+    issue_number: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return merged same-repo PRs linked to an open issue via PARTIALLY_ADDRESSED_BY or timeline MENTIONS."""
+    if issue_number is None:
+        return []
+    rows = graph.execute(
+        """
+        MATCH (i:Issue {number: $num})
+        OPTIONAL MATCH (i)-[pa:PARTIALLY_ADDRESSED_BY]->(p1:PullRequest)
+        WITH i, collect(DISTINCT {
+            key: p1.key, number: p1.number, title: coalesce(p1.title, ''),
+            state: coalesce(p1.state, 'merged'), url: coalesce(p1.url, ''),
+            merged_at: coalesce(p1.merged_at, ''), actor: coalesce(pa.actor, '')
+        }) AS explicit_prs
+        OPTIONAL MATCH (p2:PullRequest {state: 'merged'})-[:CLOSES|MENTIONS]->(i)
+        WITH explicit_prs, collect(DISTINCT {
+            key: p2.key, number: p2.number, title: coalesce(p2.title, ''),
+            state: 'merged', url: coalesce(p2.url, ''),
+            merged_at: coalesce(p2.merged_at, ''), actor: ''
+        }) AS linked_prs
+        RETURN explicit_prs, linked_prs
+        LIMIT 1
+        """,
+        {"num": int(issue_number)},
+    )
+    if not rows:
+        return []
+    seen: dict[int, dict[str, Any]] = {}
+    for bucket in (rows[0].get("explicit_prs") or [], rows[0].get("linked_prs") or []):
+        for entry in bucket:
+            if not isinstance(entry, dict) or entry.get("number") is None:
+                continue
+            pnum = int(entry["number"])
+            if pnum not in seen:
+                seen[pnum] = {
+                    "key": str(entry.get("key") or ""),
+                    "number": pnum,
+                    "title": str(entry.get("title") or ""),
+                    "state": str(entry.get("state") or "merged"),
+                    "url": str(entry.get("url") or ""),
+                    "merged_at": str(entry.get("merged_at") or ""),
+                    "actor": str(entry.get("actor") or ""),
+                }
+    return sorted(seen.values(), key=lambda item: item["number"], reverse=True)
+
+
+def _detect_local_origin_slug(repo_root: str) -> str:
+    """Return `owner/repo` for `origin` remote if configured on `repo_root`, else empty string."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_root, "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return ""
+    m = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$", raw, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def _list_head_paths(repo_root: str) -> tuple[set[str], set[str]] | None:
+    """Return (tracked_files, tracked_dirs) at git HEAD via `git ls-tree`, or None on failure."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_root, "ls-tree", "-r", "--name-only", "-z", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    head_files: set[str] = set()
+    head_dirs: set[str] = set()
+    for raw_entry in (proc.stdout or "").split("\0"):
+        entry = normalize_repo_path(raw_entry).rstrip("/")
+        if not entry:
+            continue
+        head_files.add(entry)
+        parts = entry.split("/")
+        for i in range(1, len(parts)):
+            head_dirs.add("/".join(parts[:i]))
+    return head_files, head_dirs
+
+
+def check_paths_at_head(
+    repo_dir: str | Path | None,
+    target_files: list[str],
+    mentioned_dirs: list[str] | None = None,
+    *,
+    issue_created_at: str = "",
+    expected_repo: str = "",
+) -> tuple[dict[str, bool], list[dict[str, Any]]]:
+    """Verify whether referenced files and directories exist at git HEAD in a local checkout.
+
+    Uses `git ls-tree -r --name-only -z HEAD` (no direct filesystem access with untrusted paths)
+    and skips verification when `repo_dir`'s git `origin` remote points to a different repository
+    than `expected_repo`.
+    """
+    if not repo_dir:
+        return {}, []
+    root = Path(repo_dir).resolve()
+    if not root.is_dir() or not (root / ".git").exists():
+        return {}, []
+    root_real = os.path.realpath(str(root))
+    if expected_repo:
+        origin_slug = _detect_local_origin_slug(root_real)
+        if origin_slug and origin_slug.lower() != expected_repo.strip().lower():
+            return {}, []
+    head_index = _list_head_paths(root_real)
+    if head_index is None:
+        return {}, []
+    head_files, head_dirs = head_index
+    issue_ts = normalize_iso_utc(issue_created_at)
+
+    existence_map: dict[str, bool] = {}
+    missing_entries: list[dict[str, Any]] = []
+    seen_missing: set[str] = set()
+
+    def _inspect_one(raw_path: str, kind: str) -> None:
+        rel = normalize_repo_path(raw_path).rstrip("/")
+        if not rel or rel.startswith(("..", "/")) or "/../" in f"/{rel}/":
+            return
+        exists = (rel in head_files) if kind == "file" else (rel in head_dirs)
+        if kind == "file":
+            existence_map[rel] = exists
+        if exists or rel in seen_missing:
+            return
+        seen_missing.add(rel)
+
+        deletion_commit = ""
+        deletion_date = ""
+        deletion_subject = ""
+        deleted_after_issue = False
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    root_real,
+                    "log",
+                    "-n",
+                    "1",
+                    "--diff-filter=D",
+                    "--format=%H%x1f%cI%x1f%s",
+                    "--",
+                    rel,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            line = (proc.stdout or "").strip().splitlines()[0] if (proc.stdout or "").strip() else ""
+            if line and "\x1f" in line:
+                parts = line.split("\x1f", 2)
+                deletion_commit = parts[0][:12]
+                deletion_date = normalize_iso_utc(parts[1]) if len(parts) > 1 else ""
+                deletion_subject = parts[2].strip() if len(parts) > 2 else ""
+                if issue_ts and deletion_date and deletion_date >= issue_ts:
+                    deleted_after_issue = True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        missing_entries.append(
+            {
+                "path": rel,
+                "kind": kind,
+                "exists_at_head": False,
+                "deleted_after_issue": deleted_after_issue,
+                "deletion_commit": deletion_commit,
+                "deletion_date": deletion_date,
+                "deletion_subject": deletion_subject,
+            }
+        )
+
+    for fp in target_files[:30]:
+        _inspect_one(fp, "file")
+    for dp in (mentioned_dirs or [])[:20]:
+        _inspect_one(dp, "dir")
+
+    return existence_map, missing_entries
+
+
 def run_preflight(
     graph: ContriberossGraph,
     *,
@@ -1286,6 +1575,7 @@ def run_preflight(
     query_text: str = "",
     exclude_pr: int | None = None,
     current_user: str = "",
+    repo_dir: str | Path | None = None,
 ) -> PreflightReport:
     """Execute all 4 Relate preflight engines and synthesize a clear GO/STOP verdict."""
     t0 = time.perf_counter()
@@ -1330,11 +1620,29 @@ def run_preflight(
         query_text=effective_query,
         exclude_pr=effective_exclude_pr,
         exclude_issue=issue_number if (issue_meta and issue_meta.get("kind") == "issue") else None,
+        issue_number=issue_number if (issue_meta and issue_meta.get("kind") == "issue") else None,
     )
     reviewers = find_reviewers(graph, target_files=files)
     blast = check_blast_radius(graph, target_files=files)
     target_label = "PullRequest" if (issue_meta and issue_meta.get("kind") == "pr") else "Issue"
     external_refs = find_external_cross_refs(graph, issue_number=issue_number, target_label=target_label)
+    partially_addressed = (
+        find_partially_addressed_by(graph, issue_number=issue_number)
+        if (issue_meta and issue_meta.get("kind") == "issue")
+        else []
+    )
+    mentioned_dirs = list(issue_meta.get("mentioned_dirs") or []) if issue_meta else []
+    issue_created_at = str(issue_meta.get("created_at") or "") if issue_meta else ""
+    head_exists_map, missing_at_head = check_paths_at_head(
+        repo_dir,
+        files,
+        mentioned_dirs,
+        issue_created_at=issue_created_at,
+        expected_repo=repo,
+    )
+    for b in blast:
+        if b.path in head_exists_map:
+            b.exists_at_head = head_exists_map[b.path]
     lineage_paths, subgraph = trace_lineage(
         graph,
         issue_number=issue_number if (issue_meta and issue_meta.get("kind") == "issue") else None,
@@ -1394,7 +1702,7 @@ def run_preflight(
 
     reasons: list[str] = []
     actor = str(current_user or "").strip().lstrip("@").lower()
-    open_direct = [c for c in collisions if c.kind == "open_pr_file_overlap"]
+    open_direct = [c for c in collisions if c.kind in ("open_pr_file_overlap", "open_pr_issue_link")]
     own_draft_direct: list[CollisionHit] = []
     blocking_direct: list[CollisionHit] = []
     for hit in open_direct:
@@ -1423,21 +1731,40 @@ def run_preflight(
     ]
     issue_assignees = list(issue_meta.get("assignees") or []) if issue_meta else []
     issue_claims = list(issue_meta.get("claim_signals") or []) if issue_meta else []
+    issue_deprecations = list(issue_meta.get("deprecation_signals") or []) if issue_meta else []
+    post_issue_deletions = [m for m in missing_at_head if m.get("deleted_after_issue")]
 
     if blocking_direct:
         verdict = "STOP — ACTIVE COLLISION"
         pr_nums = ", ".join(f"#{c.number}" for c in blocking_direct[:3])
-        reasons.append(f"Open PR(s) already touch target file(s): {pr_nums}.")
+        reasons.append(f"Open PR(s) already reference or touch target area: {pr_nums}.")
+    elif post_issue_deletions:
+        verdict = "STOP — STALE / DELETED AT HEAD"
+        for md in post_issue_deletions[:3]:
+            commit_note = f" (deleted in {md['deletion_commit']}: {md['deletion_subject']})" if md.get("deletion_commit") else ""
+            reasons.append(f"Referenced {md['kind']} `{md['path']}` was deleted at HEAD after this issue opened{commit_note}.")
     elif dead_files:
         verdict = "STOP — PROBABLE DEAD CODE"
         for df in dead_files:
             reasons.append(f"{df.path}: {df.dead_code_reason}")
+    elif issue_deprecations:
+        verdict = "CAUTION — MAINTAINER DEPRECATION / ROADMAP HOLD"
+        reasons.append(f"Maintainer deprecation/roadmap signal: {'; '.join(issue_deprecations[:2])}.")
     elif issue_assignees or issue_claims:
         verdict = "CAUTION — ACTIVE CLAIM / DISCUSSION"
         if issue_assignees:
             reasons.append(f"Issue is already assigned to: {', '.join(f'@{a}' for a in issue_assignees[:3])}.")
         if issue_claims:
-            reasons.append(f"Unlinked contributor claim in comments: {'; '.join(issue_claims[:2])}.")
+            reasons.append(f"Active contributor claim: {'; '.join(issue_claims[:2])}.")
+    elif partially_addressed:
+        verdict = "CAUTION — PARTIALLY ADDRESSED / CHECK SCOPE"
+        pr_preview = ", ".join(f"#{p['number']} ({p['title'][:48]})" for p in partially_addressed[:3])
+        reasons.append(f"Merged same-repo PR(s) already reference this issue: {pr_preview}.")
+    elif missing_at_head:
+        verdict = "CAUTION — MISSING AT HEAD"
+        for md in missing_at_head[:3]:
+            commit_note = f" (last deleted in {md['deletion_commit']})" if md.get("deletion_commit") else ""
+            reasons.append(f"Referenced {md['kind']} `{md['path']}` does not exist at HEAD{commit_note}.")
     elif high_blast:
         verdict = "CAUTION — HIGH BLAST RADIUS"
         for hb in high_blast:
@@ -1454,6 +1781,18 @@ def run_preflight(
     else:
         verdict = "CLEAR — READY TO BRANCH"
         reasons.append("No open colliding PRs or dead-code traps found on target files.")
+
+    # Always append secondary risk signals so nothing is hidden beneath a higher-precedence verdict
+    if issue_deprecations and verdict != "CAUTION — MAINTAINER DEPRECATION / ROADMAP HOLD":
+        reasons.append(f"Maintainer deprecation/roadmap signal: {'; '.join(issue_deprecations[:2])}.")
+    if issue_claims and verdict != "CAUTION — ACTIVE CLAIM / DISCUSSION":
+        reasons.append(f"Active contributor claim: {'; '.join(issue_claims[:2])}.")
+    if partially_addressed and verdict != "CAUTION — PARTIALLY ADDRESSED / CHECK SCOPE":
+        pr_preview = ", ".join(f"#{p['number']}" for p in partially_addressed[:3])
+        reasons.append(f"Partially addressed by merged PR(s): {pr_preview} — verify remaining scope.")
+    if missing_at_head and verdict not in ("STOP — STALE / DELETED AT HEAD", "CAUTION — MISSING AT HEAD"):
+        paths_preview = ", ".join(f"`{m['path']}`" for m in missing_at_head[:3])
+        reasons.append(f"Referenced path(s) missing at HEAD: {paths_preview}.")
 
     if own_draft_direct and verdict != "CAUTION — YOUR OWN DRAFT PR":
         pr_nums = ", ".join(f"#{c.number}" for c in own_draft_direct[:3])
@@ -1499,6 +1838,10 @@ def run_preflight(
         blast_radius=blast,
         lineage_paths=lineage_paths,
         external_references=external_refs,
+        partially_addressed_by=partially_addressed,
+        deprecation_signals=issue_deprecations,
+        mentioned_dirs=mentioned_dirs,
+        missing_at_head=missing_at_head,
         subgraph=subgraph,
     )
 

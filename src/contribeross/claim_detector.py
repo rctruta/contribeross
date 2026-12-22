@@ -17,6 +17,9 @@ from typing import Any
 _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _CLAUSE_SPLIT_RE = re.compile(r"[\n.!?;]+")
 _WORD_RE = re.compile(r"[a-z0-9_/'’-]+")
+_UNCHECKED_BOX_RE = re.compile(r"^(?:[-*+]\s+)?\[\s\]\s+")
+_CHECKED_BOX_RE = re.compile(r"^(?:[-*+]\s+)?\[[xX]\]\s+")
+_FIELD_PREFIX_RE = re.compile(r"^[a-z][a-z0-9 _-]{1,32}:\s+")
 
 # Bot commands & direct assignment requests (matched on short lines or clean clauses)
 _EXACT_BOT_COMMANDS = frozenset(
@@ -313,13 +316,16 @@ class ClaimMatch:
 
 
 def _strip_markdown_noise(text: str) -> str:
-    """Remove fenced code blocks and quoted reply lines (`> ...`) so quotes don't trigger false claims."""
+    """Remove fenced code blocks, quoted lines (`> ...`), and unchecked issue-template boxes (`- [ ] ...`)."""
     no_code = _FENCED_CODE_RE.sub(" ", text or "")
     kept_lines: list[str] = []
     for raw_line in no_code.splitlines():
         stripped = raw_line.strip()
         if not stripped or stripped.startswith(">"):
             continue
+        if _UNCHECKED_BOX_RE.match(stripped):
+            continue
+        stripped = _CHECKED_BOX_RE.sub("", stripped)
         kept_lines.append(stripped)
     return "\n".join(kept_lines)
 
@@ -327,6 +333,7 @@ def _strip_markdown_noise(text: str) -> str:
 def _normalize_clause(clause: str) -> tuple[str, list[str]]:
     norm = clause.replace("’", "'").replace("`", " ").strip().lower()
     norm = " ".join(norm.split())
+    norm = _FIELD_PREFIX_RE.sub("", norm)
     tokens = _WORD_RE.findall(norm)
     return norm, tokens
 
@@ -381,7 +388,9 @@ def detect_claim_in_text(text: str) -> ClaimMatch | None:
         if not (has_first_person or has_implicit_start):
             continue
 
-        # 2. In-progress artifact frame (`I have a local patch`, `drafted a PR`, `working on a fix`)
+        # 2. In-progress artifact frame (`I have a local patch`, `drafted a PR`, `working on a fix`, `have it working locally`)
+        if (tok_set & {"have", "got", "already"}) and ("working" in tok_set) and (tok_set & {"locally", "local"}):
+            return ClaimMatch(kind="artifact", excerpt=_format_excerpt(raw_clause))
         if (tok_set & _ARTIFACT_VERBS) and (tok_set & _ARTIFACT_NOUNS):
             # Guard against passive observations like "I have a bug in my PR" -> require claim-like verb or local/wip/draft/fix/patch
             if (tok_set & {"patch", "fix", "draft", "wip", "prototype", "solution", "implementation"}) or (
@@ -409,11 +418,30 @@ def detect_claim_in_text(text: str) -> ClaimMatch | None:
     return None
 
 
-def extract_claim_signals(comments: list[dict[str, Any]], *, max_signals: int = 5) -> list[str]:
-    """Detect informal contributor claim intent across GitHub issue/PR comments."""
+def extract_claim_signals(
+    comments: list[dict[str, Any]],
+    *,
+    issue_body: str = "",
+    issue_author: str = "",
+    max_signals: int = 5,
+) -> list[str]:
+    """Detect informal contributor claim intent across an issue body and GitHub issue/PR comments."""
     signals: list[str] = []
     seen_authors: set[str] = set()
+
+    # Scan the issue body itself (catches e.g. DataFusion's "Willingness to contribute: I plan to contribute a fix...")
+    if issue_body:
+        body_match = detect_claim_in_text(issue_body)
+        if body_match is not None:
+            author = str(issue_author or "author").strip()
+            low_author = author.lower()
+            if not (low_author.endswith("[bot]") or low_author.endswith("-bot")):
+                seen_authors.add(low_author)
+                signals.append(f"@{author} (issue body): '{body_match.excerpt}'")
+
     for cm in comments:
+        if len(signals) >= max_signals:
+            break
         if not isinstance(cm, dict):
             continue
         body = str(cm.get("body") or "")
@@ -429,6 +457,148 @@ def extract_claim_signals(comments: list[dict[str, Any]], *, max_signals: int = 
             continue
         seen_authors.add(low_login)
         signals.append(f"@{login} commented: '{match.excerpt}'")
+    return signals
+
+
+# --- Compositional Maintainer Deprecation / Roadmap Hold Detector ---
+
+_DEPRECATION_GUARD_PHRASES = (
+    "not deprecated",
+    "not deprecating",
+    "not going to deprecate",
+    "not going to remove",
+    "won't deprecate",
+    "will not deprecate",
+    "won't remove",
+    "will not remove",
+    "not obsolete",
+    "still maintained",
+    "still supported",
+    "don't deprecate",
+    "do not deprecate",
+    "avoid deprecating",
+)
+
+_DEPRECATION_PHRASES = (
+    "being deprecated",
+    "is deprecated",
+    "are deprecated",
+    "will be deprecated",
+    "plan to deprecate",
+    "planning to deprecate",
+    "going to deprecate",
+    "deprecated in favor of",
+    "deprecate this",
+    "deprecating this",
+    "deprecate the",
+    "deprecating the",
+    "phasing out",
+    "phase out",
+    "moving away from",
+    "move away from",
+    "scheduled for removal",
+    "planned for removal",
+    "going to remove",
+    "plan to remove",
+    "planning to remove",
+    "will remove",
+    "being removed",
+    "to be removed",
+    "superseded by",
+    "replaced by",
+    "no longer maintained",
+    "no longer supported",
+    "end of life",
+    "eol",
+    "is obsolete",
+    "now obsolete",
+    "closing as obsolete",
+    "obsoleted by",
+)
+
+_ROADMAP_HOLD_PHRASES = (
+    "not worth fixing",
+    "not worth changing",
+    "hold off on",
+    "wait for the rewrite",
+    "being rewritten",
+    "in the middle of rewriting",
+    "redesigning this",
+    "complete redesign",
+    "major refactor underway",
+    "won't accept",
+    "will not accept",
+    "on the roadmap to remove",
+    "on the roadmap to replace",
+    "roadmap is to remove",
+    "roadmap is to replace",
+    "roadmap is to deprecate",
+)
+
+_MAINTAINER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
+@dataclass(frozen=True)
+class DeprecationMatch:
+    kind: str  # "deprecation" | "roadmap_hold"
+    excerpt: str
+
+
+def detect_deprecation_in_text(text: str) -> DeprecationMatch | None:
+    """Detect deprecation, obsolescence, or roadmap-hold signals in a comment without brittle regexes."""
+    cleaned_body = _strip_markdown_noise(text)
+    if not cleaned_body:
+        return None
+
+    for raw_clause in _CLAUSE_SPLIT_RE.split(cleaned_body):
+        norm, tokens = _normalize_clause(raw_clause)
+        if not norm or not tokens or len(tokens) > 50:
+            continue
+        if any(norm.startswith(prefix) for prefix in _INQUIRY_STARTS):
+            continue
+        if any(guard in norm for guard in _DEPRECATION_GUARD_PHRASES):
+            continue
+        if any(phrase in norm for phrase in _DEPRECATION_PHRASES):
+            return DeprecationMatch(kind="deprecation", excerpt=_format_excerpt(raw_clause, max_len=90))
+        if any(phrase in norm for phrase in _ROADMAP_HOLD_PHRASES):
+            return DeprecationMatch(kind="roadmap_hold", excerpt=_format_excerpt(raw_clause, max_len=90))
+        # Compositional fallback: deprecation/removal intent verb + target/timeframe
+        tok_set = set(tokens)
+        if (tok_set & {"deprecate", "deprecating", "deprecated", "obsolete", "sunset", "sunsetting"}) and (
+            tok_set & {"soon", "future", "release", "version", "roadmap", "favor", "favour", "replace", "replaced", "remove", "removed", "removing", "module", "crate", "api", "feature", "command", "script", "legacy"}
+        ):
+            return DeprecationMatch(kind="deprecation", excerpt=_format_excerpt(raw_clause, max_len=90))
+    return None
+
+
+def extract_deprecation_signals(
+    comments: list[dict[str, Any]],
+    *,
+    governance_logins: set[str] | frozenset[str] | None = None,
+    max_signals: int = 3,
+) -> list[str]:
+    """Extract maintainer/committer deprecation or roadmap-hold signals from issue comments."""
+    gov_low = {g.strip().lower() for g in (governance_logins or set()) if g and g.strip()}
+    signals: list[str] = []
+    seen_authors: set[str] = set()
+    for cm in comments:
         if len(signals) >= max_signals:
             break
+        if not isinstance(cm, dict):
+            continue
+        user = cm.get("user") or {}
+        login = str(user.get("login") or "").strip()
+        low_login = login.lower()
+        if not login or low_login.endswith("[bot]") or low_login.endswith("-bot"):
+            continue
+        assoc = str(cm.get("author_association") or "").strip().upper()
+        is_maintainer = assoc in _MAINTAINER_ASSOCIATIONS or low_login in gov_low
+        if not is_maintainer:
+            continue
+        match = detect_deprecation_in_text(str(cm.get("body") or ""))
+        if match is None or low_login in seen_authors:
+            continue
+        seen_authors.add(low_login)
+        role_label = assoc.lower() if assoc in _MAINTAINER_ASSOCIATIONS else "maintainer"
+        signals.append(f"@{login} ({role_label}): '{match.excerpt}'")
     return signals

@@ -16,7 +16,12 @@ from urllib.parse import urlparse
 
 import httpx
 
-from contribeross.claim_detector import detect_claim_in_text, extract_claim_signals
+from contribeross.claim_detector import (
+    detect_claim_in_text,
+    detect_deprecation_in_text,
+    extract_claim_signals,
+    extract_deprecation_signals,
+)
 from contribeross.graph import ContriberossGraph, is_valid_repo_slug, normalize_repo_path
 from contribeross.local_scanner import (
     classify_file,
@@ -31,12 +36,45 @@ _CLOSES_RE = re.compile(
 )
 _MENTION_NUM_RE = re.compile(r"(?<![A-Za-z0-9/])#(\d+)\b")
 _FILE_MENTION_RE = re.compile(
-    r"""(?:^|[\s`(\["'])(\.?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:py|rs|yml|yaml|toml|md|sh|js|ts|sql))\b"""
+    r"""(?:^|[\s`(\["'])(\.?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:py|rs|yml|yaml|toml|md|sh|js|ts|sql|slt))\b"""
+)
+_URL_STRIP_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_GLOB_OR_DIR_RE = re.compile(
+    r"""(?:^|[\s`(\["'])(\.?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*-]+)+/?)(?=[\s`),"'\]]|$)"""
+)
+_KNOWN_ROOT_DIRS = frozenset(
+    {
+        "src",
+        "tests",
+        "test",
+        "benchmarks",
+        "datafusion",
+        "datafusion-cli",
+        "datafusion-examples",
+        "docs",
+        "doc",
+        "dev",
+        "scripts",
+        "tools",
+        "ci",
+        "crates",
+        "packages",
+        "pkg",
+        "cmd",
+        "internal",
+        "lib",
+        ".github",
+    }
 )
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d{1,7})(?:,(\d{1,7}))? \+\d{1,7}(?:,\d{1,7})? @@")
 
-# Re-exported for callers/tests importing claim detection from github_ingest
-__all_claim_exports = (detect_claim_in_text, extract_claim_signals)
+# Re-exported for callers/tests importing claim/deprecation detection from github_ingest
+__all_claim_exports = (
+    detect_claim_in_text,
+    detect_deprecation_in_text,
+    extract_claim_signals,
+    extract_deprecation_signals,
+)
 
 
 def _extract_repo_slug_from_source_issue(src_issue: dict[str, Any]) -> str:
@@ -109,6 +147,7 @@ def extract_timeline_cross_refs(events: Any, current_repo: str) -> list[dict[str
             "url": str(src_issue.get("html_url") or "").strip(),
             "actor": str(actor_obj.get("login") or "").strip(),
             "created_at": str(ev.get("created_at") or "").strip(),
+            "merged_at": merged_at,
             "is_external": src_repo.lower() != cur_low,
         }
     return list(seen.values())
@@ -244,7 +283,47 @@ def extract_mentioned_files(text: str) -> set[str]:
     """Return repository-like file paths referenced in issue/PR markdown text."""
     if not text:
         return set()
-    return {normalize_repo_path(m) for m in _FILE_MENTION_RE.findall(text)}
+    cleaned = _URL_STRIP_RE.sub(" ", text)
+    return {normalize_repo_path(m) for m in _FILE_MENTION_RE.findall(cleaned)}
+
+
+def extract_mentioned_dirs(text: str) -> set[str]:
+    """Return repository-like directory prefixes extracted from globs or directory paths."""
+    if not text:
+        return set()
+    cleaned = _URL_STRIP_RE.sub(" ", text)
+    mentioned_files = extract_mentioned_files(text)
+    dirs: set[str] = set()
+    for raw in _GLOB_OR_DIR_RE.findall(cleaned):
+        has_trailing_slash = raw.endswith("/")
+        has_glob = "*" in raw
+        trimmed = raw.rstrip("/")
+        if has_glob:
+            # Strip glob segment(s) from the first segment containing '*'
+            parts = [p for p in trimmed.split("/") if p]
+            prefix_parts: list[str] = []
+            for seg in parts:
+                if "*" in seg:
+                    break
+                prefix_parts.append(seg)
+            if not prefix_parts:
+                continue
+            cand = normalize_repo_path("/".join(prefix_parts)).rstrip("/")
+        else:
+            cand = normalize_repo_path(trimmed).rstrip("/")
+            if not cand or cand in mentioned_files:
+                continue
+            # Skip single-file mentions with extensions unless explicitly written with a trailing slash
+            last_seg = cand.rsplit("/", 1)[-1]
+            if "." in last_seg and not has_trailing_slash and not last_seg.startswith("."):
+                continue
+            parts = cand.split("/")
+            # Require either explicit trailing slash, >=3 path segments, or a known repo root directory
+            if not has_trailing_slash and len(parts) < 3 and parts[0].lower() not in _KNOWN_ROOT_DIRS:
+                continue
+        if cand and not cand.startswith(".."):
+            dirs.add(cand)
+    return dirs
 
 
 _TRANSIENT_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
@@ -541,14 +620,21 @@ def ingest_repository(
                     issues_by_num[num] = item
 
         issue_refs_pending: list[tuple[str, set[int]]] = []
-        same_repo_timeline_refs: list[tuple[str, str, int]] = []
+        same_repo_timeline_refs: list[tuple[str, dict[str, Any]]] = []
+        gov_rows = graph.execute(
+            "MATCH (p:Person)-[:GOVERNS]->(:Repo {full_name: $repo}) RETURN p.login AS login",
+            {"repo": repo},
+        )
+        gov_logins = {str(r["login"]).strip().lower() for r in gov_rows if r.get("login")}
         comment_fetches = 0
         timeline_fetches = 0
         for num, item in issues_by_num.items():
             body = str(item.get("body") or "")
+            user = item.get("user") or {}
+            author_login = str(user.get("login") or "")
             comment_count = int(item.get("comments") or 0)
             comment_texts: list[str] = []
-            claim_signals: list[str] = []
+            comments_list: list[dict[str, Any]] = []
             is_open_issue = str(item.get("state") or "").lower() == "open"
             should_fetch_comments = comment_count > 0 and (
                 num in extra_issue_set
@@ -558,12 +644,21 @@ def ingest_repository(
                 comments = client.get_json(f"/repos/{repo}/issues/{num}/comments", params={"per_page": 15})
                 comment_fetches += 1
                 if isinstance(comments, list):
-                    claim_signals = extract_claim_signals(comments)
-                    for cm in comments:
-                        if isinstance(cm, dict) and cm.get("body"):
+                    comments_list = [cm for cm in comments if isinstance(cm, dict)]
+                    for cm in comments_list:
+                        if cm.get("body"):
                             comment_texts.append(str(cm["body"]))
+            claim_signals = extract_claim_signals(
+                comments_list,
+                issue_body=body,
+                issue_author=author_login,
+            )
+            deprecation_signals = extract_deprecation_signals(
+                comments_list,
+                governance_logins=gov_logins,
+            )
             combined_text = "\n\n".join([body, *comment_texts]) if comment_texts else body
-            user = item.get("user") or {}
+            mentioned_dirs = sorted(extract_mentioned_dirs(combined_text))
             labels = [str(lbl.get("name", "")) for lbl in (item.get("labels") or []) if isinstance(lbl, dict)]
             assignees = [
                 str(a.get("login") or "")
@@ -580,11 +675,13 @@ def ingest_repository(
                 url=str(item.get("html_url") or ""),
                 created_at=str(item.get("created_at") or ""),
                 updated_at=str(item.get("updated_at") or ""),
-                author=str(user.get("login") or ""),
+                author=author_login,
                 author_association=str(item.get("author_association") or ""),
                 assignees=assignees,
                 comment_count=comment_count,
                 claim_signals=claim_signals,
+                deprecation_signals=deprecation_signals,
+                mentioned_dirs=mentioned_dirs,
             )
             issue_key = f"{repo}#{num}"
             closed_refs, mention_refs = extract_issue_refs(combined_text)
@@ -593,6 +690,8 @@ def ingest_repository(
                 lang, cat = classify_file(fp)
                 graph.upsert_file(fp, language=lang, category=cat)
                 graph.link_issue_mentions_file(issue_key, fp)
+            for dp in mentioned_dirs:
+                graph.link_issue_mentions_dir(issue_key, dp)
 
             should_fetch_timeline = num in extra_issue_set or (is_open_issue and timeline_fetches < 15)
             if should_fetch_timeline:
@@ -621,7 +720,7 @@ def ingest_repository(
                             )
                             summary["external_refs"] += 1
                     else:
-                        same_repo_timeline_refs.append((issue_key, xref["kind"], xref["number"]))
+                        same_repo_timeline_refs.append((issue_key, xref))
             summary["issues"] += 1
 
         # 2. Fetch Pull Requests (open prioritized with multi-page pagination, then recent merged/closed)
@@ -731,6 +830,14 @@ def ingest_repository(
                 rest_reconcile_nums = reconcile_nums[:25]
 
         extra_pr_set = {int(n) for n in (extra_prs or [])}
+        # Always pull open same-repo PRs cross-referenced in an issue's timeline (e.g. #28528 on #28527)
+        # even during targeted issue backfill or when open-PR pagination is truncated.
+        timeline_open_pr_nums = [
+            int(xref["number"])
+            for _ikey, xref in same_repo_timeline_refs
+            if xref.get("kind") == "pr" and str(xref.get("state") or "").lower() == "open"
+        ][:15]
+        extra_pr_set.update(timeline_open_pr_nums)
         for num in [*extra_pr_set, *rest_reconcile_nums]:
             if num not in prs_by_num:
                 pr = client.get_json(f"/repos/{repo}/pulls/{num}")
@@ -858,10 +965,34 @@ def ingest_repository(
                 if ref_num in all_issue_nums:
                     graph.link_issue_mentions_issue(issue_key, target_key)
 
-        for issue_key, src_kind, src_num in same_repo_timeline_refs:
+        for issue_key, xref in same_repo_timeline_refs:
+            src_kind = str(xref.get("kind") or "")
+            src_num = int(xref["number"])
             src_key = f"{repo}#{src_num}"
-            if src_kind == "pr" and src_num in all_pr_nums:
+            if src_kind == "pr":
+                src_state = str(xref.get("state") or "open").lower()
+                if src_num not in all_pr_nums:
+                    graph.upsert_pr(
+                        repo=repo,
+                        number=src_num,
+                        title=str(xref.get("title") or ""),
+                        state=src_state,
+                        url=str(xref.get("url") or ""),
+                        created_at=str(xref.get("created_at") or ""),
+                        updated_at=str(xref.get("created_at") or ""),
+                        merged_at=str(xref.get("merged_at") or "") or (str(xref.get("created_at") or "") if src_state == "merged" else ""),
+                        author=str(xref.get("author") or ""),
+                        draft=bool(xref.get("draft", False)),
+                    )
+                    all_pr_nums.add(src_num)
                 graph.link_pr_issue(src_key, issue_key, rel_type="MENTIONS")
+                if src_state == "merged":
+                    graph.link_issue_partially_addressed_by(
+                        issue_key,
+                        src_key,
+                        actor=str(xref.get("actor") or ""),
+                        referenced_at=str(xref.get("created_at") or ""),
+                    )
             elif src_kind == "issue" and src_num in all_issue_nums:
                 graph.link_issue_mentions_issue(src_key, issue_key)
 

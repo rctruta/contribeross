@@ -383,11 +383,15 @@ class ContriberossGraph:
         assignees: list[str] | None = None,
         comment_count: int = 0,
         claim_signals: list[str] | None = None,
+        deprecation_signals: list[str] | None = None,
+        mentioned_dirs: list[str] | None = None,
     ) -> None:
         key = f"{repo}#{number}"
         label_list = labels or []
         assignee_list = [str(a).strip().lstrip("@") for a in (assignees or []) if str(a).strip()]
         claim_list = [str(c).strip() for c in (claim_signals or []) if str(c).strip()][:5]
+        dep_list = [str(d).strip() for d in (deprecation_signals or []) if str(d).strip()][:5]
+        dir_list = sorted({normalize_repo_path(d).rstrip("/") for d in (mentioned_dirs or []) if normalize_repo_path(d).rstrip("/")})[:25]
         safe_url = sanitize_http_url(url) or (
             f"https://github.com/{repo}/issues/{number}" if is_valid_repo_slug(repo) else ""
         )
@@ -408,6 +412,8 @@ class ContriberossGraph:
                 i.assignees = $assignees,
                 i.comment_count = $comment_count,
                 i.claim_signals = $claim_signals,
+                i.deprecation_signals = $deprecation_signals,
+                i.mentioned_dirs = $mentioned_dirs,
                 i.search_text = $search_text,
                 i.embedding = vector($emb, $dim, FLOAT32)
             """,
@@ -424,6 +430,8 @@ class ContriberossGraph:
                 "assignees": assignee_list,
                 "comment_count": int(comment_count),
                 "claim_signals": claim_list,
+                "deprecation_signals": dep_list,
+                "mentioned_dirs": dir_list,
                 "search_text": search_text,
                 "emb": emb,
                 "dim": EMBEDDING_DIM,
@@ -589,6 +597,28 @@ class ContriberossGraph:
             f"MERGE (p)-[:{rel_type}]->(i)"
         )
         self._db.execute(query, {"pr_key": pr_key, "issue_key": issue_key})
+
+    def link_issue_partially_addressed_by(
+        self,
+        issue_key: str,
+        pr_key: str,
+        *,
+        actor: str = "",
+        referenced_at: str = "",
+    ) -> None:
+        self._db.execute(
+            """
+            MATCH (i:Issue {key: $issue_key}), (p:PullRequest {key: $pr_key})
+            MERGE (i)-[r:PARTIALLY_ADDRESSED_BY]->(p)
+            SET r.actor = $actor, r.referenced_at = $ref_at
+            """,
+            {
+                "issue_key": issue_key,
+                "pr_key": pr_key,
+                "actor": actor.strip().lstrip("@"),
+                "ref_at": referenced_at.strip(),
+            },
+        )
 
     def link_issue_mentions_issue(self, src_key: str, dst_key: str) -> None:
         if src_key == dst_key:
@@ -811,6 +841,20 @@ class ContriberossGraph:
             MERGE (i)-[:MENTIONS_FILE]->(f)
             """,
             {"issue_key": issue_key, "path": clean_path},
+        )
+
+    def link_issue_mentions_dir(self, issue_key: str, dir_prefix: str) -> None:
+        clean_dir = normalize_repo_path(dir_prefix).rstrip("/")
+        if not clean_dir:
+            return
+        self._db.execute(
+            """
+            MERGE (d:Directory {path: $path})
+            WITH d
+            MATCH (i:Issue {key: $issue_key})
+            MERGE (i)-[:MENTIONS_DIR]->(d)
+            """,
+            {"issue_key": issue_key, "path": clean_dir},
         )
 
     def link_governs(

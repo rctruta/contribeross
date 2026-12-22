@@ -177,11 +177,14 @@ def _render_report_terminal(report: PreflightReport) -> None:
         for item in ranked_blast[:12]:
             wf_str = ", ".join(w["name"] for w in item.workflows_calling[:3]) or "-"
             tests_str = ", ".join(Path(tp).name for tp in item.tests_covering[:2]) or "-"
-            status = (
-                f"[bold red]DEAD CODE: {item.dead_code_reason}[/bold red]"
-                if item.probable_dead_code
-                else "[green]reachable[/green]"
-            )
+            if item.exists_at_head is False:
+                status = "[bold red]MISSING AT HEAD[/bold red]"
+            elif item.probable_dead_code:
+                status = f"[bold red]DEAD CODE: {escape_markup(item.dead_code_reason)}[/bold red]"
+            elif item.exists_at_head is True:
+                status = "[green]reachable (HEAD)[/green]"
+            else:
+                status = "[green]reachable[/green]"
             t.add_row(
                 item.path,
                 wf_str,
@@ -191,6 +194,40 @@ def _render_report_terminal(report: PreflightReport) -> None:
                 status,
             )
         console.print(t)
+
+    if report.missing_at_head:
+        tm = Table(title="3b. Missing / Deleted Paths at HEAD")
+        tm.add_column("Path", style="bold red", overflow="fold")
+        tm.add_column("Kind", no_wrap=True)
+        tm.add_column("Post-Issue Deletion", no_wrap=True)
+        tm.add_column("Git Deletion Commit", overflow="fold")
+        for m in report.missing_at_head[:12]:
+            post_lbl = "[bold red]YES (stale)[/bold red]" if m.get("deleted_after_issue") else "[yellow]no / unknown[/yellow]"
+            commit_info = (
+                f"{m['deletion_commit']} ({m.get('deletion_date', '')[:10]}): {m.get('deletion_subject', '')[:60]}"
+                if m.get("deletion_commit")
+                else "-"
+            )
+            tm.add_row(
+                escape_markup(str(m.get("path") or "")),
+                escape_markup(str(m.get("kind") or "file")),
+                post_lbl,
+                escape_markup(commit_info),
+            )
+        console.print(tm)
+
+    if report.partially_addressed_by:
+        tp = Table(title="3c. Partially Addressed by Merged Same-Repo PRs")
+        tp.add_column("PR", style="bold magenta", no_wrap=True)
+        tp.add_column("Merged", no_wrap=True)
+        tp.add_column("Title", overflow="fold", min_width=18)
+        for p in report.partially_addressed_by[:10]:
+            tp.add_row(
+                f"#{int(p['number'])}",
+                escape_markup(str(p.get("merged_at") or "")[:10] or "merged"),
+                escape_markup(str(p.get("title") or "")[:90]),
+            )
+        console.print(tp)
 
     # 4. Lineage paths
     if report.lineage_paths:
@@ -256,6 +293,21 @@ def _render_preflight_markdown(report: PreflightReport) -> str:
         for rev in report.reviewers[:6]:
             role = f" [{rev.governance_role}]" if rev.governance_role else ""
             lines.append(f"- `@{rev.login}`{role} ({rev.prs_reviewed} PR(s) reviewed)")
+    if report.partially_addressed_by:
+        lines.extend(["", "#### Partially Addressed by Merged Same-Repo PRs"])
+        for p in report.partially_addressed_by[:8]:
+            pr_link = f"[`#{int(p['number'])}`]({p['url']})" if p.get("url") else f"`#{int(p['number'])}`"
+            lines.append(f"- {pr_link} — {_md_escape_cell(str(p.get('title') or '')[:90])}")
+    if report.deprecation_signals:
+        lines.extend(["", "#### Maintainer Deprecation / Roadmap Signals"])
+        for sig in report.deprecation_signals[:5]:
+            lines.append(f"- {_md_escape_cell(sig)}")
+    if report.missing_at_head:
+        lines.extend(["", "#### Missing / Deleted Paths at HEAD"])
+        for m in report.missing_at_head[:8]:
+            tag = "deleted after issue opened" if m.get("deleted_after_issue") else "missing at HEAD"
+            commit_note = f" (`{m['deletion_commit']}`: {_md_escape_cell(str(m.get('deletion_subject') or '')[:60])})" if m.get("deletion_commit") else ""
+            lines.append(f"- `{m.get('path', '')}` ({m.get('kind', 'file')}) — {tag}{commit_note}")
     if report.external_references:
         lines.extend(
             [
@@ -354,6 +406,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
             query_text=args.query or "",
             exclude_pr=args.exclude_pr,
             current_user=actor,
+            repo_dir=repo_dir,
         )
     if args.viz:
         written = write_preflight_html(report, args.viz)
@@ -1500,6 +1553,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
                     issue_number=pr_arg,
                     exclude_pr=args.exclude_pr,
                     current_user=actor,
+                    repo_dir=args.repo_dir,
                 )
             if issue_report.verdict == "NOT FOUND IN SNAPSHOT":
                 console.print(f"[red]Issue #{pr_arg} not found in {escape_markup(db_path)}.[/red]")
@@ -1542,6 +1596,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
                         issue_number=pr_arg,
                         exclude_pr=args.exclude_pr,
                         current_user=actor,
+                        repo_dir=args.repo_dir,
                     )
                 if issue_report.verdict != "NOT FOUND IN SNAPSHOT":
                     return _emit_check_issue_report(issue_report, args, db_path, pr_arg)
