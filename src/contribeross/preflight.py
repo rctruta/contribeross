@@ -191,6 +191,17 @@ class ExternalCrossRef(BaseModel):
     referenced_at: str = ""
 
 
+class ParentEpicHealth(BaseModel):
+    key: str
+    number: int
+    title: str = ""
+    state: str = "open"
+    url: str = ""
+    labels: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    deprecation_signals: list[str] = Field(default_factory=list)
+
+
 class SubgraphPayload(BaseModel):
     nodes: list[dict[str, Any]] = Field(default_factory=list)
     edges: list[dict[str, Any]] = Field(default_factory=list)
@@ -213,6 +224,7 @@ class PreflightReport(BaseModel):
     external_references: list[ExternalCrossRef] = Field(default_factory=list)
     partially_addressed_by: list[dict[str, Any]] = Field(default_factory=list)
     deprecation_signals: list[str] = Field(default_factory=list)
+    parent_epics: list[ParentEpicHealth] = Field(default_factory=list)
     mentioned_dirs: list[str] = Field(default_factory=list)
     missing_at_head: list[dict[str, Any]] = Field(default_factory=list)
     subgraph: SubgraphPayload = Field(default_factory=SubgraphPayload)
@@ -1422,6 +1434,57 @@ def find_partially_addressed_by(
     return sorted(seen.values(), key=lambda item: item["number"], reverse=True)
 
 
+def find_parent_epic_health(
+    graph: ContriberossGraph,
+    issue_number: int | None = None,
+) -> list[ParentEpicHealth]:
+    """Traverse `(child:Issue)-[:PART_OF]->(parent:Issue)` to surface epic staffing/priority warnings."""
+    if issue_number is None:
+        return []
+    rows = graph.execute(
+        """
+        MATCH (c:Issue {number: $num})-[:PART_OF]->(p:Issue)
+        RETURN p.key AS key,
+               p.number AS number,
+               coalesce(p.title, '') AS title,
+               coalesce(p.state, 'open') AS state,
+               coalesce(p.url, '') AS url,
+               coalesce(p.labels, []) AS labels,
+               coalesce(p.epic_health_signals, []) AS epic_health_signals,
+               coalesce(p.deprecation_signals, []) AS deprecation_signals
+        ORDER BY p.number DESC
+        """,
+        {"num": int(issue_number)},
+    )
+    epics: list[ParentEpicHealth] = []
+    seen: set[int] = set()
+    for row in rows:
+        if row.get("number") is None:
+            continue
+        pnum = int(row["number"])
+        if pnum in seen:
+            continue
+        seen.add(pnum)
+        warnings = [str(w) for w in (row.get("epic_health_signals") or []) if w]
+        dep_sigs = [str(d) for d in (row.get("deprecation_signals") or []) if d]
+        state = str(row.get("state") or "open").lower()
+        if state == "closed" and not any("parent epic is closed" in w.lower() for w in warnings):
+            warnings.append("Parent epic is already closed — verify whether remaining sub-issues are still wanted.")
+        epics.append(
+            ParentEpicHealth(
+                key=str(row.get("key") or ""),
+                number=pnum,
+                title=str(row.get("title") or ""),
+                state=state,
+                url=str(row.get("url") or ""),
+                labels=[str(lb) for lb in (row.get("labels") or []) if lb],
+                warnings=warnings,
+                deprecation_signals=dep_sigs,
+            )
+        )
+    return epics
+
+
 def _detect_local_origin_slug(repo_root: str) -> str:
     """Return `owner/repo` for `origin` remote if configured on `repo_root`, else empty string."""
     try:
@@ -1631,6 +1694,11 @@ def run_preflight(
         if (issue_meta and issue_meta.get("kind") == "issue")
         else []
     )
+    parent_epics = (
+        find_parent_epic_health(graph, issue_number=issue_number)
+        if (issue_meta and issue_meta.get("kind") == "issue")
+        else []
+    )
     mentioned_dirs = list(issue_meta.get("mentioned_dirs") or []) if issue_meta else []
     issue_created_at = str(issue_meta.get("created_at") or "") if issue_meta else ""
     head_exists_map, missing_at_head = check_paths_at_head(
@@ -1700,6 +1768,31 @@ def run_preflight(
                     }
                 )
 
+    if parent_epics and issue_meta and issue_meta.get("kind") == "issue":
+        focus_node_id = f"Issue:{issue_meta['key']}"
+        existing_node_ids = {n["id"] for n in subgraph.nodes}
+        for pe in parent_epics[:5]:
+            pe_node_id = f"Issue:{pe.key}"
+            if pe_node_id not in existing_node_ids:
+                subgraph.nodes.append(
+                    {
+                        "id": pe_node_id,
+                        "label": "Issue",
+                        "title": f"Epic #{pe.number}: {pe.title}",
+                        "state": pe.state,
+                        "url": pe.url,
+                    }
+                )
+                existing_node_ids.add(pe_node_id)
+            if focus_node_id in existing_node_ids:
+                subgraph.edges.append(
+                    {
+                        "source": focus_node_id,
+                        "target": pe_node_id,
+                        "type": "PART_OF",
+                    }
+                )
+
     reasons: list[str] = []
     actor = str(current_user or "").strip().lstrip("@").lower()
     open_direct = [c for c in collisions if c.kind in ("open_pr_file_overlap", "open_pr_issue_link")]
@@ -1732,6 +1825,9 @@ def run_preflight(
     issue_assignees = list(issue_meta.get("assignees") or []) if issue_meta else []
     issue_claims = list(issue_meta.get("claim_signals") or []) if issue_meta else []
     issue_deprecations = list(issue_meta.get("deprecation_signals") or []) if issue_meta else []
+    flagged_parent_epics = [
+        pe for pe in parent_epics if pe.warnings or pe.deprecation_signals or pe.state == "closed"
+    ]
     post_issue_deletions = [m for m in missing_at_head if m.get("deleted_after_issue")]
 
     if blocking_direct:
@@ -1750,6 +1846,11 @@ def run_preflight(
     elif issue_deprecations:
         verdict = "CAUTION — MAINTAINER DEPRECATION / ROADMAP HOLD"
         reasons.append(f"Maintainer deprecation/roadmap signal: {'; '.join(issue_deprecations[:2])}.")
+    elif flagged_parent_epics:
+        verdict = "CAUTION — PARENT EPIC HEALTH WARNING"
+        for pe in flagged_parent_epics[:2]:
+            pe_msgs = pe.warnings or pe.deprecation_signals or [f"parent epic state is '{pe.state}'"]
+            reasons.append(f"Parent epic #{pe.number} ({pe.title[:60]}): {'; '.join(pe_msgs[:2])}.")
     elif issue_assignees or issue_claims:
         verdict = "CAUTION — ACTIVE CLAIM / DISCUSSION"
         if issue_assignees:
@@ -1785,6 +1886,10 @@ def run_preflight(
     # Always append secondary risk signals so nothing is hidden beneath a higher-precedence verdict
     if issue_deprecations and verdict != "CAUTION — MAINTAINER DEPRECATION / ROADMAP HOLD":
         reasons.append(f"Maintainer deprecation/roadmap signal: {'; '.join(issue_deprecations[:2])}.")
+    if flagged_parent_epics and verdict != "CAUTION — PARENT EPIC HEALTH WARNING":
+        for pe in flagged_parent_epics[:2]:
+            pe_msgs = pe.warnings or pe.deprecation_signals or [f"state={pe.state}"]
+            reasons.append(f"Parent epic #{pe.number} warning: {'; '.join(pe_msgs[:2])}.")
     if issue_claims and verdict != "CAUTION — ACTIVE CLAIM / DISCUSSION":
         reasons.append(f"Active contributor claim: {'; '.join(issue_claims[:2])}.")
     if partially_addressed and verdict != "CAUTION — PARTIALLY ADDRESSED / CHECK SCOPE":
@@ -1840,6 +1945,7 @@ def run_preflight(
         external_references=external_refs,
         partially_addressed_by=partially_addressed,
         deprecation_signals=issue_deprecations,
+        parent_epics=parent_epics,
         mentioned_dirs=mentioned_dirs,
         missing_at_head=missing_at_head,
         subgraph=subgraph,

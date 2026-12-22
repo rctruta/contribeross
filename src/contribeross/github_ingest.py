@@ -21,6 +21,8 @@ from contribeross.claim_detector import (
     detect_deprecation_in_text,
     extract_claim_signals,
     extract_deprecation_signals,
+    extract_epic_health_signals,
+    extract_parent_epic_refs,
 )
 from contribeross.graph import ContriberossGraph, is_valid_repo_slug, normalize_repo_path
 from contribeross.local_scanner import (
@@ -448,8 +450,10 @@ class GitHubClient:
         return raw.decode("utf-8", errors="ignore")
 
 
-def _ingest_remote_governance(client: GitHubClient, repo: str, graph: ContriberossGraph) -> int:
-    """Fallback governance & CODEOWNERS fetch over GitHub API when no local repo is provided."""
+def _ingest_remote_governance_roles(client: GitHubClient, repo: str, graph: ContriberossGraph) -> int:
+    """Fetch remote governance docs (`GOVERNANCE.md`, `MAINTAINERS.md`, etc.) into `GOVERNS` edges."""
+    if not hasattr(client, "get_text_file"):
+        return 0
     roles_added = 0
     for gov_path in (
         "GOVERNANCE.md",
@@ -462,6 +466,12 @@ def _ingest_remote_governance(client: GitHubClient, repo: str, graph: Contribero
             for login, role, display_name in parse_governance_markdown(text):
                 graph.link_governs(login, repo, role, gov_path, display_name=display_name)
                 roles_added += 1
+    return roles_added
+
+
+def _ingest_remote_governance(client: GitHubClient, repo: str, graph: ContriberossGraph) -> int:
+    """Fallback governance & CODEOWNERS fetch over GitHub API when no local repo is provided."""
+    roles_added = _ingest_remote_governance_roles(client, repo, graph)
 
     # Fetch CODEOWNERS if present and link against already-known File nodes
     for co_path in (".github/CODEOWNERS", "CODEOWNERS"):
@@ -619,25 +629,70 @@ def ingest_repository(
                 if isinstance(item, dict) and "pull_request" not in item:
                     issues_by_num[num] = item
 
+        # Discover same-repo parent/epic issues referenced via `Part of #N` or GitHub Sub-Issues API
+        # and fetch missing parent epics so their staffing/priority/deprecation health is visible in preflight.
+        parent_epic_links: list[tuple[str, list[int]]] = []
+        ordered_parent_candidates: list[int] = []
+        seen_parent_candidates: set[int] = set()
+        # Prioritize explicitly requested target issues (`extra_issue_set`) before bulk-fetched issues
+        ordered_issue_nums = [n for n in issues_by_num if n in extra_issue_set] + [
+            n for n in issues_by_num if n not in extra_issue_set
+        ]
+        for num in ordered_issue_nums:
+            item = issues_by_num[num]
+            p_refs = extract_parent_epic_refs(
+                str(item.get("body") or ""),
+                repo,
+                parent_issue_url=str(item.get("parent_issue_url") or ""),
+                self_number=num,
+            )
+            if p_refs:
+                parent_epic_links.append((f"{repo}#{num}", p_refs))
+                for pnum in p_refs:
+                    if pnum not in seen_parent_candidates:
+                        seen_parent_candidates.add(pnum)
+                        ordered_parent_candidates.append(pnum)
+
+        parent_epic_set: set[int] = set(ordered_parent_candidates)
+        parent_fetches = 0
+        for pnum in ordered_parent_candidates:
+            if pnum in issues_by_num:
+                continue
+            if parent_fetches >= 10:
+                break
+            p_item = client.get_json(f"/repos/{repo}/issues/{pnum}")
+            parent_fetches += 1
+            if isinstance(p_item, dict) and "pull_request" not in p_item:
+                issues_by_num[pnum] = p_item
+
         issue_refs_pending: list[tuple[str, set[int]]] = []
         same_repo_timeline_refs: list[tuple[str, dict[str, Any]]] = []
         gov_rows = graph.execute(
             "MATCH (p:Person)-[:GOVERNS]->(:Repo {full_name: $repo}) RETURN p.login AS login",
             {"repo": repo},
         )
+        if not gov_rows and not is_delta and local_repo is None and not backfill_only and hasattr(client, "get_text_file"):
+            summary["remote_governance_roles"] = _ingest_remote_governance_roles(client, repo, graph)
+            gov_rows = graph.execute(
+                "MATCH (p:Person)-[:GOVERNS]->(:Repo {full_name: $repo}) RETURN p.login AS login",
+                {"repo": repo},
+            )
         gov_logins = {str(r["login"]).strip().lower() for r in gov_rows if r.get("login")}
         comment_fetches = 0
         timeline_fetches = 0
         for num, item in issues_by_num.items():
             body = str(item.get("body") or "")
+            title = str(item.get("title") or "")
             user = item.get("user") or {}
             author_login = str(user.get("login") or "")
+            author_assoc = str(item.get("author_association") or "")
             comment_count = int(item.get("comments") or 0)
             comment_texts: list[str] = []
             comments_list: list[dict[str, Any]] = []
             is_open_issue = str(item.get("state") or "").lower() == "open"
             should_fetch_comments = comment_count > 0 and (
                 num in extra_issue_set
+                or num in parent_epic_set
                 or (is_open_issue and comment_fetches < 15)
             )
             if should_fetch_comments:
@@ -648,6 +703,7 @@ def ingest_repository(
                     for cm in comments_list:
                         if cm.get("body"):
                             comment_texts.append(str(cm["body"]))
+            labels = [str(lbl.get("name", "")) for lbl in (item.get("labels") or []) if isinstance(lbl, dict)]
             claim_signals = extract_claim_signals(
                 comments_list,
                 issue_body=body,
@@ -657,9 +713,17 @@ def ingest_repository(
                 comments_list,
                 governance_logins=gov_logins,
             )
+            epic_health_signals = extract_epic_health_signals(
+                comments_list,
+                issue_body=body,
+                issue_title=title,
+                issue_labels=labels,
+                issue_author=author_login,
+                issue_author_association=author_assoc,
+                governance_logins=gov_logins,
+            )
             combined_text = "\n\n".join([body, *comment_texts]) if comment_texts else body
             mentioned_dirs = sorted(extract_mentioned_dirs(combined_text))
-            labels = [str(lbl.get("name", "")) for lbl in (item.get("labels") or []) if isinstance(lbl, dict)]
             assignees = [
                 str(a.get("login") or "")
                 for a in (item.get("assignees") or [])
@@ -668,7 +732,7 @@ def ingest_repository(
             graph.upsert_issue(
                 repo=repo,
                 number=num,
-                title=str(item.get("title") or ""),
+                title=title,
                 state=str(item.get("state") or "open"),
                 body=combined_text,
                 labels=labels,
@@ -676,11 +740,12 @@ def ingest_repository(
                 created_at=str(item.get("created_at") or ""),
                 updated_at=str(item.get("updated_at") or ""),
                 author=author_login,
-                author_association=str(item.get("author_association") or ""),
+                author_association=author_assoc,
                 assignees=assignees,
                 comment_count=comment_count,
                 claim_signals=claim_signals,
                 deprecation_signals=deprecation_signals,
+                epic_health_signals=epic_health_signals,
                 mentioned_dirs=mentioned_dirs,
             )
             issue_key = f"{repo}#{num}"
@@ -964,6 +1029,11 @@ def ingest_repository(
                 target_key = f"{repo}#{ref_num}"
                 if ref_num in all_issue_nums:
                     graph.link_issue_mentions_issue(issue_key, target_key)
+
+        for child_key, parent_nums in parent_epic_links:
+            for pnum in parent_nums:
+                if pnum in all_issue_nums:
+                    graph.link_issue_part_of(child_key, f"{repo}#{pnum}")
 
         for issue_key, xref in same_repo_timeline_refs:
             src_kind = str(xref.get("kind") or "")

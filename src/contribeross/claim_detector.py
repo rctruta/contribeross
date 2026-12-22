@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _CLAUSE_SPLIT_RE = re.compile(r"[\n.!?;]+")
@@ -599,6 +600,237 @@ def extract_deprecation_signals(
         if match is None or low_login in seen_authors:
             continue
         seen_authors.add(low_login)
+        role_label = assoc.lower() if assoc in _MAINTAINER_ASSOCIATIONS else "maintainer"
+        signals.append(f"@{login} ({role_label}): '{match.excerpt}'")
+    return signals
+
+
+# ---------------------------------------------------------------------------
+# Parent-Epic link extraction & staffing / priority health warnings (v0.3.8)
+# ---------------------------------------------------------------------------
+
+_PARENT_LEAD_RE = re.compile(
+    r"(?:part[ \t]+of|parent(?:[ \t]+issue)?|tracking(?:[ \t]+issue)?|epic|sub-?issue[ \t]+of|child[ \t]+of|tracked[ \t]+(?:in|by))"
+    r"(?:[ \t]*:[ \t]*|[ \t]+)(?:\[?#(\d{1,8})|(https://[^\s)>\]]+))",
+    re.IGNORECASE,
+)
+
+_TASK_CHECKLIST_RE = re.compile(r"^[ \t]*[-*][ \t]+\[[ xX]\][ \t]+#\d+", re.MULTILINE)
+
+_EPIC_STAFFING_PHRASES = (
+    "looking for a maintainer",
+    "looking for maintainers",
+    "looking for a reviewer",
+    "looking for reviewers",
+    "looking for an owner",
+    "looking for someone to maintain",
+    "looking for someone to review",
+    "needs a maintainer",
+    "need a maintainer",
+    "needs maintainers",
+    "needs a reviewer",
+    "need a reviewer",
+    "seeking a maintainer",
+    "seeking maintainers",
+    "seeking a reviewer",
+    "no active maintainer",
+    "without a maintainer",
+    "lacks a maintainer",
+    "lacking a maintainer",
+    "unmaintained",
+    "no bandwidth to review",
+    "limited reviewer bandwidth",
+    "not enough reviewer bandwidth",
+    "don't have bandwidth",
+    "do not have bandwidth",
+)
+
+_EPIC_INVESTMENT_HOLD_PHRASES = (
+    "should not invest",
+    "shouldn't invest",
+    "don't think we should invest",
+    "do not think we should invest",
+    "not worth investing",
+    "hesitant to invest",
+    "avoid investing",
+    "low priority",
+    "not a priority",
+    "deprioritized",
+    "de-prioritized",
+    "paused for now",
+    "on hold",
+    "frozen for now",
+    "unlikely to review",
+    "unlikely to be reviewed",
+)
+
+_EPIC_HEALTH_GUARD_PHRASES = (
+    "actively maintained",
+    "no longer on hold",
+    "not on hold",
+    "not low priority",
+    "high priority",
+    "top priority",
+    "well maintained",
+)
+
+_MAINTAINER_ROLE_TOKENS = frozenset(
+    {"maintainer", "maintainers", "maintiner", "maintiners", "reviewer", "reviewers", "owner", "owners"}
+)
+
+
+def _parse_same_repo_issue_url(url: str, repo: str) -> int | None:
+    """Strictly parse a GitHub web or API issue URL belonging to `repo` using `urlparse`."""
+    cleaned = url.strip().rstrip(".,;:!?")
+    if not cleaned or "/" not in repo:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https":
+        return None
+    host = (parsed.hostname or "").lower()
+    parts = [seg for seg in parsed.path.split("/") if seg]
+    want_owner, want_repo = repo.strip().lower().split("/", 1)
+    if host == "github.com":
+        if len(parts) >= 4 and parts[0].lower() == want_owner and parts[1].lower() == want_repo and parts[2] == "issues" and parts[3].isdigit():
+            return int(parts[3])
+    elif host == "api.github.com":
+        if (
+            len(parts) >= 5
+            and parts[0] == "repos"
+            and parts[1].lower() == want_owner
+            and parts[2].lower() == want_repo
+            and parts[3] == "issues"
+            and parts[4].isdigit()
+        ):
+            return int(parts[4])
+    return None
+
+
+def extract_parent_epic_refs(
+    body: str,
+    repo: str,
+    *,
+    parent_issue_url: str = "",
+    self_number: int | None = None,
+    max_refs: int = 5,
+) -> list[int]:
+    """Extract same-repo parent/epic issue numbers from `parent_issue_url` and issue body text."""
+    refs: list[int] = []
+    seen: set[int] = set()
+
+    def _add(num: int | None) -> None:
+        if num is None or num <= 0 or num == self_number or num in seen:
+            return
+        if len(refs) < max_refs:
+            seen.add(num)
+            refs.append(num)
+
+    if parent_issue_url:
+        _add(_parse_same_repo_issue_url(parent_issue_url, repo))
+
+    cleaned_body = _FENCED_CODE_RE.sub(" ", body or "")
+    for match in _PARENT_LEAD_RE.finditer(cleaned_body):
+        num_str, url_str = match.group(1), match.group(2)
+        if num_str:
+            _add(int(num_str))
+        elif url_str:
+            _add(_parse_same_repo_issue_url(url_str, repo))
+
+    return refs
+
+
+@dataclass(frozen=True)
+class EpicHealthMatch:
+    kind: str  # "unmaintained_staffing" | "low_priority_hold" | "deprecation" | "roadmap_hold"
+    excerpt: str
+
+
+def detect_epic_health_warning(text: str) -> EpicHealthMatch | None:
+    """Detect staffing, reviewer-bandwidth, priority-hold, or deprecation warnings on an epic."""
+    dep = detect_deprecation_in_text(text)
+    if dep is not None:
+        return EpicHealthMatch(kind=dep.kind, excerpt=dep.excerpt)
+
+    cleaned_body = _strip_markdown_noise(text)
+    if not cleaned_body:
+        return None
+
+    for raw_clause in _CLAUSE_SPLIT_RE.split(cleaned_body):
+        norm, tokens = _normalize_clause(raw_clause)
+        if not norm or not tokens or len(tokens) > 55:
+            continue
+        if any(norm.startswith(prefix) for prefix in _INQUIRY_STARTS):
+            continue
+        if any(guard in norm for guard in _EPIC_HEALTH_GUARD_PHRASES):
+            continue
+        if ("have a maintainer" in norm or "has a maintainer" in norm) and "unless" not in norm:
+            continue
+        if any(phrase in norm for phrase in _EPIC_STAFFING_PHRASES):
+            return EpicHealthMatch(kind="unmaintained_staffing", excerpt=_format_excerpt(raw_clause, max_len=100))
+        if any(phrase in norm for phrase in _EPIC_INVESTMENT_HOLD_PHRASES):
+            return EpicHealthMatch(kind="low_priority_hold", excerpt=_format_excerpt(raw_clause, max_len=100))
+        tok_set = set(tokens)
+        if (tok_set & {"looking", "seeking", "need", "needs"}) and (tok_set & _MAINTAINER_ROLE_TOKENS):
+            return EpicHealthMatch(kind="unmaintained_staffing", excerpt=_format_excerpt(raw_clause, max_len=100))
+        if (tok_set & {"invest", "investing"}) and (
+            "unless" in tok_set or "not" in tok_set or "don't" in norm or "shouldn't" in norm
+        ) and (tok_set & (_MAINTAINER_ROLE_TOKENS | {"time", "bandwidth"})):
+            return EpicHealthMatch(kind="low_priority_hold", excerpt=_format_excerpt(raw_clause, max_len=100))
+    return None
+
+
+def extract_epic_health_signals(
+    comments: list[dict[str, Any]],
+    *,
+    issue_body: str = "",
+    issue_title: str = "",
+    issue_labels: list[str] | None = None,
+    issue_author: str = "",
+    issue_author_association: str = "",
+    governance_logins: set[str] | frozenset[str] | None = None,
+    max_signals: int = 4,
+) -> list[str]:
+    """Extract staffing, priority-hold, or deprecation warnings from an epic body and maintainer comments."""
+    gov_low = {g.strip().lower() for g in (governance_logins or set()) if g and g.strip()}
+    signals: list[str] = []
+    seen_sources: set[str] = set()
+
+    labels_low = {str(lbl).strip().lower() for lbl in (issue_labels or []) if str(lbl).strip()}
+    title_low = issue_title.strip().lower()
+    author_clean = issue_author.strip().lstrip("@")
+    author_assoc = issue_author_association.strip().upper()
+    is_body_author_maintainer = author_assoc in _MAINTAINER_ASSOCIATIONS or author_clean.lower() in gov_low
+    looks_like_epic = bool(
+        ("epic" in labels_low)
+        or ("tracking" in labels_low)
+        or title_low.startswith(("[epic]", "epic:", "[tracking]", "tracking:"))
+        or _TASK_CHECKLIST_RE.search(issue_body or "")
+    )
+    if issue_body and (is_body_author_maintainer or looks_like_epic):
+        body_match = detect_epic_health_warning(issue_body)
+        if body_match is not None:
+            who = f"@{author_clean}" if author_clean else "epic body"
+            signals.append(f"{who} (epic body): '{body_match.excerpt}'")
+            seen_sources.add("__body__")
+
+    for cm in comments:
+        if len(signals) >= max_signals:
+            break
+        if not isinstance(cm, dict):
+            continue
+        user = cm.get("user") or {}
+        login = str(user.get("login") or "").strip()
+        low_login = login.lower()
+        if not login or low_login.endswith("[bot]") or low_login.endswith("-bot"):
+            continue
+        assoc = str(cm.get("author_association") or "").strip().upper()
+        is_maintainer = assoc in _MAINTAINER_ASSOCIATIONS or low_login in gov_low
+        if not is_maintainer:
+            continue
+        match = detect_epic_health_warning(str(cm.get("body") or ""))
+        if match is None or low_login in seen_sources:
+            continue
+        seen_sources.add(low_login)
         role_label = assoc.lower() if assoc in _MAINTAINER_ASSOCIATIONS else "maintainer"
         signals.append(f"@{login} ({role_label}): '{match.excerpt}'")
     return signals

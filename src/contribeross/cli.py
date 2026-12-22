@@ -229,6 +229,24 @@ def _render_report_terminal(report: PreflightReport) -> None:
             )
         console.print(tp)
 
+    if report.parent_epics:
+        tepic = Table(title="3d. Parent Epic Health")
+        tepic.add_column("Epic", style="bold yellow", no_wrap=True)
+        tepic.add_column("State", no_wrap=True)
+        tepic.add_column("Title", overflow="fold", min_width=18, ratio=2)
+        tepic.add_column("Health / Staffing Signals", overflow="fold", min_width=24, ratio=3)
+        for pe in report.parent_epics[:5]:
+            all_msgs = pe.warnings or pe.deprecation_signals
+            health_txt = "; ".join(all_msgs[:2]) if all_msgs else "No staffing/priority warnings detected"
+            health_style = "yellow" if all_msgs else "green"
+            tepic.add_row(
+                f"#{pe.number}",
+                escape_markup(pe.state),
+                escape_markup(pe.title[:80]),
+                f"[{health_style}]{escape_markup(health_txt)}[/{health_style}]",
+            )
+        console.print(tepic)
+
     # 4. Lineage paths
     if report.lineage_paths:
         t = Table(title="4. Relate SHORTEST 1 Graph Lineage")
@@ -302,6 +320,13 @@ def _render_preflight_markdown(report: PreflightReport) -> str:
         lines.extend(["", "#### Maintainer Deprecation / Roadmap Signals"])
         for sig in report.deprecation_signals[:5]:
             lines.append(f"- {_md_escape_cell(sig)}")
+    if report.parent_epics:
+        lines.extend(["", "#### Parent Epic Health"])
+        for pe in report.parent_epics[:5]:
+            pe_link = f"[`#{pe.number}`]({pe.url})" if pe.url else f"`#{pe.number}`"
+            all_msgs = pe.warnings or pe.deprecation_signals
+            detail = "; ".join(all_msgs[:2]) if all_msgs else "no staffing/priority warnings detected"
+            lines.append(f"- {pe_link} (`{pe.state}`) — {_md_escape_cell(pe.title[:80])}: {_md_escape_cell(detail)}")
     if report.missing_at_head:
         lines.extend(["", "#### Missing / Deleted Paths at HEAD"])
         for m in report.missing_at_head[:8]:
