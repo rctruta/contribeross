@@ -352,6 +352,35 @@ def build_preflight_handoff(
             hidden = " (HIDDEN GOVERNANCE ROLE)" if r.hidden_governance_role else ""
             lines.append(f"- `{sanitize_untrusted_md(r.login, max_len=60)}`{role}{hidden} — {r.prs_reviewed} PRs reviewed")
 
+    if rep.partially_addressed_by:
+        lines.append("")
+        lines.append(f"## Partially Addressed by Merged Same-Repo PRs ({len(rep.partially_addressed_by)})")
+        for p in rep.partially_addressed_by[:8]:
+            p_link = _safe_md_link(f"#{int(p['number'])}", str(p.get("url") or ""), max_len=40)
+            p_title = sanitize_untrusted_md(str(p.get("title") or ""), max_len=140)
+            lines.append(f"- **{p_link}** (`merged`): {p_title}")
+
+    if rep.deprecation_signals:
+        lines.append("")
+        lines.append("## Maintainer Deprecation / Roadmap Signals")
+        for sig in rep.deprecation_signals[:5]:
+            lines.append(f"- {sanitize_untrusted_md(sig, max_len=180)}")
+
+    if rep.missing_at_head:
+        lines.append("")
+        lines.append(f"## Missing / Deleted Paths at HEAD ({len(rep.missing_at_head)})")
+        for m in rep.missing_at_head[:10]:
+            m_path = sanitize_untrusted_md(str(m.get("path") or ""), max_len=140)
+            m_kind = sanitize_untrusted_md(str(m.get("kind") or "file"), max_len=16)
+            tag = "DELETED AFTER ISSUE OPENED" if m.get("deleted_after_issue") else "missing at HEAD"
+            commit_note = (
+                f" (`{sanitize_untrusted_md(str(m['deletion_commit']), max_len=20)}`: "
+                f"{sanitize_untrusted_md(str(m.get('deletion_subject') or ''), max_len=100)})"
+                if m.get("deletion_commit")
+                else ""
+            )
+            lines.append(f"- **`{m_path}`** (`{m_kind}`) — {tag}{commit_note}")
+
     if rep.external_references:
         lines.append("")
         lines.append(f"## Cross-Repo References (GitHub Timeline, {len(rep.external_references)})")

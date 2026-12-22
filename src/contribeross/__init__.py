@@ -1,3 +1,3 @@
 """contribeross — Embedded graph preflight for open-source contributors, powered by Relate by Neo4j."""
 
-__version__ = "0.3.6"
+__version__ = "0.3.7"
