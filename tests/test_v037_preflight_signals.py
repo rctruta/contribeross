@@ -91,7 +91,8 @@ def test_extract_mentioned_dirs_handles_globs_and_rejects_noise() -> None:
     assert "true/false" not in dirs
     assert "yes/no" not in dirs
     assert "src/lib.rs" not in dirs
-    assert not any("github.com" in d for d in dirs)
+    assert "apache/datafusion/pull" not in dirs
+    assert not any(d.startswith("http") for d in dirs)
 
 
 def test_same_repo_timeline_open_pr_and_merged_pr_ingestion(monkeypatch: Any) -> None:

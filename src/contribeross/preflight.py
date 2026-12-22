@@ -1441,6 +1441,33 @@ def _detect_local_origin_slug(repo_root: str) -> str:
     return m.group(1) if m else ""
 
 
+def _list_head_paths(repo_root: str) -> tuple[set[str], set[str]] | None:
+    """Return (tracked_files, tracked_dirs) at git HEAD via `git ls-tree`, or None on failure."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_root, "ls-tree", "-r", "--name-only", "-z", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    head_files: set[str] = set()
+    head_dirs: set[str] = set()
+    for raw_entry in (proc.stdout or "").split("\0"):
+        entry = normalize_repo_path(raw_entry).rstrip("/")
+        if not entry:
+            continue
+        head_files.add(entry)
+        parts = entry.split("/")
+        for i in range(1, len(parts)):
+            head_dirs.add("/".join(parts[:i]))
+    return head_files, head_dirs
+
+
 def check_paths_at_head(
     repo_dir: str | Path | None,
     target_files: list[str],
@@ -1449,11 +1476,11 @@ def check_paths_at_head(
     issue_created_at: str = "",
     expected_repo: str = "",
 ) -> tuple[dict[str, bool], list[dict[str, Any]]]:
-    """Verify whether referenced files and directories still exist at HEAD in a local git checkout.
+    """Verify whether referenced files and directories exist at git HEAD in a local checkout.
 
-    Skips verification if `repo_dir` has a git `origin` remote pointing to a different repository
-    than `expected_repo`, preventing false missing-at-HEAD alerts when checking another repo from
-    an unrelated working directory.
+    Uses `git ls-tree -r --name-only -z HEAD` (no direct filesystem access with untrusted paths)
+    and skips verification when `repo_dir`'s git `origin` remote points to a different repository
+    than `expected_repo`.
     """
     if not repo_dir:
         return {}, []
@@ -1465,6 +1492,10 @@ def check_paths_at_head(
         origin_slug = _detect_local_origin_slug(root_real)
         if origin_slug and origin_slug.lower() != expected_repo.strip().lower():
             return {}, []
+    head_index = _list_head_paths(root_real)
+    if head_index is None:
+        return {}, []
+    head_files, head_dirs = head_index
     issue_ts = normalize_iso_utc(issue_created_at)
 
     existence_map: dict[str, bool] = {}
@@ -1473,15 +1504,9 @@ def check_paths_at_head(
 
     def _inspect_one(raw_path: str, kind: str) -> None:
         rel = normalize_repo_path(raw_path).rstrip("/")
-        if not rel or rel.startswith(".."):
+        if not rel or rel.startswith(("..", "/")) or "/../" in f"/{rel}/":
             return
-        full = os.path.realpath(os.path.join(root_real, rel))
-        try:
-            if os.path.commonpath([root_real, full]) != root_real:
-                return
-        except ValueError:
-            return
-        exists = os.path.exists(full)
+        exists = (rel in head_files) if kind == "file" else (rel in head_dirs)
         if kind == "file":
             existence_map[rel] = exists
         if exists or rel in seen_missing:
