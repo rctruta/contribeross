@@ -272,6 +272,7 @@ class ContributorReport(BaseModel):
     elapsed_ms: float = 0.0
     authored_prs: list[ContributorPR] = Field(default_factory=list)
     authored_issues: list[dict[str, Any]] = Field(default_factory=list)
+    authored_issues_total: int = 0
     reviewed_prs: list[dict[str, Any]] = Field(default_factory=list)
     adjacent_open_issues: list[dict[str, Any]] = Field(default_factory=list)
     subgraph: SubgraphPayload = Field(default_factory=SubgraphPayload)
@@ -2102,14 +2103,25 @@ def contributor_profile(graph: ContriberossGraph, login: str) -> ContributorRepo
         {"login": norm_login},
     )
     if not person_rows:
-        return ContributorReport(
-            repo=repo,
-            login=norm_login,
-            found=False,
-            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        fallback_issue_authors = graph.execute(
+            """
+            MATCH (i:Issue)
+            WHERE toLower(coalesce(i.author, '')) = toLower($login)
+            RETURN i.author AS login
+            LIMIT 1
+            """,
+            {"login": norm_login},
         )
-
-    prow = person_rows[0]
+        if not fallback_issue_authors:
+            return ContributorReport(
+                repo=repo,
+                login=norm_login,
+                found=False,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+        prow = {"login": str(fallback_issue_authors[0]["login"]), "name": "", "assoc": "", "gov_role": ""}
+    else:
+        prow = person_rows[0]
     exact_login = str(prow["login"])
     gov_role = str(prow["gov_role"] or "")
     assoc = str(prow["assoc"] or "")
@@ -2306,16 +2318,47 @@ def contributor_profile(graph: ContriberossGraph, login: str) -> ContributorRepo
                 add_node(fid, "File", fp)
                 add_edge(cid, fid, "TOUCHES")
 
-    issue_rows = graph.execute(
+    edge_issue_rows = graph.execute(
         """
         MATCH (u:Person {login: $login})-[:AUTHORED]->(i:Issue)
-        RETURN i.number AS number, i.key AS key, i.title AS title, i.state AS state, coalesce(i.url, '') AS url
-        ORDER BY i.number DESC
-        LIMIT 15
+        RETURN i.number AS number, i.key AS key, i.title AS title, i.state AS state,
+               coalesce(i.url, '') AS url, coalesce(i.labels, []) AS labels,
+               coalesce(i.created_at, '') AS created_at
+        ORDER BY CASE WHEN i.state = 'open' THEN 0 ELSE 1 END, i.number DESC
         """,
         {"login": exact_login},
     )
-    for ir in issue_rows:
+    prop_issue_rows = graph.execute(
+        """
+        MATCH (i:Issue)
+        WHERE toLower(coalesce(i.author, '')) = toLower($login)
+        RETURN i.number AS number, i.key AS key, i.title AS title, i.state AS state,
+               coalesce(i.url, '') AS url, coalesce(i.labels, []) AS labels,
+               coalesce(i.created_at, '') AS created_at
+        ORDER BY CASE WHEN i.state = 'open' THEN 0 ELSE 1 END, i.number DESC
+        """,
+        {"login": exact_login},
+    )
+    merged_issues_by_num: dict[int, dict[str, Any]] = {}
+    for ir in (*edge_issue_rows, *prop_issue_rows):
+        inum = int(ir["number"])
+        if inum not in merged_issues_by_num:
+            merged_issues_by_num[inum] = {
+                "number": inum,
+                "key": str(ir["key"]),
+                "title": str(ir["title"]),
+                "state": str(ir["state"]),
+                "url": str(ir["url"] or ""),
+                "labels": [str(lbl) for lbl in (ir.get("labels") or []) if lbl],
+                "created_at": str(ir.get("created_at") or ""),
+            }
+    all_issue_rows = sorted(
+        merged_issues_by_num.values(),
+        key=lambda r: (0 if r["state"] == "open" else 1, -int(r["number"])),
+    )
+    authored_issues_total = len(all_issue_rows)
+    issue_rows = all_issue_rows[:50]
+    for ir in issue_rows[:15]:
         iid = f"Issue:{ir['key']}"
         add_node(iid, "Issue", f"#{ir['number']}: {ir['title']}", state=ir["state"], url=ir["url"])
         add_edge(me_id, iid, "AUTHORED")
@@ -2407,6 +2450,7 @@ def contributor_profile(graph: ContriberossGraph, login: str) -> ContributorRepo
         elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         authored_prs=authored_prs,
         authored_issues=issue_rows,
+        authored_issues_total=authored_issues_total,
         reviewed_prs=reviewed_rows,
         adjacent_open_issues=adj_rows,
         subgraph=SubgraphPayload(nodes=list(nodes_map.values()), edges=edges),

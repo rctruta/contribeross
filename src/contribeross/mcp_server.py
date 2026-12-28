@@ -192,7 +192,7 @@ def create_mcp_server(default_db: str | None = None) -> FastMCP:
         login: str,
         db_path: str | None = None,
     ) -> dict[str, Any]:
-        """Inspect a contributor's PRs, live conflict radar on open PRs, reviewers, and adjacent open issues."""
+        """Inspect a contributor's authored PRs, authored issues (with total count), conflict radar, reviewers, and adjacent open issues."""
         path = _db(db_path)
         with ContriberossGraph(path, read_only=True) as g:
             return {

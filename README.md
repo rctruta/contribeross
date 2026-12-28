@@ -67,7 +67,7 @@ permissions:
   issues: read
 jobs:
   digest:
-    uses: rctruta/contribeross/.github/workflows/reusable-morning-digest.yml@v0.3.6
+    uses: rctruta/contribeross/.github/workflows/reusable-morning-digest.yml@v0.3.9
 ```
 
 - **Full automation guide (Morning Digest, automatic PR Conflict & Post-Merge Impact Check, and local `pre-push` git hook):** [`docs/GITHUB_ACTIONS.md`](docs/GITHUB_ACTIONS.md)

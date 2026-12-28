@@ -185,7 +185,9 @@ class ContriberossGraph:
             "CREATE INDEX repo_name IF NOT EXISTS FOR (r:Repo) ON (r.full_name)",
             "CREATE INDEX person_login IF NOT EXISTS FOR (p:Person) ON (p.login)",
             "CREATE INDEX issue_key IF NOT EXISTS FOR (i:Issue) ON (i.key)",
+            "CREATE INDEX issue_author IF NOT EXISTS FOR (i:Issue) ON (i.author)",
             "CREATE INDEX pr_key IF NOT EXISTS FOR (p:PullRequest) ON (p.key)",
+            "CREATE INDEX pr_author IF NOT EXISTS FOR (p:PullRequest) ON (p.author)",
             "CREATE INDEX file_path IF NOT EXISTS FOR (f:File) ON (f.path)",
             "CREATE INDEX workflow_name IF NOT EXISTS FOR (w:Workflow) ON (w.name)",
             "CREATE INDEX finding_key IF NOT EXISTS FOR (sf:SecurityFinding) ON (sf.key)",
@@ -388,6 +390,7 @@ class ContriberossGraph:
         mentioned_dirs: list[str] | None = None,
     ) -> None:
         key = f"{repo}#{number}"
+        author_clean = author.strip().lstrip("@")
         label_list = labels or []
         assignee_list = [str(a).strip().lstrip("@") for a in (assignees or []) if str(a).strip()]
         claim_list = [str(c).strip() for c in (claim_signals or []) if str(c).strip()][:5]
@@ -407,6 +410,7 @@ class ContriberossGraph:
                 i.number = $number,
                 i.title = $title,
                 i.state = $state,
+                i.author = CASE WHEN $author <> '' THEN $author ELSE coalesce(i.author, '') END,
                 i.labels = $labels,
                 i.url = $url,
                 i.created_at = $created_at,
@@ -426,6 +430,7 @@ class ContriberossGraph:
                 "number": int(number),
                 "title": title,
                 "state": state.lower(),
+                "author": author_clean,
                 "labels": label_list,
                 "url": safe_url,
                 "created_at": created_at,
@@ -441,14 +446,14 @@ class ContriberossGraph:
                 "dim": EMBEDDING_DIM,
             },
         )
-        if author:
-            self.upsert_person(author, github_association=author_association)
+        if author_clean:
+            self.upsert_person(author_clean, github_association=author_association)
             self._db.execute(
                 """
                 MATCH (p:Person {login: $login}), (i:Issue {key: $key})
                 MERGE (p)-[:AUTHORED]->(i)
                 """,
-                {"login": author.strip().lstrip("@"), "key": key},
+                {"login": author_clean, "key": key},
             )
 
     def upsert_pr(
@@ -471,6 +476,7 @@ class ContriberossGraph:
         files: list[str] | None = None,
     ) -> None:
         key = f"{repo}#{number}"
+        author_clean = author.strip().lstrip("@")
         label_list = labels or []
         file_list = [normalize_repo_path(f) for f in (files or []) if normalize_repo_path(f)]
         norm_state = "merged" if merged_at else state.lower()
@@ -488,6 +494,7 @@ class ContriberossGraph:
                 p.number = $number,
                 p.title = $title,
                 p.state = $state,
+                p.author = CASE WHEN $author <> '' THEN $author ELSE coalesce(p.author, '') END,
                 p.draft = $draft,
                 p.base_ref = $base_ref,
                 p.head_ref = $head_ref,
@@ -505,6 +512,7 @@ class ContriberossGraph:
                 "number": int(number),
                 "title": title,
                 "state": norm_state,
+                "author": author_clean,
                 "draft": bool(draft),
                 "base_ref": base_ref.strip(),
                 "head_ref": head_ref.strip(),
@@ -518,14 +526,14 @@ class ContriberossGraph:
                 "dim": EMBEDDING_DIM,
             },
         )
-        if author:
-            self.upsert_person(author, github_association=author_association)
+        if author_clean:
+            self.upsert_person(author_clean, github_association=author_association)
             self._db.execute(
                 """
                 MATCH (u:Person {login: $login}), (p:PullRequest {key: $key})
                 MERGE (u)-[:AUTHORED]->(p)
                 """,
-                {"login": author.strip().lstrip("@"), "key": key},
+                {"login": author_clean, "key": key},
             )
         for path in file_list:
             self.link_pr_touches(key, path)
