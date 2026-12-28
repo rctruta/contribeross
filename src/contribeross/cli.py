@@ -644,11 +644,12 @@ def _cmd_contributor(args: argparse.Namespace) -> int:
         console.print(f"[yellow]Contributor @{report.login} not found in {db_path}.[/yellow]")
         return 1
     role_str = f" [{report.governance_role}]" if report.governance_role else ""
+    authored_issue_total = report.authored_issues_total or len(report.authored_issues)
     console.print(
         Panel(
-            f"[bold]@{report.login}[/bold]{role_str} on [cyan]{report.repo}[/cyan] ({report.elapsed_ms} ms)\n"
-            f"Authored PRs: {len(report.authored_prs)} | Reviewed PRs: {len(report.reviewed_prs)} | "
-            f"Adjacent open issues: {len(report.adjacent_open_issues)}",
+            f"[bold]@{escape_markup(report.login)}[/bold]{escape_markup(role_str)} on [cyan]{escape_markup(report.repo)}[/cyan] ({report.elapsed_ms} ms)\n"
+            f"Authored PRs: {len(report.authored_prs)} | Authored issues: {authored_issue_total} | "
+            f"Reviewed PRs: {len(report.reviewed_prs)} | Adjacent open issues: {len(report.adjacent_open_issues)}",
             title="Contributor Ego-Graph",
             border_style="cyan",
         )
@@ -667,8 +668,31 @@ def _cmd_contributor(args: argparse.Namespace) -> int:
                 else "-"
             )
             rev_str = ", ".join(f"@{r['login']}" for r in pr.reviewers[:3]) or "-"
-            t.add_row(f"#{pr.number}", pr.state, pr.title[:48], conf_str, rev_str)
+            t.add_row(f"#{pr.number}", pr.state, escape_markup(pr.title[:48]), conf_str, escape_markup(rev_str))
         console.print(t)
+    if report.authored_issues:
+        showing_note = (
+            f" (showing {len(report.authored_issues)} of {authored_issue_total})"
+            if authored_issue_total > len(report.authored_issues)
+            else ""
+        )
+        ti = Table(title=f"Authored Issues by @{report.login}{showing_note}")
+        ti.add_column("Issue", style="bold")
+        ti.add_column("State")
+        ti.add_column("Title")
+        ti.add_column("Labels")
+        ti.add_column("Created")
+        for iss in report.authored_issues:
+            labels_str = ", ".join(str(lbl) for lbl in (iss.get("labels") or [])[:3]) or "-"
+            created_str = str(iss.get("created_at") or "")[:10] or "-"
+            ti.add_row(
+                f"#{int(iss['number'])}",
+                escape_markup(str(iss.get("state") or "")),
+                escape_markup(str(iss.get("title") or "")[:56]),
+                escape_markup(labels_str),
+                escape_markup(created_str),
+            )
+        console.print(ti)
     return 0
 
 
