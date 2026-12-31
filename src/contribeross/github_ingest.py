@@ -272,12 +272,36 @@ def resolve_github_token(explicit_token: str | None = None) -> str:
     return ""
 
 
-def extract_issue_refs(text: str) -> tuple[set[int], set[int]]:
-    """Return (closed_issue_numbers, mentioned_numbers) from PR/issue body text."""
+_URL_TOKEN_RE = re.compile(r"""https?://[^\s<>"'`\)\]]+""", re.IGNORECASE)
+
+
+def extract_issue_refs(text: str, *, repo: str | None = None) -> tuple[set[int], set[int]]:
+    """Return (closed_issue_numbers, mentioned_numbers) from PR/issue body or comment text.
+
+    When ``repo`` (``owner/repo``) is provided, also extracts same-repo GitHub issue/PR URLs
+    using strict ``urllib.parse.urlparse`` host validation.
+    """
     if not text:
         return set(), set()
     closed = {int(m) for m in _CLOSES_RE.findall(text)}
-    mentioned = {int(m) for m in _MENTION_NUM_RE.findall(text)} - closed
+    mentioned = {int(m) for m in _MENTION_NUM_RE.findall(text)}
+    if repo and is_valid_repo_slug(repo):
+        target_owner, target_name = repo.lower().split("/", 1)
+        for raw_url in _URL_TOKEN_RE.findall(text):
+            cleaned_url = raw_url.rstrip(".,;:!?")
+            parsed = urlparse(cleaned_url)
+            if parsed.scheme not in ("https", "http") or (parsed.hostname or "").lower() != "github.com":
+                continue
+            parts = [p for p in parsed.path.split("/") if p]
+            if (
+                len(parts) >= 4
+                and parts[0].lower() == target_owner
+                and parts[1].lower() == target_name
+                and parts[2].lower() in ("issues", "pull")
+                and parts[3].isdigit()
+            ):
+                mentioned.add(int(parts[3]))
+    mentioned -= closed
     return closed, mentioned
 
 
@@ -749,7 +773,7 @@ def ingest_repository(
                 mentioned_dirs=mentioned_dirs,
             )
             issue_key = f"{repo}#{num}"
-            closed_refs, mention_refs = extract_issue_refs(combined_text)
+            closed_refs, mention_refs = extract_issue_refs(combined_text, repo=repo)
             issue_refs_pending.append((issue_key, (closed_refs | mention_refs) - {num}))
             for fp in extract_mentioned_files(combined_text):
                 lang, cat = classify_file(fp)
@@ -1017,7 +1041,7 @@ def ingest_repository(
                         )
                         summary["reviews"] += 1
 
-            closed_refs, mention_refs = extract_issue_refs(body)
+            closed_refs, mention_refs = extract_issue_refs(body, repo=repo)
             pr_refs_pending.append((pr_key, closed_refs, mention_refs))
             summary["prs"] += 1
 
@@ -1029,6 +1053,8 @@ def ingest_repository(
                 target_key = f"{repo}#{ref_num}"
                 if ref_num in all_issue_nums:
                     graph.link_issue_mentions_issue(issue_key, target_key)
+                elif ref_num in all_pr_nums:
+                    graph.link_issue_mentions_pr(issue_key, target_key)
 
         for child_key, parent_nums in parent_epic_links:
             for pnum in parent_nums:

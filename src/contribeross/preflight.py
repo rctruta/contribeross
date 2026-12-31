@@ -693,7 +693,29 @@ def check_collisions(
             """,
             {"inum": int(issue_number)},
         )
-        for row in linked_rows:
+        comment_linked_rows = graph.execute(
+            """
+            MATCH (i:Issue {number: $inum})-[r:MENTIONS]->(p:PullRequest)
+            WHERE p.state = 'open'
+            OPTIONAL MATCH (u:Person)-[:AUTHORED]->(p)
+            OPTIONAL MATCH (:Person)-[rev:REVIEWED]->(p)
+            OPTIONAL MATCH (p)-[t:TOUCHES]->(f:File)
+            RETURN p.key AS key, p.number AS number, p.title AS title, p.state AS state,
+                   coalesce(p.draft, false) AS draft,
+                   coalesce(p.updated_at, '') AS updated_at,
+                   coalesce(p.url, '') AS url, coalesce(u.login, '') AS author,
+                   collect(DISTINCT type(r)) AS rel_types,
+                   collect(DISTINCT rev.state) AS rev_states,
+                   collect(DISTINCT {path: f.path, additions: coalesce(t.additions, 0), deletions: coalesce(t.deletions, 0), other_hunks: coalesce(t.hunks, [])}) AS overlap_details
+            ORDER BY p.number DESC
+            LIMIT 15
+            """,
+            {"inum": int(issue_number)},
+        )
+        for row, direction in [
+            *((r, "pr_to_issue") for r in linked_rows),
+            *((r, "issue_to_pr") for r in comment_linked_rows),
+        ]:
             pr_num = int(row["number"])
             if exclude_pr is not None and pr_num == exclude_pr:
                 continue
@@ -720,6 +742,11 @@ def check_collisions(
             )
             pr_url = str(row["url"] or "")
             rel_lbl = "/".join(sorted({str(rt) for rt in (row["rel_types"] or []) if rt})) or "MENTIONS"
+            ev_msg = (
+                f"Open PR #{pr_num} directly references #{issue_number} ({rel_lbl})"
+                if direction == "pr_to_issue"
+                else f"Issue #{issue_number} body/comments directly reference open PR #{pr_num} ({rel_lbl})"
+            )
             hits.append(
                 CollisionHit(
                     kind="open_pr_issue_link",
@@ -737,7 +764,7 @@ def check_collisions(
                     diff_command=diff_cmd,
                     pr_comment_template=comment,
                     overlap_details=details,
-                    evidence=[f"Open PR #{pr_num} directly references #{issue_number} ({rel_lbl})"],
+                    evidence=[ev_msg],
                     score=1.0 if not is_draft else 0.9,
                 )
             )
@@ -1299,6 +1326,14 @@ def trace_lineage(
                 add_node(i_id, "Issue", f"#{row['n']}: {row['t']}")
                 add_edge(n_id, i_id, str(row["rt"]))
                 linked = True
+            for row in graph.execute(
+                "MATCH (i:Issue)-[r:MENTIONS]->(p:PullRequest {key: $k}) RETURN i.key AS ik, i.number AS n, i.title AS t, type(r) AS rt",
+                {"k": hit.key},
+            ):
+                i_id = f"Issue:{row['ik']}"
+                add_node(i_id, "Issue", f"#{row['n']}: {row['t']}")
+                add_edge(i_id, n_id, str(row["rt"]))
+                linked = True
             if not linked and focus_id and focus_id != n_id:
                 add_edge(n_id, focus_id, "SIMILAR_TO")
 
@@ -1404,12 +1439,18 @@ def find_partially_addressed_by(
             merged_at: coalesce(p1.merged_at, ''), actor: coalesce(pa.actor, '')
         }) AS explicit_prs
         OPTIONAL MATCH (p2:PullRequest {state: 'merged'})-[:CLOSES|MENTIONS]->(i)
-        WITH explicit_prs, collect(DISTINCT {
+        WITH i, explicit_prs, collect(DISTINCT {
             key: p2.key, number: p2.number, title: coalesce(p2.title, ''),
             state: 'merged', url: coalesce(p2.url, ''),
             merged_at: coalesce(p2.merged_at, ''), actor: ''
         }) AS linked_prs
-        RETURN explicit_prs, linked_prs
+        OPTIONAL MATCH (i)-[:MENTIONS]->(p3:PullRequest {state: 'merged'})
+        WITH explicit_prs, linked_prs, collect(DISTINCT {
+            key: p3.key, number: p3.number, title: coalesce(p3.title, ''),
+            state: 'merged', url: coalesce(p3.url, ''),
+            merged_at: coalesce(p3.merged_at, ''), actor: ''
+        }) AS comment_prs
+        RETURN explicit_prs, linked_prs, comment_prs
         LIMIT 1
         """,
         {"num": int(issue_number)},
@@ -1417,7 +1458,11 @@ def find_partially_addressed_by(
     if not rows:
         return []
     seen: dict[int, dict[str, Any]] = {}
-    for bucket in (rows[0].get("explicit_prs") or [], rows[0].get("linked_prs") or []):
+    for bucket in (
+        rows[0].get("explicit_prs") or [],
+        rows[0].get("linked_prs") or [],
+        rows[0].get("comment_prs") or [],
+    ):
         for entry in bucket:
             if not isinstance(entry, dict) or entry.get("number") is None:
                 continue
@@ -1962,9 +2007,11 @@ def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageRepor
         """
         MATCH (i:Issue {state: 'open'})
         OPTIONAL MATCH (op:PullRequest {state: 'open'})-[:CLOSES|MENTIONS]->(i)
+        OPTIONAL MATCH (i)-[:MENTIONS]->(op2:PullRequest {state: 'open'})
         OPTIONAL MATCH (i)-[:MENTIONS_FILE]->(mf:File)
         OPTIONAL MATCH (fp:PullRequest {state: 'open'})-[:TOUCHES]->(mf)
         OPTIONAL MATCH (mp:PullRequest {state: 'merged'})-[:CLOSES|MENTIONS]->(i)
+        OPTIONAL MATCH (i)-[:MENTIONS]->(mp2:PullRequest {state: 'merged'})
         RETURN i.number AS number,
                i.key AS key,
                i.title AS title,
@@ -1973,8 +2020,10 @@ def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageRepor
                coalesce(i.assignees, []) AS assignees,
                coalesce(i.claim_signals, []) AS claim_signals,
                collect(DISTINCT op.number) AS direct_open_prs,
+               collect(DISTINCT op2.number) AS comment_open_prs,
                collect(DISTINCT fp.number) AS file_open_prs,
                collect(DISTINCT mp.number) AS merged_prs,
+               collect(DISTINCT mp2.number) AS comment_merged_prs,
                collect(DISTINCT mf.path) AS mentioned_files,
                collect(DISTINCT mf.missing_workflow_ref) AS dead_refs
         ORDER BY i.number DESC
@@ -1989,10 +2038,22 @@ def triage_open_issues(graph: ContriberossGraph, limit: int = 15) -> TriageRepor
         lower_labels = {lbl.lower() for lbl in labels}
         assignees = [str(a) for a in (row["assignees"] or []) if a]
         claim_signals = [str(c) for c in (row["claim_signals"] or []) if c]
-        direct_open = sorted({int(n) for n in (row["direct_open_prs"] or []) if n is not None})
+        direct_open = sorted(
+            {
+                int(n)
+                for n in list(row["direct_open_prs"] or []) + list(row.get("comment_open_prs") or [])
+                if n is not None
+            }
+        )
         file_open = sorted({int(n) for n in (row["file_open_prs"] or []) if n is not None})
         blocking = sorted(set(direct_open) | set(file_open))
-        merged = sorted({int(n) for n in (row["merged_prs"] or []) if n is not None})
+        merged = sorted(
+            {
+                int(n)
+                for n in list(row["merged_prs"] or []) + list(row.get("comment_merged_prs") or [])
+                if n is not None
+            }
+        )
         mentioned_files = sorted({str(p) for p in (row["mentioned_files"] or []) if p})
         dead_refs = [str(d) for d in (row["dead_refs"] or []) if d]
 
