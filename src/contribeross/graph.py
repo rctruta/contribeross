@@ -643,6 +643,15 @@ class ContriberossGraph:
             {"src": src_key, "dst": dst_key},
         )
 
+    def link_issue_mentions_pr(self, issue_key: str, pr_key: str) -> None:
+        self._db.execute(
+            """
+            MATCH (i:Issue {key: $issue_key}), (p:PullRequest {key: $pr_key})
+            MERGE (i)-[:MENTIONS]->(p)
+            """,
+            {"issue_key": issue_key, "pr_key": pr_key},
+        )
+
     def link_issue_part_of(self, child_key: str, parent_key: str) -> None:
         if child_key == parent_key:
             return
